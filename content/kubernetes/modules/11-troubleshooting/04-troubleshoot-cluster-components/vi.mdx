@@ -1,0 +1,300 @@
+---
+title: Troubleshoot component của cluster
+description: Tìm và sửa lỗi của kube-apiserver, etcd, kube-scheduler hoặc kube-controller-manager trên cluster dựng bằng kubeadm, kể cả khi kubectl không phản hồi.
+---
+
+Khi một component của control plane hỏng, cluster ngừng phản ứng: `kubectl` báo lỗi, Pod nằm mãi ở `Pending`, hoặc Pod bị mất không được tạo lại. Bài này gắn từng triệu chứng với nguyên nhân, cách kiểm tra và cách sửa. Cluster trong bài được dựng bằng kubeadm, control plane chạy dưới dạng static Pod trên node `cp1`.
+
+## Triệu chứng của từng component
+
+| Component bị down | Điều bạn thấy |
+| --- | --- |
+| `kube-apiserver` | Mọi lệnh `kubectl` đều lỗi `connection refused` hoặc timeout. |
+| `etcd` | `kubectl` lỗi hoặc rất chậm. `kube-apiserver` restart liên tục, hoặc `/readyz` báo `etcd failed`. |
+| `kube-scheduler` | Pod mới nằm ở `Pending`, không có node và không có event. |
+| `kube-controller-manager` | Deployment được scale nhưng không có Pod mới. Pod bị xóa không được thay thế. EndpointSlice không thay đổi. |
+| `kubelet` trên `cp1` | Container của control plane bị crash không được restart. `cp1` chuyển sang `NotReady`. |
+| CoreDNS | Pod không resolve được tên Service. |
+| `kube-proxy` | Trên node bị ảnh hưởng, rule của Service không được cập nhật. Từ node đó không gọi được Service mới. |
+
+Khi control plane down, các container đang chạy vẫn tiếp tục chạy. Cluster chỉ mất khả năng thay đổi.
+
+## Các component chạy ở đâu
+
+Trên cluster dựng bằng kubeadm, `systemd` start kubelet và containerd. Kubelet đọc các manifest trong `/etc/kubernetes/manifests` rồi chạy `etcd`, `kube-apiserver`, `kube-scheduler` và `kube-controller-manager` dưới dạng static Pod. CoreDNS (một Deployment) và `kube-proxy` (một DaemonSet) là workload thông thường trong namespace `kube-system`.
+
+```mermaid Mỗi lớp cần các lớp nằm bên trái nó
+flowchart LR
+    systemd["systemd"] --> kubelet["kubelet"]
+    systemd --> runtime["containerd"]
+    kubelet --> etcd["etcd<br/>(static Pod)"]
+    runtime --> etcd
+    etcd --> api["kube-apiserver<br/>(static Pod)"]
+    api --> sched["kube-scheduler"]
+    api --> cm["kube-controller-manager"]
+    api --> addons["CoreDNS, kube-proxy"]
+```
+
+Hãy kiểm tra từ trái sang phải. Scheduler dù healthy cũng không làm việc được khi `kube-apiserver` down, còn `kube-apiserver` không start được khi `etcd` down.
+
+## Khi kubectl còn hoạt động
+
+Dùng API để tìm component bị lỗi:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system get pods -o wide
+kubectl -n kube-system describe pod kube-scheduler-cp1
+kubectl -n kube-system logs kube-scheduler-cp1
+```
+
+Xem có Pod nào của control plane bị thiếu, không ở trạng thái `Running` hoặc có số lần restart cao hay không. Phần event trong `describe` cho thấy lỗi về image và probe. Log cho biết vì sao process dừng.
+
+Yêu cầu API server chạy các health check của chính nó:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+```
+
+Mỗi dòng là một check. Dòng bắt đầu bằng `[-]` là check bị lỗi, ví dụ `[-]etcd failed: reason withheld`.
+
+Scheduler và controller manager đều giữ một Lease riêng trong `kube-system` và cứ vài giây lại gia hạn Lease đó:
+
+```bash
+kubectl -n kube-system get lease kube-scheduler kube-controller-manager
+kubectl -n kube-system get lease kube-scheduler -o jsonpath='{.spec.renewTime}{"\n"}'
+```
+
+Cột `HOLDER` cho biết instance nào đang là leader. Nếu `renewTime` đã cách đây vài phút thì component đó không chạy.
+
+Kiểm tra các addon theo cách tương tự:
+
+```bash
+kubectl -n kube-system get deploy,ds
+kubectl -n kube-system logs -l k8s-app=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-proxy
+```
+
+Sau `kubeadm init`, Pod của CoreDNS nằm ở `Pending` là chuyện bình thường cho tới khi bạn cài CNI plugin. Với lỗi DNS, xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns).
+
+## Khi kubectl không hoạt động
+
+Trước tiên hãy đọc thông báo lỗi:
+
+| Thông báo từ `kubectl` | Ý nghĩa |
+| --- | --- |
+| `The connection to the server ...:6443 was refused` | Không có gì lắng nghe trên port của API. `kube-apiserver` đang down. |
+| `The connection to the server localhost:8080 was refused` | `kubectl` không có kubeconfig. Cluster có thể vẫn ổn. Xem bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts). |
+| `Unable to connect to the server: ... i/o timeout` | Sai địa chỉ, firewall chặn, hoặc node đã tắt. |
+| `x509: certificate has expired or is not yet valid` | Một certificate đã hết hạn. |
+
+Sau đó đăng nhập vào control plane node. Lúc này API không giúp được bạn, nên bạn hỏi kubelet và container runtime.
+
+```mermaid Luồng troubleshooting khi kubectl get nodes bị lỗi
+flowchart TD
+    start["kubectl get nodes bị lỗi"] --> kubelet{"systemctl status kubelet:<br/>active (running)?"}
+    kubelet -->|"Không"| fixkubelet["Đọc journalctl -u kubelet,<br/>sửa lỗi và start kubelet"]
+    kubelet -->|"Có"| ctr{"crictl ps -a:<br/>trạng thái của kube-apiserver?"}
+    ctr -->|"Không có container"| manifest["Kiểm tra file manifest<br/>và log của kubelet"]
+    ctr -->|"Exited"| logs["crictl logs:<br/>đọc các dòng cuối"]
+    ctr -->|"Running"| etcd{"Container etcd đang chạy<br/>và healthy?"}
+    manifest --> fix["Sửa manifest, chờ kubelet<br/>tạo lại Pod"]
+    logs --> fix
+    etcd -->|"Không"| etcdfix["Đọc crictl logs của etcd,<br/>sửa manifest của etcd"]
+    etcd -->|"Có"| certs["Kiểm tra certificate<br/>và kubeconfig"]
+```
+
+Chạy các lệnh sau bằng quyền root trên `cp1` (`ssh cp1`, rồi `sudo -i`):
+
+```bash
+systemctl status kubelet
+journalctl -u kubelet -n 50 --no-pager
+
+crictl ps -a --name kube-apiserver
+crictl logs --tail=20 <container-id>
+tail -n 20 /var/log/containers/kube-apiserver-*.log
+```
+
+`crictl ps -a` liệt kê cả những container đã thoát. Cột `ATTEMPT` đếm số lần restart. Nếu runtime đã xóa container, các file log trong `/var/log/pods` và `/var/log/containers` vẫn còn. Bài [Log](/learn/kubernetes/troubleshooting/logs) giải thích các đường dẫn này.
+
+## Lỗi trong static Pod manifest
+
+Trong kỳ thi, phần lớn sự cố control plane đến từ một dòng sai trong một file ở `/etc/kubernetes/manifests`.
+
+| Lỗi trong manifest | Điều bạn thấy | Nơi ghi lý do |
+| --- | --- | --- |
+| Lỗi cú pháp YAML | Không có container nào của component. | `journalctl -u kubelet` nêu tên file. |
+| Gõ sai tên một flag | Container ở trạng thái `Exited`, `ATTEMPT` tăng dần. | `crictl logs`: `unknown flag`. |
+| Sai đường dẫn certificate hoặc kubeconfig | Container thoát ngay. | `crictl logs`: `no such file or directory`. |
+| Sai địa chỉ hoặc port trong `--etcd-servers` | `kube-apiserver` start rồi thoát sau vài giây. | `crictl logs`: `connection refused` kèm địa chỉ sai. |
+| Sai tag của image | Không có container. Status của Pod là `ErrImagePull` hoặc `ImagePullBackOff`. | `kubectl describe pod` hoặc log của kubelet. |
+| Sai volume `hostPath` | Process không tìm thấy file của mình, hoặc Pod nằm ở `ContainerCreating`. | `crictl logs`, hoặc event `FailedMount`. |
+| Sai port hoặc path trong probe | Container chạy được, rồi kubelet restart nó hết lần này đến lần khác. | `kubectl describe pod`: probe failed. |
+
+Hãy so sánh dòng đáng ngờ với các manifest còn lại. Ba component `kube-*` dùng cùng một version image (etcd có version riêng), và mọi đường dẫn trong flag phải có trong một mục `volumeMounts` và có thật trên host.
+
+<Steps>
+
+### Backup manifest
+
+Copy file sang một thư mục nằm ngoài `/etc/kubernetes/manifests`:
+
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+```
+
+### Sửa file
+
+Sửa trực tiếp file rồi lưu lại. Bạn không cần chạy `kubectl apply`. Theo mặc định, kubelet quét thư mục này mỗi 20 giây và tạo lại Pod khi file thay đổi.
+
+### Chờ và kiểm tra
+
+```bash
+watch crictl ps --name kube-apiserver
+```
+
+`kube-apiserver` có thể cần một phút hoặc lâu hơn mới trả lời lại. Sau đó chạy `kubectl get nodes`. Nếu không thấy container nào xuất hiện, hãy đọc log của kubelet để tìm lỗi về file đó, rồi restart kubelet bằng `systemctl restart kubelet`.
+
+</Steps>
+
+<Callout type="warning" title="Không để file backup trong thư mục manifests">
+Kubelet đọc mọi file trong `/etc/kubernetes/manifests` có tên không bắt đầu bằng dấu chấm. Phần mở rộng của file không ảnh hưởng gì. Hai file cùng định nghĩa một Pod sẽ cho kết quả không xác định, vì vậy hãy để file backup ở thư mục khác.
+</Callout>
+
+## Kubelet trên control plane node
+
+Static Pod cần một kubelet hoạt động. Khi kubelet dừng, những container đang chạy vẫn chạy tiếp, nhưng container bị crash thì không được restart, và sau khi reboot thì không có gì được start.
+
+```bash
+systemctl status kubelet
+grep staticPodPath /var/lib/kubelet/config.yaml
+```
+
+`staticPodPath` phải là `/etc/kubernetes/manifests`. Nếu đường dẫn sai, kubelet vẫn healthy nhưng không chạy Pod nào của control plane. Bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes) trình bày chi tiết các lỗi của kubelet.
+
+## Sức khỏe của etcd
+
+`kube-apiserver` là client duy nhất của `etcd`. Nếu `crictl ps` cho thấy container `etcd` đang chạy, hãy kiểm tra tình trạng của nó. Image của `etcd` có sẵn `etcdctl`, và đường dẫn certificate bên trong container giống trên host:
+
+```bash
+crictl exec $(crictl ps --name etcd -q) etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint health
+```
+
+```text
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.6ms
+```
+
+Nếu `etcd` không start, hãy đọc `crictl logs` của container `etcd`. Nguyên nhân thường gặp là sai `--data-dir`, volume `hostPath` không trỏ tới thư mục dữ liệu, sai đường dẫn certificate hoặc đĩa đầy. Nếu dữ liệu bị hỏng, hãy restore từ snapshot: xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+## Certificate hết hạn
+
+Certificate do kubeadm tạo có hiệu lực một năm. Khi chúng hết hạn, các component từ chối kết nối của nhau với lỗi `x509: certificate has expired or is not yet valid`.
+
+```bash
+kubeadm certs check-expiration
+```
+
+Bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates) hướng dẫn cách gia hạn.
+
+## Thực hành
+
+<Lab title="Sửa ba component của control plane bị hỏng">
+
+Chỉ làm trên cluster dùng để luyện tập. Mỗi tình huống làm hỏng `cp1` bằng một lệnh, chạy bằng quyền root trên `cp1`. Hãy sửa xong một tình huống rồi mới bắt đầu tình huống tiếp theo.
+
+**Tình huống 1.** Sau lệnh này, `kubectl get nodes` bị lỗi. Hãy làm cho nó hoạt động lại.
+
+```bash
+sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2389#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+**Tình huống 2.** Sau các lệnh này, Pod mới nằm ở `Pending`. Hãy làm cho Pod `test1` đạt trạng thái `Running`.
+
+```bash
+sed -i 's#- --kubeconfig=/etc/kubernetes/scheduler.conf#- --kubeconfig=/etc/kubernetes/scheduler.config#' /etc/kubernetes/manifests/kube-scheduler.yaml
+sleep 60
+kubectl run test1 --image=nginx:1.29
+```
+
+**Tình huống 3.** Sau các lệnh này, Deployment `web` không bao giờ có đủ năm Pod. Hãy làm cho nó đạt 5/5.
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment web
+sed -i 's#\(image: registry.k8s.io/kube-controller-manager\):.*#\1:v1.38.999#' /etc/kubernetes/manifests/kube-controller-manager.yaml
+sleep 60
+kubectl scale deployment web --replicas=5
+```
+
+<Solution>
+
+**Tình huống 1.** `kubectl` báo `connection refused`, vì vậy hãy xem container:
+
+```bash
+crictl ps -a --name kube-apiserver
+crictl logs --tail=20 <container-id>
+```
+
+Container ở trạng thái `Exited`, và log lặp lại dòng `dial tcp 127.0.0.1:2389: connect: connection refused`. Manifest của `etcd` cho biết port thật dành cho client:
+
+```bash
+grep listen-client-urls /etc/kubernetes/manifests/etcd.yaml
+grep etcd-servers /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Đặt lại `--etcd-servers=https://127.0.0.1:2379` trong `kube-apiserver.yaml`, chờ container chạy rồi chạy `kubectl get nodes`.
+
+**Tình huống 2.** Pod không có node và không có event. Đây là dấu hiệu cho thấy lỗi nằm ở scheduler:
+
+```bash
+kubectl get pod test1 -o wide
+kubectl -n kube-system get pods
+kubectl -n kube-system logs kube-scheduler-cp1
+```
+
+`kube-scheduler-cp1` đang ở `CrashLoopBackOff`, và log của nó cho biết `/etc/kubernetes/scheduler.config` không tồn tại. Sửa flag trong `kube-scheduler.yaml` về `--kubeconfig=/etc/kubernetes/scheduler.conf`. Khi scheduler chạy lại, `test1` được gán node:
+
+```bash
+kubectl get pod test1 -o wide
+```
+
+**Tình huống 3.** Deployment đứng ở 2/5 và không có Pod mới nào xuất hiện. Đây là dấu hiệu cho thấy lỗi nằm ở controller manager:
+
+```bash
+kubectl get deployment web
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-controller-manager-cp1
+```
+
+Pod đang ở `ImagePullBackOff` vì tag `v1.38.999` không tồn tại. Đọc version đúng từ một component khác:
+
+```bash
+grep image: /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Đặt cùng tag đó trong `kube-controller-manager.yaml`, rồi kiểm tra kết quả:
+
+```bash
+kubectl -n kube-system get pods
+kubectl get deployment web
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Mỗi task nêu rõ node cần làm việc. Hãy kết nối bằng `ssh`, chuyển sang root bằng `sudo -i`, và copy manifest sang thư mục khác trước khi sửa. Sau khi sửa, hãy chờ `kube-apiserver` chạy lại rồi kiểm tra bằng `kubectl get nodes` trước khi sang task khác. Đừng sửa file thêm lần nữa trong lúc container còn đang start.
+</Callout>
+
+## Tóm tắt
+
+- Đối chiếu triệu chứng với component: `kubectl` lỗi (API server hoặc `etcd`), Pod nằm ở `Pending` (scheduler), số replica không được reconcile (controller manager).
+- Khi API down, hãy làm việc trên node: `systemctl status kubelet`, `journalctl -u kubelet`, `crictl ps -a`, `crictl logs`.
+- Sửa static Pod bằng cách sửa file trong `/etc/kubernetes/manifests`. Kubelet tự tạo lại Pod, còn file backup phải nằm ngoài thư mục này.
+- `kubectl get --raw='/readyz?verbose'`, Lease của các component và `etcdctl endpoint health` xác nhận control plane đã healthy trở lại.

@@ -1,0 +1,342 @@
+---
+title: Logs
+description: Read logs of containers, crashed containers, and cluster components with kubectl logs, crictl, and journalctl, and find the log files on the node.
+---
+
+Logs answer the question "what did the program say before it failed?". Kubernetes does not store logs in the API. Each node keeps the logs of its own containers in files, and `kubectl logs` reads those files for you. This lesson shows where the logs are and how to get them, also when the Pod has crashed or the API server is down.
+
+## From the container to a file on the node
+
+A container writes its output to two streams: standard output (`stdout`) and standard error (`stderr`). The container runtime catches both streams and writes them to a file on the node. The kubelet tells the runtime where to write and rotates the files.
+
+<Figure
+  src="/images/kubernetes/official/logging-node-level.png"
+  alt="A Pod with one application container writes to stdout and stderr. The container runtime writes these streams to a log file on the node, and a logrotate step rotates that file."
+  caption="Node level logging"
+  source="Kubernetes documentation: Logging Architecture"
+  sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
+/>
+
+The application in the diagram does not know about log files. It only prints text. This is why a containerized application should log to `stdout` and `stderr`, not to a file inside the container.
+
+On a Linux node the files are in these places:
+
+```text
+/var/log/pods/<namespace>_<pod-name>_<pod-uid>/<container-name>/<restart-count>.log
+/var/log/containers/<pod-name>_<namespace>_<container-name>-<container-id>.log
+```
+
+- `/var/log/pods` is the real location. Each restart of a container gets a new file: `0.log`, then `1.log`, and so on.
+- `/var/log/containers` holds symbolic links to the same files with the container name in the file name. Log agents often read this directory.
+
+Each line in a file uses the CRI logging format: a timestamp, the stream, a tag, and the text. The tag `F` means a full line, and `P` means a part of a long line.
+
+```text
+2026-12-25T08:15:02.417283911Z stdout F GET /healthz 200
+2026-12-25T08:15:03.020194455Z stderr F connection to db:5432 refused
+```
+
+Three rules decide how long a log line lives:
+
+- **Rotation**: the kubelet rotates a log file when it reaches `containerLogMaxSize` (default `10Mi`) and keeps at most `containerLogMaxFiles` files per container (default `5`). Both settings are in the kubelet configuration file. `kubectl logs` returns only the content of the latest file.
+- **Restart**: when a container restarts, the kubelet keeps one terminated container with its logs. You can still read the run before the current one.
+- **Removal**: when the Pod is deleted or evicted from the node, its log files are removed with it.
+
+## Read logs with kubectl logs
+
+`kubectl logs` asks the API server, the API server asks the kubelet on the node of the Pod, and the kubelet reads the log file.
+
+```mermaid The path of a kubectl logs request
+flowchart LR
+    app["Container<br/>stdout and stderr"] --> runtime["Container runtime"]
+    runtime --> file["Log file on the node<br/>/var/log/pods/..."]
+    kubectl["kubectl logs"] --> api["kube-apiserver"]
+    api --> kubelet["kubelet on the node"]
+    kubelet --> file
+```
+
+The path explains two failures. If the API server is down, `kubectl logs` does not work at all. If the kubelet of a node cannot be reached, `kubectl logs` fails for the Pods of that node only.
+
+```bash
+# One Pod with one container
+kubectl logs web
+
+# One container of a Pod with several containers
+kubectl logs web -c sidecar
+
+# All containers of the Pod, each line marked with its source
+kubectl logs web --all-containers --prefix
+
+# Follow new lines, like tail -f
+kubectl logs web -f
+
+# Only recent lines
+kubectl logs web --tail=20
+kubectl logs web --since=10m
+
+# Add the time to each line
+kubectl logs web --timestamps
+
+# All Pods with a label
+kubectl logs -l app=web --all-containers --prefix
+
+# A Pod chosen from a Deployment or a Job
+kubectl logs deployment/web
+kubectl logs job/backup
+```
+
+| Flag | What it does |
+| --- | --- |
+| `-c`, `--container` | Selects one container. Without it, kubectl uses the default container of the Pod. |
+| `--all-containers` | Prints the logs of every container in the Pod. |
+| `-f`, `--follow` | Streams new lines until you press Ctrl+C. |
+| `-p`, `--previous` | Prints the logs of the previous instance of the container. |
+| `--since`, `--since-time` | Only lines newer than a duration (`5s`, `2m`, `3h`) or an RFC 3339 time. |
+| `--tail` | Only the last N lines. The default is all lines, or 10 lines for each Pod when you use a selector. |
+| `--timestamps` | Adds a timestamp to each line. |
+| `-l`, `--selector` | Selects Pods by label. |
+| `--prefix` | Starts each line with the Pod name and the container name. |
+
+With `deployment/web`, kubectl picks one Pod of the Deployment and tells you which one. Add `--all-pods` to read every Pod of the Deployment. When you follow logs with a selector, kubectl follows at most 5 Pods at a time. Raise the number with `--max-log-requests`.
+
+### Init containers and crashed containers
+
+An init container is a container like any other for `kubectl logs`. Name it with `-c`:
+
+```bash
+kubectl logs web -c init-db
+```
+
+A container that crashes is restarted by the kubelet. Without a flag, `kubectl logs` shows the new instance, which often has no useful lines yet. The reason of the crash is in the instance before it:
+
+```bash
+kubectl logs web -c app --previous
+```
+
+<Callout type="exam">
+A Pod in `CrashLoopBackOff` is a common exam task. Use `kubectl logs <pod> -c <container> --previous` to read the output of the crashed run. If the task asks you to save log lines, redirect the output to the file named in the task, for example `kubectl logs web | grep ERROR > /opt/web-errors.txt`, and then check the file with `cat`.
+</Callout>
+
+## Logs of cluster components
+
+Where a component writes its logs depends on how the component runs.
+
+| Component | How it runs | Where to read the logs |
+| --- | --- | --- |
+| `kube-apiserver`, `etcd`, `kube-scheduler`, `kube-controller-manager` | Static Pods (on kubeadm clusters) | `kubectl logs -n kube-system <pod>`, or the files in `/var/log/pods` |
+| CoreDNS, `kube-proxy`, CNI plugin | Deployment or DaemonSet in `kube-system` | `kubectl logs -n kube-system <pod>` |
+| `kubelet` | systemd service | `journalctl -u kubelet` |
+| Container runtime (containerd) | systemd service | `journalctl -u containerd` |
+
+The control plane Pods have the node name at the end of their name:
+
+```bash
+kubectl logs -n kube-system kube-apiserver-cp1 --tail=50
+kubectl logs -n kube-system -l component=kube-scheduler
+```
+
+The kubelet and the container runtime are not containers. On a node that uses systemd they write to the journal. Run these commands on the node:
+
+```bash
+# Last lines of the kubelet log
+journalctl -u kubelet -n 50 --no-pager
+
+# Follow the kubelet log
+journalctl -u kubelet -f
+
+# Log of the container runtime in the last 10 minutes
+journalctl -u containerd --since "10 minutes ago"
+```
+
+### When the API server is down
+
+Without the API server there is no `kubectl logs`. The containers and their log files are still on the node. Connect to the node with SSH and ask the container runtime with `crictl`:
+
+```bash
+# All containers, also the ones that exited
+crictl ps -a
+
+# Logs of one container by its ID
+crictl logs --tail=50 87d3992f84f74
+```
+
+You can also read the files in `/var/log/pods` with `tail` or `less`. [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) uses this method to repair a broken control plane.
+
+## Events are not logs
+
+A log is the output of a program. An **event** is a short record in the API about what the cluster did with an object: the scheduler assigned a Pod, the kubelet pulled an image, a probe failed, a container was killed. When a container never starts, it has no logs, and the events are the only source.
+
+```bash
+# Events of the current namespace
+kubectl events
+
+# Events of one object
+kubectl events --for pod/web
+
+# Only warnings, in all namespaces
+kubectl events --types=Warning -A
+
+# The older command, sorted by time
+kubectl get events --sort-by=.metadata.creationTimestamp
+```
+
+`kubectl describe pod web` prints the events of the Pod at the end of its output. The API server keeps events for one hour by default (flag `--event-ttl`), so look at them soon after the problem.
+
+## Cluster level logging
+
+Logs on a node disappear when the Pod is deleted or when the node dies. Kubernetes has no built-in storage for logs. For a production cluster you add a logging backend and send the logs to it. The most common design is one logging agent on every node:
+
+<Figure
+  src="/images/kubernetes/official/logging-with-node-agent.png"
+  alt="Pods on a node write to stdout and stderr. The log files are stored on the node. A logging agent Pod on the same node reads the log files and sends them to a logging backend."
+  caption="Cluster level logging with a node logging agent"
+  source="Kubernetes documentation: Logging Architecture"
+  sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
+/>
+
+The agent runs as a [DaemonSet](/learn/kubernetes/workloads/daemonsets), reads the files of all containers on its node, and pushes them to the backend. Applications need no change.
+
+Some applications cannot write to `stdout`. They write to files inside the container. A streaming sidecar solves this:
+
+<Figure
+  src="/images/kubernetes/official/logging-with-streaming-sidecar.png"
+  alt="An application container writes log files to a shared volume. Two streaming sidecar containers in the same Pod read the files and print them to their own stdout, where the kubelet and the node logging agent pick them up."
+  caption="Logging with a streaming sidecar container"
+  source="Kubernetes documentation: Logging Architecture"
+  sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
+/>
+
+The sidecar reads the log file from a shared volume and prints it to its own `stdout`. From there the normal path works again, and so does `kubectl logs <pod> -c <sidecar>`. See [Multi-container Pods](/learn/kubernetes/workloads/multi-container-pods) for the sidecar pattern.
+
+Two other designs exist: a sidecar that runs a full logging agent, and an application that pushes its logs directly to the backend. In both cases `kubectl logs` does not show those logs, because the kubelet does not handle them.
+
+<Callout type="warning" title="Logs are lost with the Pod">
+Save the logs before you delete a failing Pod or roll out a new version. After the Pod is gone, `kubectl logs` has nothing to read, unless a logging backend has a copy.
+</Callout>
+
+## Practice
+
+<Lab title="Find an error line and the logs of a crashed container">
+
+Create the namespace and the Pod:
+
+```bash
+kubectl create namespace demo
+```
+
+```yaml title="shop.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shop
+  namespace: demo
+  labels:
+    app: shop
+spec:
+  containers:
+  - name: web
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+    - |
+      i=0
+      while true; do
+        echo "INFO request $i served"
+        i=$((i+1))
+        sleep 2
+      done
+  - name: payment
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+    - |
+      echo "INFO payment service started"
+      echo "ERROR cannot connect to db:5432 (code E1042)" >&2
+      sleep 3600
+  - name: worker
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+    - |
+      echo "INFO worker started"
+      sleep 20
+      echo "FATAL queue config not found"
+      exit 1
+```
+
+```bash
+kubectl apply -f shop.yaml
+```
+
+Tasks:
+
+1. One container of the Pod `shop` prints a line that contains `ERROR`. Write that line to `/tmp/shop-error.log`. Also find out which container printed it.
+2. One container of the Pod restarts again and again. Write the complete log of its previous run to `/tmp/worker-previous.log`.
+3. Write the `Warning` events of the Pod to `/tmp/shop-events.txt`.
+
+<Solution>
+
+Search all containers at once. The prefix shows the source of each line:
+
+```bash
+kubectl logs shop -n demo --all-containers --prefix | grep ERROR
+```
+
+```text
+[pod/shop/payment] ERROR cannot connect to db:5432 (code E1042)
+```
+
+The container is `payment`. Write the line without the prefix to the file:
+
+```bash
+kubectl logs shop -n demo -c payment | grep ERROR > /tmp/shop-error.log
+cat /tmp/shop-error.log
+```
+
+Find the container that restarts. The `RESTARTS` column counts the restarts of all containers together. The status of the Pod has the count for each container:
+
+```bash
+kubectl get pod shop -n demo
+kubectl get pod shop -n demo -o jsonpath='{range .status.containerStatuses[*]}{.name}{"\t"}{.restartCount}{"\n"}{end}'
+```
+
+The container `worker` exits with code 1 after 20 seconds. Wait until it has restarted at least one time, then read the previous run:
+
+```bash
+kubectl logs shop -n demo -c worker --previous > /tmp/worker-previous.log
+cat /tmp/worker-previous.log
+```
+
+```text
+INFO worker started
+FATAL queue config not found
+```
+
+Before the first restart, `--previous` returns an error, because no previous container exists yet.
+
+Write the warning events of the Pod to the file:
+
+```bash
+kubectl events -n demo --for pod/shop --types=Warning > /tmp/shop-events.txt
+cat /tmp/shop-events.txt
+```
+
+After the second crash the file has a `BackOff` event from the kubelet.
+
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Containers write to `stdout` and `stderr`. The container runtime stores the streams in files under `/var/log/pods` on the node, and the kubelet rotates them.
+- `kubectl logs` reads these files through the API server and the kubelet. Use `-c` for a container, `--previous` for a crashed run, `-l` with `--prefix` for many Pods.
+- Control plane static Pods have logs like any Pod. The kubelet and the container runtime log to the systemd journal: `journalctl -u kubelet`.
+- When the API server is down, use `crictl ps -a` and `crictl logs` on the node.
+- Events tell what the cluster did with an object. They live for one hour by default. Read them with `kubectl events --for` or `kubectl describe`.
