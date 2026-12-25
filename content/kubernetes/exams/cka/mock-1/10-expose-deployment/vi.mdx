@@ -1,0 +1,77 @@
+---
+title: Expose một Deployment bên trong và bên ngoài cluster
+---
+
+Deployment `tracker` trong namespace `kestrel` phục vụ HTTP trên port `8090` của container. Manifest chưa khai báo port này, và cũng chưa có Service nào.
+
+1. Khai báo container port `8090` trong Deployment `tracker` với tên `http`.
+2. Tạo Service `tracker` với type `ClusterIP`. Service lắng nghe trên port `80` và gửi traffic tới container port theo tên của port.
+3. Tạo Service `tracker-public` với type `NodePort`. Service này cũng lắng nghe trên port `80`, gửi traffic tới container port theo tên của port, và dùng node port `31390`.
+4. Từ node `cka-control-plane`, gửi một request tới node port `31390` của node `cka-worker`. Ghi câu trả lời của ứng dụng vào `~/cka-mock-1/10/response.txt`.
+
+<Solution>
+
+Trước tiên hãy xem Deployment để biết tên container và label của các Pod.
+
+```bash
+kubectl -n kestrel get deployment tracker -o yaml
+```
+
+Trong phòng thi, hãy chạy `kubectl -n kestrel edit deployment tracker` rồi thêm danh sách `ports` vào container. Lệnh sau cũng tạo ra đúng thay đổi đó:
+
+```bash
+kubectl -n kestrel patch deployment tracker --patch '{"spec":{"template":{"spec":{"containers":[{"name":"tracker","ports":[{"name":"http","containerPort":8090}]}]}}}}'
+kubectl -n kestrel rollout status deployment tracker --timeout=120s
+```
+
+`kubectl expose` lấy luôn selector của Deployment, nên Service luôn chọn đúng Pod. Khi target port là một tên, Service vẫn đúng nếu sau này số port thay đổi.
+
+```bash
+kubectl -n kestrel expose deployment tracker --port=80 --target-port=http
+```
+
+`kubectl expose` không có flag cho node port. Hãy để lệnh này viết sẵn manifest, rồi thêm dòng `nodePort`.
+
+```bash
+kubectl -n kestrel expose deployment tracker --name=tracker-public --port=80 --target-port=http --type=NodePort --dry-run=client -o yaml
+```
+
+```yaml title="tracker-public.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: tracker-public
+  namespace: kestrel
+spec:
+  type: NodePort
+  selector:
+    app: tracker
+    tier: backend
+  ports:
+    - port: 80
+      targetPort: http
+      nodePort: 31390
+```
+
+```bash
+kubectl apply -f tracker-public.yaml
+kubectl -n kestrel get services,endpointslices
+```
+
+Mỗi EndpointSlice phải có hai address với port `8090`. Hãy thử gọi Service ClusterIP theo tên từ một Pod tạm.
+
+```bash
+kubectl -n kestrel run tmp --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://tracker
+```
+
+Sau đó gửi request tới node port. Mọi node đều trả lời trên port này, kể cả node không chạy Pod nào của Service.
+
+```bash
+NODE_IP=$(kubectl get node cka-worker -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+docker exec cka-control-plane curl -s "http://$NODE_IP:31390" > ~/cka-mock-1/10/response.txt
+cat ~/cka-mock-1/10/response.txt
+```
+
+Một lỗi thường gặp là dùng `kubectl create service nodeport tracker-public`. Lệnh này có flag `--node-port`, nhưng lại đặt selector `app=tracker-public`. Không Pod nào có label đó, nên Service không có endpoint cho tới khi bạn sửa selector.
+
+</Solution>

@@ -1,0 +1,68 @@
+---
+title: Repair a Deployment after a release
+---
+
+The team released a new version of the Deployment `invoices` in the namespace `lapwing`. Since then, no Pod is ready. The file `~/cka-mock-1/14/release.txt` says how the application must run.
+
+1. Repair the Deployment `invoices` until its 2 replicas are available and match the file.
+2. Change the existing Deployment. Do not delete it and do not create it again.
+3. Keep the readiness probe, and keep the ConfigMap `invoices-settings` as the source of the setting.
+
+<Solution>
+
+Read the file, then follow the usual order: the status of the Pods, then the events.
+
+```bash
+cat ~/cka-mock-1/14/release.txt
+kubectl -n lapwing get pods
+kubectl -n lapwing events --types=Warning
+```
+
+**Problem 1: `ImagePullBackOff`.** The registry has no image `nginx:1.92-alpine`. The release file has the right tag.
+
+```bash
+kubectl -n lapwing set image deployment/invoices web=nginx:1.29-alpine
+kubectl -n lapwing get pods
+```
+
+```text
+NAME                        READY   STATUS                       RESTARTS   AGE
+invoices-58b4bff7f8-fhqmm   0/1     ImagePullBackOff             0          65s
+invoices-58b4bff7f8-jbgdz   0/1     ImagePullBackOff             0          65s
+invoices-fff8f6b7-4sq2h     0/1     CreateContainerConfigError   0          24s
+```
+
+The old Pods stay until a new Pod is ready. Look at the Pod with the smallest age, because only this one has your change.
+
+**Problem 2: `CreateContainerConfigError`.** The new Pod has the image, but the kubelet cannot build the environment of the container. The event names the missing key, and the ConfigMap shows the keys that exist.
+
+```bash
+kubectl -n lapwing events --types=Warning | tail -n 4
+kubectl -n lapwing get configmap invoices-settings -o yaml
+```
+
+The value `EUR` is in the key `default-currency`, but the Deployment asks for the key `currency`. In the exam, correct the key with `kubectl edit`. This command makes the same change:
+
+```bash
+kubectl -n lapwing patch deployment invoices --type json --patch '[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/valueFrom/configMapKeyRef/key","value":"default-currency"}]'
+kubectl -n lapwing get pods
+```
+
+**Problem 3: `Running`, but `0/1` ready.** The container of the newest Pod runs now. After some seconds, the event `Readiness probe failed` says `connection refused` on port `8080`, and nginx listens on port `80`.
+
+```bash
+kubectl -n lapwing events --types=Warning | grep 'Readiness probe failed'
+kubectl -n lapwing patch deployment invoices --type json --patch '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":80}]'
+kubectl -n lapwing rollout status deployment invoices --timeout=120s
+```
+
+Check the result against the file.
+
+```bash
+kubectl -n lapwing get deployment invoices -o wide
+kubectl -n lapwing exec deployment/invoices -- printenv CURRENCY
+```
+
+One problem hides the next one: without an image there is no container, and without a container there is no probe. Look at the Pods again after every fix. A common mistake is to stop after the first fix because the error message is gone.
+
+</Solution>
