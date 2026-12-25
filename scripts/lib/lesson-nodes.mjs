@@ -73,13 +73,14 @@ function rejectExpression(node, found) {
   )
 }
 
-function collectCode(node, found) {
+function collectCode(node, found, ancestors) {
   const line = lineOf(node)
   if (node.lang === "mermaid") {
     found.problems.push(`line ${line}: Mermaid is not available. Draw the diagram with <Diagram name="..." />`)
     return
   }
-  found.codeBlocks.push({ line, lang: node.lang, meta: node.meta, content: node.value })
+  const isSolution = ancestors.some(({ name }) => name === "Solution")
+  found.codeBlocks.push({ line, lang: node.lang, meta: node.meta, content: node.value, isSolution })
 }
 
 const COLLECTORS = {
@@ -94,13 +95,13 @@ const COLLECTORS = {
   image: (node, found) => found.images.push({ line: lineOf(node), src: node.url }),
 }
 
-function visit(node, action) {
-  action(node)
-  for (const child of node.children ?? []) visit(child, action)
+function visit(node, action, ancestors = []) {
+  action(node, ancestors)
+  for (const child of node.children ?? []) visit(child, action, [...ancestors, node])
 }
 
 function remarkCollect(found) {
-  return (tree) => visit(tree, (node) => COLLECTORS[node.type]?.(node, found))
+  return (tree) => visit(tree, (node, ancestors) => COLLECTORS[node.type]?.(node, found, ancestors))
 }
 
 function findPageHeading(node) {
