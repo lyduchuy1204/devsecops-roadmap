@@ -1,0 +1,250 @@
+---
+title: Autoscaling
+description: Tăng số Pod bằng HorizontalPodAutoscaler, điều chỉnh kích thước Pod bằng VerticalPodAutoscaler và in-place resize, và thêm node bằng node autoscaler.
+---
+
+Tải thay đổi trong ngày. Số replica cố định thì hoặc quá ít vào giờ cao điểm, hoặc lãng phí tài nguyên vào ban đêm. Kubernetes có thể tự điều chỉnh workload cho bạn theo ba hướng:
+
+| Phần được điều chỉnh | Công cụ | Có sẵn trong Kubernetes |
+| --- | --- | --- |
+| Số Pod | HorizontalPodAutoscaler (HPA) | Có |
+| CPU và memory của mỗi Pod | VerticalPodAutoscaler (VPA), in-place resize | VPA là add-on, in-place resize có sẵn |
+| Số node | Cluster Autoscaler, Karpenter | Không, là add-on |
+
+## HorizontalPodAutoscaler
+
+HPA là một object thuộc API group `autoscaling/v2`. Nó trỏ tới một workload có subresource `scale`, ví dụ Deployment hoặc StatefulSet, và thay đổi số replica của workload đó. HPA không scale được DaemonSet.
+
+HPA controller chạy trong kube-controller-manager. Cứ 15 giây, nó đọc metric, tính số replica mới và ghi giá trị đó vào workload đích.
+
+```mermaid Control loop của HPA
+flowchart LR
+    kubelet["kubelet<br/>trên mọi node"]
+    ms["metrics-server"]
+    api["Metrics API<br/>metrics.k8s.io"]
+    hpa["HPA controller<br/>trong kube-controller-manager"]
+    deploy["Deployment<br/>spec.replicas"]
+    pods["Pod"]
+    kubelet -- "mức dùng CPU và memory" --> ms
+    ms --> api
+    hpa -- "đọc mỗi 15s" --> api
+    hpa -- "đặt số replica" --> deploy
+    deploy --> pods
+    pods -. "tải làm thay đổi mức dùng" .-> kubelet
+```
+
+### Hai điều kiện cần
+
+1. **metrics-server phải đang chạy.** Metric CPU và memory đến từ Metrics API, do metrics-server cung cấp. Kiểm tra bằng `kubectl top pods`. Xem bài [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+2. **Container phải có request.** Utilization là tỷ lệ phần trăm so với request. Nếu container không có request cho tài nguyên đó, HPA không tính được utilization và không scale. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+### Thuật toán
+
+Controller dùng công thức sau:
+
+```text
+desiredReplicas = ceil( currentReplicas * currentMetricValue / desiredMetricValue )
+```
+
+Ví dụ: 3 replica dùng trung bình 90% CPU, mục tiêu là 50%. Kết quả là ceil(3 x 90 / 50) = ceil(5.4) = 6 replica.
+
+- Nếu tỷ lệ gần bằng 1, tức độ lệch nằm trong **tolerance** (mặc định là 0.1), số replica không đổi.
+- Khi có nhiều metric, controller tính số replica cho từng metric và dùng kết quả **lớn nhất**.
+- Kết quả luôn nằm trong khoảng từ `minReplicas` đến `maxReplicas`.
+- Pod chưa ready hoặc chưa có metric được xử lý thận trọng, để một Pod đang khởi động không làm controller quyết định sai.
+
+### Tạo HPA bằng một lệnh
+
+```bash
+kubectl autoscale deployment web --min=2 --max=10 --cpu=50%
+kubectl get hpa
+```
+
+`--cpu=50%` đặt mục tiêu là utilization trung bình bằng 50% CPU request. Nếu dùng một lượng cụ thể như `--cpu=500m`, mục tiêu sẽ là giá trị trung bình. `--memory` hoạt động tương tự. HPA được đặt cùng tên với Deployment.
+
+### Manifest
+
+Manifest cho bạn kiểm soát nhiều hơn, ví dụ dùng nhiều metric và behavior riêng:
+
+```yaml title="web-hpa.yaml" {12-27}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: AverageValue
+          averageValue: 300Mi
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
+```
+
+`Utilization` là tỷ lệ phần trăm so với request. `AverageValue` là một lượng cụ thể trên mỗi Pod. Ngoài `Resource`, HPA còn hỗ trợ metric loại `ContainerResource`, `Pods`, `Object` và `External`. Ba loại cuối cần một adapter cho custom metric hoặc external metric.
+
+### Behavior khi scale
+
+Nếu không có phần `behavior`, HPA dùng các giá trị mặc định sau:
+
+- **Scale up** không có stabilization window. Cứ 15 giây, HPA có thể thêm 100% số Pod hiện có hoặc 4 Pod, chọn số lớn hơn.
+- **Scale down** dùng stabilization window 300 giây. Controller lấy đề xuất cao nhất trong 5 phút gần nhất, nên tải giảm trong thời gian ngắn không làm mất Pod. Sau đó, HPA có thể gỡ tất cả Pod thừa cùng lúc.
+
+Bạn có thể thay đổi cả hai hướng bằng `stabilizationWindowSeconds` và `policies` (loại `Pods` hoặc `Percent`, kèm `value` và `periodSeconds`). `selectPolicy` chọn giữa các policy: `Max` (mặc định), `Min`, hoặc `Disabled` để tắt hướng đó. Mỗi hướng cũng có field `tolerance` riêng.
+
+### Bỏ replicas khỏi manifest
+
+Khi HPA quản lý một Deployment, hãy bỏ `spec.replicas` khỏi manifest của Deployment. Nếu không, mỗi lần chạy `kubectl apply -f deployment.yaml`, số replica sẽ bị đặt lại theo giá trị trong file và HPA phải giành lại quyền điều chỉnh. Giá trị mặc định khi thiếu `spec.replicas` là 1, nên lần apply đầu tiên sau khi bỏ field này có thể scale down về 1 Pod trước khi HPA scale up trở lại. Tài liệu chính thức hướng dẫn cách tránh việc này bằng `kubectl apply edit-last-applied`.
+
+<Callout type="note" title="Scale về 0">
+`minReplicas: 0` chỉ được phép khi HPA có ít nhất một metric loại `Object` hoặc `External`. CPU và memory chỉ đo được trên Pod đang chạy, nên nếu chỉ dùng resource metric, HPA không thể scale lên lại từ 0.
+</Callout>
+
+## VerticalPodAutoscaler
+
+VPA thay đổi request và limit của Pod thay vì số lượng Pod. VPA không thuộc Kubernetes: bạn cài nó từ dự án của SIG Autoscaling. VPA thêm CRD `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`) và ba component. **Recommender** theo dõi mức dùng và tính ra giá trị phù hợp, **updater** áp dụng giá trị đó cho Pod đang chạy, và **admission controller** đặt giá trị cho Pod mới.
+
+`spec.updatePolicy.updateMode` quyết định VPA can thiệp đến mức nào:
+
+| Mode | Tác dụng |
+| --- | --- |
+| `Off` | Chỉ tính đề xuất. Xem đề xuất bằng `kubectl describe vpa`. |
+| `Initial` | Chỉ đặt tài nguyên khi Pod được tạo. |
+| `Recreate` | Evict Pod và để Pod start lại với giá trị mới. |
+| `InPlaceOrRecreate` | Resize Pod đang chạy tại chỗ, chỉ evict khi resize tại chỗ thất bại. |
+
+`Auto` là alias đã deprecated của `Recreate`. Các bản VPA mới hơn còn có thêm mode `InPlace`, không bao giờ evict Pod.
+
+<Callout type="warning" title="Đừng để HPA và VPA xung đột với nhau">
+Đừng dùng VPA và HPA trên cùng metric CPU hoặc memory cho cùng một workload. Khi VPA tăng request, utilization giảm xuống và HPA gỡ bớt Pod. Hãy dùng VPA ở mode `Off` để lấy đề xuất, hoặc cho HPA scale theo custom metric.
+</Callout>
+
+### In-place resize
+
+Từ Kubernetes v1.35, **in-place Pod resize** đã ở mức stable. Bạn có thể thay đổi CPU và memory của container đang chạy mà không cần tạo lại Pod. Với kubectl v1.32 trở lên, bạn patch subresource `resize`:
+
+```bash
+kubectl patch pod app --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"800m"},"limits":{"cpu":"800m"}}}]}}'
+```
+
+Field `resizePolicy` của container quyết định thay đổi đó có làm container restart hay không. Giá trị mặc định là `NotRequired`. VPA dùng chính tính năng này trong các mode in-place.
+
+## Node autoscaling
+
+HPA có thể tạo ra Pod không vừa với node nào. Những Pod này ở trạng thái Pending. **Node autoscaler** theo dõi các Pod như vậy, xem request của chúng và thêm node từ cloud hoặc hạ tầng của bạn. Khi một số node ít được dùng, nó chuyển Pod đi nơi khác và gỡ các node đó. Cả hai dự án chính đều do SIG Autoscaling bảo trợ:
+
+- **Cluster Autoscaler** thay đổi kích thước các node group bạn định nghĩa trước, ví dụ autoscaling group trên cloud.
+- **Karpenter** tạo node trực tiếp từ NodePool, và có thể chọn cỡ máy vừa với các Pod đang Pending.
+
+Cả hai đều quyết định dựa trên request chứ không dựa trên mức dùng thực tế, nên request sát thực tế cũng quan trọng ở đây. Để scale theo sự kiện, ví dụ độ dài của một message queue, dự án **KEDA** của CNCF cung cấp external metric cho HPA và có thể scale workload về 0.
+
+<Callout type="exam">
+Bạn có thể gặp một task kiểu "scale Deployment X từ 2 đến 8 replica ở mức 60% CPU". Hãy dùng `kubectl autoscale deployment X --min=2 --max=8 --cpu=60%`. Nếu `kubectl get hpa` hiển thị `<unknown>` ở cột target, hãy kiểm tra metrics-server có hoạt động không và mọi container đã có CPU request chưa.
+</Callout>
+
+## Thực hành
+
+<Lab title="Autoscale một Deployment khi có tải">
+
+Dùng một cluster đã cài metrics-server.
+
+1. Tạo một Deployment tên `php-apache` với image `registry.k8s.io/hpa-example`, CPU request `200m` và CPU limit `500m`. Expose Deployment bằng một Service tên `php-apache` ở port 80.
+2. Tạo một HPA tên `php-apache` giữ CPU utilization trung bình ở mức 50%, với số replica từ 1 đến 5. Scale down chỉ được chờ 60 giây.
+3. Tạo tải và theo dõi HPA thêm replica.
+4. Dừng tải và theo dõi HPA scale về lại 1 replica.
+
+<Solution>
+
+Tạo workload. `kubectl create deployment` không đặt được tài nguyên, nên hãy đặt chúng sau khi tạo Deployment:
+
+```bash
+kubectl create deployment php-apache --image=registry.k8s.io/hpa-example --port=80
+kubectl set resources deployment php-apache --requests=cpu=200m --limits=cpu=500m
+kubectl expose deployment php-apache --port=80
+kubectl top pods
+```
+
+`kubectl autoscale` không đặt được behavior, nên hãy viết HPA bằng manifest:
+
+```yaml title="php-apache-hpa.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: php-apache
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: php-apache
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60
+```
+
+```bash
+kubectl apply -f php-apache-hpa.yaml
+kubectl get hpa php-apache
+```
+
+Cột target hiển thị giá trị CPU thấp so với mục tiêu 50%. Ở terminal thứ hai, chạy một Pod tạo tải:
+
+```bash
+kubectl run -i --tty load-generator --rm --image=busybox:1.36 --restart=Never \
+  -- /bin/sh -c "while sleep 0.01; do wget -q -O- http://php-apache; done"
+```
+
+Theo dõi HPA ở terminal thứ nhất:
+
+```bash
+kubectl get hpa php-apache --watch
+kubectl get deployment php-apache
+```
+
+Trong vòng một đến hai phút, giá trị CPU vượt xa 50% và số replica tăng lên đến 5. Nhấn Ctrl+C ở Pod tạo tải. Khoảng một phút sau khi mức dùng giảm, HPA scale về lại 1 replica. `kubectl describe hpa php-apache` hiển thị từng quyết định trong phần event.
+
+Dọn dẹp:
+
+```bash
+kubectl delete hpa php-apache
+kubectl delete service php-apache
+kubectl delete deployment php-apache
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- HPA (`autoscaling/v2`) thay đổi số replica của Deployment hoặc StatefulSet sau mỗi 15 giây.
+- HPA cần metrics-server cho CPU và memory, và cần request trên container khi dùng mục tiêu utilization.
+- Công thức là `ceil(currentReplicas * current / target)`. Khi có nhiều metric, kết quả lớn nhất được chọn, luôn nằm giữa `minReplicas` và `maxReplicas`.
+- Scale down mặc định chờ 300 giây. Thay đổi giá trị này trong `behavior`.
+- Bỏ `spec.replicas` khỏi manifest của workload do HPA quản lý.
+- VPA là add-on đặt request cho Pod. In-place resize ở mức stable từ v1.35 và cho phép VPA resize mà không cần restart.
+- Cluster Autoscaler và Karpenter thêm node cho Pod đang Pending. KEDA scale theo sự kiện.

@@ -1,0 +1,321 @@
+---
+title: Pod
+description: Hiểu Pod là gì, cách viết và chạy một Pod, Pod đi qua lifecycle ra sao, và Kubernetes restart, dừng các container của Pod như thế nào.
+---
+
+Pod là đơn vị nhỏ nhất mà Kubernetes chạy. Một Pod chứa một hoặc nhiều container dùng chung network và storage, và luôn chạy cùng nhau trên cùng một node. Mọi workload resource khác, như Deployment hay Job, đều tạo Pod thay cho bạn.
+
+## Pod là gì
+
+<Figure
+  src="/images/kubernetes/official/basics-pods.svg"
+  alt="Bốn Pod có kích thước khác nhau. Mỗi Pod có IP address riêng. Pod 1 chứa một ứng dụng trong container. Pod 2 chứa một ứng dụng và một volume. Pod 3 chứa hai ứng dụng và một volume. Pod 4 chứa ba ứng dụng và hai volume."
+  caption="Tổng quan về Pod: mỗi Pod có một IP address và có thể chứa nhiều container và volume"
+  source="Kubernetes documentation: Viewing Pods and Nodes"
+  sourceUrl="https://kubernetes.io/docs/tutorials/kubernetes-basics/explore/explore-intro/"
+/>
+
+Đọc diagram từ trái sang phải. Mỗi hình tròn là một Pod, và mỗi Pod có IP address riêng. Các khối lập phương là container, các hình trụ là volume.
+
+Các container trong một Pod dùng chung những thứ sau:
+
+- **Network.** Pod có một IP address. Mọi container dùng chung một network namespace, nên chúng gọi nhau qua `localhost`. Hai container trong cùng một Pod không thể listen trên cùng một port.
+- **Storage.** Pod khai báo các volume. Các container có thể mount cùng một volume và thấy các file giống nhau.
+- **Vị trí và vòng đời.** Scheduler đặt cả Pod lên một node. Các container start, chạy và dừng cùng nhau trên node đó.
+
+Phần lớn Pod chỉ chạy một container. Chỉ thêm container thứ hai khi nó hỗ trợ container thứ nhất và phải chạy ngay cạnh container đó. Bài [Pod nhiều container](/learn/kubernetes/workloads/multi-container-pods) trình bày các pattern này.
+
+## Manifest của Pod
+
+```yaml title="pod.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  restartPolicy: Always
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: web
+      image: nginx:1.30
+      ports:
+        - containerPort: 80
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          memory: 128Mi
+```
+
+| Field | Ý nghĩa |
+| --- | --- |
+| `metadata.name` | Tên của Pod. Tên phải là duy nhất trong namespace. |
+| `metadata.labels` | Các cặp key-value mà Service và controller dùng để chọn Pod. |
+| `spec.containers` | Danh sách container. Mỗi container cần `name` và `image`. |
+| `ports.containerPort` | Port mà ứng dụng listen. Field này chỉ là thông tin cho người đọc và các tool. Nó không mở hay chặn port nào. |
+| `resources` | CPU và memory mà container yêu cầu, và giới hạn mà container được dùng. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits). |
+| `spec.restartPolicy` | Việc kubelet làm khi một container kết thúc: `Always` (mặc định), `OnFailure` hoặc `Never`. |
+| `spec.terminationGracePeriodSeconds` | Khoảng thời gian dành cho các container để dừng gọn gàng. Mặc định là 30 giây. |
+
+## Tạo và xem một Pod
+
+Tạo Pod từ file, hoặc tạo chính Pod đó bằng một lệnh:
+
+```bash
+kubectl apply -f pod.yaml
+kubectl run web --image=nginx:1.30 --port=80 --labels=app=web
+```
+
+`kubectl run` cũng có thể viết manifest giúp bạn. Khi thêm `--dry-run=client -o yaml`, lệnh không tạo gì trong cluster:
+
+```bash
+kubectl run web --image=nginx:1.30 --port=80 --dry-run=client -o yaml > pod.yaml
+```
+
+Dùng các lệnh sau để xem một Pod:
+
+```bash
+kubectl get pod web -o wide          # status, số lần restart, Pod IP, node
+kubectl describe pod web             # container, condition, event
+kubectl logs web                     # output của container
+kubectl exec web -- nginx -v         # chạy một lệnh trong container
+kubectl exec -it web -- sh           # mở shell trong container
+kubectl delete pod web
+```
+
+Phần **Events** ở cuối output của `kubectl describe pod` là chỗ đầu tiên cần xem khi Pod không start. Nó cho thấy từng bước mà scheduler và kubelet đã làm.
+
+## Lifecycle của Pod
+
+### Phase
+
+Field `status.phase` cho biết ngắn gọn Pod đang ở giai đoạn nào trong vòng đời.
+
+```mermaid Các phase của Pod
+stateDiagram-v2
+    [*] --> Pending: Pod được tạo
+    Pending --> Running: Pod có node và một container đã start
+    Pending --> Failed: init container lỗi và restartPolicy là Never
+    Running --> Succeeded: mọi container kết thúc với code 0
+    Running --> Failed: một container lỗi và không được restart
+    Running --> Unknown: node không phản hồi
+    Succeeded --> [*]
+    Failed --> [*]
+```
+
+| Phase | Ý nghĩa |
+| --- | --- |
+| `Pending` | API server đã nhận Pod, nhưng chưa phải mọi container đều đang chạy. Pod đang chờ node hoặc đang pull image. |
+| `Running` | Pod đã ở trên một node và mọi container đã được tạo. Ít nhất một container đang chạy, đang start hoặc đang restart. |
+| `Succeeded` | Mọi container đã kết thúc với exit code 0 và sẽ không restart. |
+| `Failed` | Mọi container đã kết thúc, và ít nhất một container kết thúc với lỗi. |
+| `Unknown` | Control plane không lấy được state của Pod, thường vì mất liên lạc với node. |
+
+<Callout type="note" title="STATUS không phải là phase">
+Cột `STATUS` của `kubectl get pods` được thiết kế cho người đọc. Cột này thường hiện một lý do như `ContainerCreating`, `ImagePullBackOff`, `CrashLoopBackOff`, `Completed` hoặc `Terminating`. Những giá trị này không phải là phase. Một Pod đang `CrashLoopBackOff` có phase `Running`, còn một Pod đang `ImagePullBackOff` có phase `Pending`.
+</Callout>
+
+### State của container
+
+Mỗi container trong Pod có state riêng. Bạn xem nó trong `kubectl describe pod`:
+
+- `Waiting`: container chưa chạy. Field `Reason` cho biết lý do, ví dụ `ContainerCreating` hoặc `ImagePullBackOff`.
+- `Running`: process đang chạy.
+- `Terminated`: process đã kết thúc. Bạn thấy lý do, exit code, thời điểm start và thời điểm kết thúc.
+
+### Condition
+
+Condition cho biết Pod đã đi tới bước nào trên đường tới trạng thái phục vụ được traffic. Mỗi condition là `True` hoặc `False`.
+
+| Condition | `True` nghĩa là |
+| --- | --- |
+| `PodScheduled` | Scheduler đã chọn node. |
+| `PodReadyToStartContainers` | Sandbox và network của Pod đã sẵn sàng. |
+| `Initialized` | Mọi init container đã chạy xong và thành công. |
+| `ContainersReady` | Mọi container đều qua readiness check. |
+| `Ready` | Pod phục vụ được request. Service chỉ gửi traffic tới các Pod đang `Ready`. |
+
+### Restart policy
+
+Kubelet restart container. Nó không restart Pod và không chuyển Pod sang node khác. Mỗi lần restart tạo một container mới trong cùng Pod, trên cùng node, và được tính vào cột `RESTARTS`.
+
+| `restartPolicy` | Exit code 0 | Exit code khác 0 |
+| --- | --- | --- |
+| `Always` (mặc định) | Restart | Restart |
+| `OnFailure` | Không restart | Restart |
+| `Never` | Không restart | Không restart |
+
+Khi một container lỗi lặp lại nhiều lần, kubelet chờ lâu hơn trước mỗi lần restart: 10 giây, 20 giây, 40 giây, tối đa 5 phút. Trong lúc chờ, status là `CrashLoopBackOff`. Thời gian chờ được đặt lại sau khi container chạy 10 phút mà không gặp vấn đề.
+
+Deployment chỉ cho phép `Always`. Job dùng `OnFailure` hoặc `Never`, xem bài [Job và CronJob](/learn/kubernetes/workloads/jobs-and-cronjobs).
+
+### Pull image
+
+Trước khi container start, kubelet yêu cầu container runtime pull image. Field `imagePullPolicy` điều khiển việc này. Nếu bạn không đặt field này, giá trị là `IfNotPresent` với image có tag như `nginx:1.30`, và là `Always` với tag `latest` hoặc với image không có tag.
+
+Khi pull lỗi, status là `ErrImagePull`, sau đó là `ImagePullBackOff`. Kubelet tiếp tục thử, với thời gian chờ tăng dần tới tối đa 5 phút. Nguyên nhân thường gặp là sai tên image, sai tag, hoặc dùng private registry mà không có credential. Bài [Container Image](/learn/kubernetes/workloads/container-images) trình bày registry và pull secret.
+
+## Pod dừng như thế nào
+
+Khi bạn xóa một Pod, Kubernetes dành thời gian cho các container hoàn tất công việc của mình.
+
+<Steps>
+
+### API server đánh dấu Pod
+
+API server ghi lại thời điểm xóa và grace period. Lúc này `kubectl get pods` hiện `Terminating`.
+
+### Traffic dừng lại
+
+Control plane đánh dấu Pod là chưa ready trong EndpointSlice của mọi Service chọn Pod này, nên các Service ngừng gửi request mới tới nó. Việc này diễn ra cùng lúc với các bước tiếp theo, chứ không diễn ra trước các bước đó.
+
+### preStop hook chạy
+
+Nếu container có `preStop` hook, kubelet chạy hook đó trước. Thời gian chạy hook được tính vào grace period.
+
+### Container nhận SIGTERM
+
+Container runtime gửi signal `TERM` tới process chính của mỗi container. Ứng dụng nên xử lý xong các request đang mở rồi thoát.
+
+### SIGKILL khi hết grace period
+
+Nếu process vẫn chạy khi grace period kết thúc, nó nhận signal `KILL`. Sau đó Pod object bị xóa khỏi API.
+
+</Steps>
+
+Một `preStop` hook có lệnh sleep ngắn là cách hay dùng để cho Service chút thời gian ngừng gửi traffic trước khi ứng dụng nhận `SIGTERM`:
+
+```yaml title="pod-prestop.yaml" {10-13}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-graceful
+spec:
+  terminationGracePeriodSeconds: 45
+  containers:
+    - name: web
+      image: nginx:1.30
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sh", "-c", "sleep 5"]
+```
+
+Bạn có thể đổi grace period cho một lần xóa bằng `kubectl delete pod web --grace-period=10`.
+
+<Callout type="warning" title="Force deletion">
+`kubectl delete pod web --grace-period=0 --force` xóa Pod object khỏi API ngay lập tức. Lệnh này không chờ kubelet xác nhận các container đã dừng, nên process có thể vẫn chạy trên node thêm một lúc. Chỉ dùng nó cho Pod bị kẹt ở `Terminating`, đừng dùng theo thói quen.
+</Callout>
+
+## Vì sao bạn hiếm khi tạo bare Pod
+
+Pod mà bạn tạo trực tiếp gọi là **bare Pod**. Không có gì theo dõi nó:
+
+- Nếu node hỏng hoặc Pod bị evict, Pod mất luôn. Không ai tạo Pod mới.
+- Bạn không scale được nó và không cập nhật được nó bằng một rollout.
+- Phần lớn field của một Pod đang chạy không đổi được. Bạn đổi được `image` của container, nhưng với hầu hết thay đổi khác, bạn phải xóa Pod rồi tạo lại.
+
+Vì vậy, với workload thật, bạn tạo một controller, và controller tạo Pod từ một Pod template: [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets) cho ứng dụng stateless, [StatefulSet](/learn/kubernetes/workloads/statefulsets), [DaemonSet](/learn/kubernetes/workloads/daemonsets) hoặc [Job](/learn/kubernetes/workloads/jobs-and-cronjobs). Bare Pod vẫn có ích khi thử nhanh, khi debug và trong các task của kỳ thi.
+
+Còn một loại Pod nữa không có controller trong API: **static Pod**. Kubelet của một node start nó từ một file manifest nằm trên node đó. Các component của control plane trong cluster dựng bằng kubeadm chạy theo cách này. Xem bài [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works).
+
+<Callout type="exam">
+Đừng viết manifest của Pod bằng tay. Hãy sinh nó bằng `kubectl run NAME --image=IMAGE --dry-run=client -o yaml > pod.yaml`, sửa file rồi apply. Nếu cần đổi một field bị cố định trên Pod đang chạy, hãy chạy `kubectl replace --force -f pod.yaml`. Lệnh này xóa Pod rồi tạo lại từ file.
+</Callout>
+
+## Thực hành
+
+<Lab title="Làm hỏng Pod bằng image sai, đọc event và sửa lại">
+
+Làm việc trong một namespace mới tên `demo`.
+
+1. Tạo Pod tên `web` với image `nginx:1.300` và label `tier=frontend`. Tag này cố ý sai.
+2. Tìm status của Pod, phase của nó và event giải thích vấn đề.
+3. Sửa Pod để nó chạy `nginx:1.30`. Không xóa Pod.
+4. Kiểm tra Pod đang `Running` và in phiên bản nginx từ bên trong container.
+
+<Solution>
+
+Tạo namespace và Pod:
+
+```bash
+kubectl create namespace demo
+kubectl run web -n demo --image=nginx:1.300 --labels=tier=frontend
+kubectl get pod web -n demo
+```
+
+Sau một lúc, output tương tự như sau:
+
+```text
+NAME   READY   STATUS             RESTARTS   AGE
+web    0/1     ImagePullBackOff   0          45s
+```
+
+Status này là một lý do, không phải phase. Đọc phase từ object:
+
+```bash
+kubectl get pod web -n demo -o jsonpath='{.status.phase}{"\n"}'
+```
+
+```text
+Pending
+```
+
+Đọc event của Pod:
+
+```bash
+kubectl describe pod web -n demo
+kubectl events -n demo --for pod/web
+```
+
+Event tương tự như sau. Event `Failed` nêu tên image mà kubelet không tìm thấy:
+
+```text
+Type     Reason     Age                From               Message
+----     ------     ----               ----               -------
+Normal   Scheduled  60s                default-scheduler  Successfully assigned demo/web to worker1
+Normal   Pulling    20s (x3 over 60s)  kubelet            Pulling image "nginx:1.300"
+Warning  Failed     18s (x3 over 58s)  kubelet            Failed to pull image "nginx:1.300": ... not found
+Warning  Failed     18s (x3 over 58s)  kubelet            Error: ErrImagePull
+Normal   BackOff    5s (x4 over 57s)   kubelet            Back-off pulling image "nginx:1.300"
+Warning  Failed     5s (x4 over 57s)   kubelet            Error: ImagePullBackOff
+```
+
+Image của container là một trong số ít field bạn đổi được trên Pod đang chạy. `kubectl run` đặt tên container giống tên Pod, nên container tên là `web`:
+
+```bash
+kubectl set image pod/web web=nginx:1.30 -n demo
+```
+
+Kubelet pull image mới ở lần thử kế tiếp. Kiểm tra kết quả:
+
+```bash
+kubectl get pod web -n demo
+kubectl exec web -n demo -- nginx -v
+```
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+web    1/1     Running   0          2m
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Pod gồm một hoặc nhiều container dùng chung một IP address, `localhost` và các volume, và chạy cùng nhau trên một node.
+- `status.phase` là `Pending`, `Running`, `Succeeded`, `Failed` hoặc `Unknown`. Cột `STATUS` của `kubectl get pods` hiện các lý do như `ImagePullBackOff` và `CrashLoopBackOff`.
+- Kubelet restart container theo `restartPolicy`, với thời gian chờ tăng dần tới tối đa 5 phút.
+- Khi Pod bị xóa, các container được dừng gọn gàng: `preStop` hook, rồi `SIGTERM`, rồi `SIGKILL` khi hết `terminationGracePeriodSeconds` (mặc định 30 giây).
+- Bare Pod bị mất thì không được thay thế. Hãy dùng controller như Deployment cho workload thật.

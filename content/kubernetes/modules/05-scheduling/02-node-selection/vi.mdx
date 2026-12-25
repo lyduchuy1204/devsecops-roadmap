@@ -1,0 +1,322 @@
+---
+title: Node Selection
+description: Dùng node label, nodeSelector, node affinity cùng inter-Pod affinity và anti-affinity để kiểm soát việc Pod chạy được trên node nào.
+---
+
+Scheduler có thể đặt Pod lên bất kỳ node nào còn đủ chỗ. Nhiều khi bạn cần kiểm soát chặt hơn: database phải chạy trên node có disk nhanh, hai replica không được nằm chung một node. Bạn diễn đạt các rule này bằng label. Rule về node dùng label của node. Rule inter-Pod dùng label của những Pod đang chạy.
+
+## Node label
+
+Node nào cũng có label. Kubelet gắn sẵn một bộ label chuẩn:
+
+| Label | Ý nghĩa |
+| --- | --- |
+| `kubernetes.io/hostname` | Host name của node. Thường trùng với tên node, nhưng không phải lúc nào cũng vậy. |
+| `kubernetes.io/os` | Hệ điều hành, ví dụ `linux`. |
+| `kubernetes.io/arch` | Kiến trúc CPU, ví dụ `amd64` hoặc `arm64`. |
+| `topology.kubernetes.io/zone` | Zone của node. Được gắn khi cluster dùng cloud provider, hoặc do bạn tự gắn. |
+| `topology.kubernetes.io/region` | Region của node. Được gắn khi cluster dùng cloud provider, hoặc do bạn tự gắn. |
+| `node.kubernetes.io/instance-type` | Loại máy, nếu kubelet biết thông tin này. |
+
+kubeadm còn gắn `node-role.kubernetes.io/control-plane` cho các control plane node. Bạn gắn label riêng bằng `kubectl label`:
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl get nodes --show-labels
+kubectl get nodes -L disktype
+kubectl get nodes -l disktype=ssd
+```
+
+`-L` thêm một cột hiển thị giá trị của label, còn `-l` chọn node theo label. Để đổi giá trị, thêm `--overwrite`. Để gỡ label, đặt dấu gạch ngang sau key:
+
+```bash
+kubectl label node worker1 disktype=nvme --overwrite
+kubectl label node worker1 disktype-
+```
+
+## nodeSelector
+
+`nodeSelector` là rule đơn giản nhất. Đây là một map các label nằm trong Pod spec. Node phải có **tất cả** các label này.
+
+```yaml title="fast.yaml" {6-7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  nodeSelector:
+    disktype: ssd
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+Nếu không node nào có các label đó, Pod vẫn ở trạng thái `Pending` với message `didn't match Pod's node affinity/selector`. Ngay khi một node được gắn label, scheduler đặt Pod lên node đó.
+
+## Node affinity
+
+Node affinity làm cùng việc với `nodeSelector` nhưng có nhiều lựa chọn hơn: operator, nhiều phương án thay thế và rule mềm. Có hai loại:
+
+- `requiredDuringSchedulingIgnoredDuringExecution`: rule cứng. Scheduler chỉ dùng những node khớp rule. Rule này có tác dụng ở bước Filter.
+- `preferredDuringSchedulingIgnoredDuringExecution`: rule mềm. Scheduler ưu tiên node khớp rule, nhưng vẫn dùng node khác nếu không node nào khớp. Rule này có tác dụng ở bước Score.
+
+`IgnoredDuringExecution` nghĩa là rule chỉ được kiểm tra lúc Pod được schedule. Nếu sau đó label của node thay đổi, Pod vẫn tiếp tục chạy ở node đó.
+
+```yaml title="fast-affinity.yaml" {6-22}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: disktype
+                operator: In
+                values:
+                  - ssd
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 80
+          preference:
+            matchExpressions:
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values:
+                  - zone-a
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+Pod này bắt buộc chạy trên node có `disktype=ssd`. Trong số các node đó, scheduler ưu tiên node thuộc `zone-a`.
+
+```mermaid Node nào vượt qua bước Filter với Pod fast
+flowchart LR
+    pod["Pod fast<br/>required: disktype In (ssd)<br/>preferred: zone In (zone-a)"]
+    pod --> n1["worker1<br/>disktype=ssd, zone-a<br/>đạt và được điểm cao hơn"]
+    pod --> n2["worker2<br/>disktype=ssd, zone-b<br/>đạt"]
+    pod -. "bị Filter loại" .-> n3["worker3<br/>disktype=hdd<br/>không đạt"]
+```
+
+### Operator
+
+| Operator | Node khớp khi |
+| --- | --- |
+| `In` | giá trị của label nằm trong danh sách giá trị đã cho |
+| `NotIn` | giá trị của label không nằm trong danh sách giá trị đã cho |
+| `Exists` | node có label mang key này (không đặt `values`) |
+| `DoesNotExist` | node không có label nào mang key này (không đặt `values`) |
+| `Gt` | giá trị của label, đọc dưới dạng số nguyên, lớn hơn giá trị đã cho |
+| `Lt` | giá trị của label, đọc dưới dạng số nguyên, nhỏ hơn giá trị đã cho |
+
+`NotIn` và `DoesNotExist` ngăn Pod vào một số node. `Gt` và `Lt` chỉ dùng được trong node affinity, không dùng được trong inter-Pod affinity.
+
+### Cách các rule kết hợp
+
+- Nhiều phần tử trong `nodeSelectorTerms` kết hợp theo **OR**. Chỉ cần một term khớp là đủ.
+- Nhiều phần tử trong cùng một danh sách `matchExpressions` kết hợp theo **AND**. Tất cả đều phải khớp.
+- Nếu Pod có cả `nodeSelector` và node affinity, node phải thỏa mãn cả hai.
+
+Với rule ưu tiên, mỗi rule có một `weight` từ 1 đến 100. Với từng node, scheduler cộng weight của các rule ưu tiên mà node đó thỏa mãn. Tổng này được cộng vào các điểm khác của node. Weight cao hơn làm rule quan trọng hơn, nhưng không bảo đảm rule sẽ được thỏa mãn.
+
+## Inter-Pod affinity và anti-affinity
+
+Các rule này xét những Pod đang chạy chứ không xét label của node. Chúng có dạng: "chạy Pod này ở nơi đang có Pod mang label X" (affinity) hoặc "không chạy Pod này ở nơi như vậy" (anti-affinity).
+
+`topologyKey` định nghĩa thế nào là một "nơi". Nó là key của một node label. Mọi node có cùng giá trị của label này tạo thành một nơi, gọi là topology domain:
+
+- `topologyKey: kubernetes.io/hostname`: một nơi là một node.
+- `topologyKey: topology.kubernetes.io/zone`: một nơi là một zone.
+
+Các rule này cũng có hai loại như node affinity: required và preferred. Các operator dùng được là `In`, `NotIn`, `Exists` và `DoesNotExist`.
+
+Deployment dưới đây dùng cả hai loại rule. Rule anti-affinity đặt mỗi replica lên một node riêng. Rule affinity ưu tiên những node đang chạy Pod có label `app=cache`, để web server nằm gần cache của nó:
+
+```yaml title="web.yaml" {15-29}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web
+              topologyKey: kubernetes.io/hostname
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: cache
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: web
+          image: nginx:1.29
+```
+
+```mermaid Anti-affinity bắt buộc: Pod web thứ ba có thể chạy ở đâu
+flowchart LR
+    newpod["Pod mới<br/>app=web"]
+    newpod -. "bị chặn: đã có một Pod web ở đây" .-> w1["worker1<br/>web, cache"]
+    newpod -. "bị chặn: đã có một Pod web ở đây" .-> w2["worker2<br/>web, cache"]
+    newpod --> w3["worker3<br/>chưa có Pod web"]
+```
+
+Những chi tiết dễ gây lỗi:
+
+- `labelSelector` tìm Pod trong namespace của Pod mới. Để tìm ở namespace khác, đặt `namespaces` hoặc `namespaceSelector` bên cạnh `labelSelector`.
+- Với rule anti-affinity bắt buộc trên `kubernetes.io/hostname`, mỗi node chỉ chạy được tối đa một replica. Các replica vượt quá số node sẽ ở trạng thái `Pending`.
+- Mọi node nên có label mà bạn dùng làm `topologyKey`. Nếu một số node thiếu label này, kết quả có thể khác với điều bạn mong đợi.
+- Rule inter-Pod bắt scheduler phải tính toán nhiều. Tài liệu chính thức không khuyến nghị dùng chúng trong cluster lớn hơn vài trăm node.
+
+<Callout type="warning" title="Rolling update có thể bị kẹt">
+Nếu một Deployment có rule anti-affinity bắt buộc theo host name và số replica bằng số node dùng được, rolling update với thiết lập mặc định sẽ dừng lại khi có ít hơn 4 replica. Không còn node trống cho Pod mới, mà `maxUnavailable: 25%` làm tròn xuống thành 0 nên Deployment không gỡ Pod cũ trước. Hãy đặt `maxUnavailable: 1` và `maxSurge: 0` trong update strategy, hoặc dùng rule ưu tiên. Xem [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets).
+</Callout>
+
+## Nên dùng rule nào
+
+| Mục tiêu | Dùng |
+| --- | --- |
+| Chỉ chạy trên node có một label nhất định | `nodeSelector`, hoặc node affinity bắt buộc |
+| Ưu tiên một số node nhưng chấp nhận node khác | Node affinity ưu tiên |
+| Chọn bằng `NotIn`, `Exists`, `Gt` hoặc nhiều phương án thay thế | Node affinity |
+| Chạy gần Pod khác (cùng node hoặc cùng zone) | Pod affinity |
+| Giữ các replica trên những node khác nhau | Pod anti-affinity, hoặc [topology spread constraint](/learn/kubernetes/scheduling/topology-priority-and-preemption) |
+| Không cho Pod khác chạy trên một node | [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations) |
+
+Rule affinity kéo Pod về phía một số node. Các rule này không ngăn Pod khác dùng chính những node đó. Muốn ngăn thì bạn cần taint.
+
+<Callout type="exam">
+Tên các field dài và dễ gõ sai. Nếu task chỉ yêu cầu "schedule Pod lên node có label X", hãy dùng `nodeSelector`: chỉ mất hai dòng. Với affinity, hãy copy một block từ trang "Assigning Pods to Nodes" trên kubernetes.io, hoặc in cấu trúc bằng `kubectl explain pod.spec.affinity.nodeAffinity --recursive`. Sau khi tạo Pod, luôn kiểm tra node bằng `kubectl get pod -o wide`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Đặt Pod bằng node label và anti-affinity">
+
+Dùng một cluster có một control plane node và hai worker `worker1`, `worker2`.
+
+1. Gắn label `disktype=ssd` cho `worker1`.
+2. Tạo một Pod tên `fast` với image `nginx:1.29`, chỉ chạy được trên node có label `disktype=ssd`.
+3. Tạo một Deployment tên `api` có 2 replica dùng image `nginx:1.29`. Hai replica không bao giờ được chạy trên cùng một node.
+4. Scale `api` lên 3 replica rồi giải thích điều bạn thấy.
+
+<Solution>
+
+Gắn label cho node và kiểm tra:
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl get nodes -L disktype
+```
+
+Sinh manifest cho Pod:
+
+```bash
+kubectl run fast --image=nginx:1.29 --dry-run=client -o yaml > fast.yaml
+```
+
+Thêm `nodeSelector` dưới `spec:`. Nếu bỏ qua các field mặc định được sinh sẵn, manifest trông như sau:
+
+```yaml title="fast.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  nodeSelector:
+    disktype: ssd
+  containers:
+    - name: fast
+      image: nginx:1.29
+```
+
+```bash
+kubectl apply -f fast.yaml
+kubectl get pod fast -o wide
+```
+
+Cột `NODE` hiển thị `worker1`.
+
+Sinh manifest cho Deployment:
+
+```bash
+kubectl create deployment api --image=nginx:1.29 --replicas=2 --dry-run=client -o yaml > api.yaml
+```
+
+Các Pod được sinh ra có label `app=api`. Thêm vào Pod template một rule anti-affinity chọn đúng label này:
+
+```yaml title="api.yaml" {15-21}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: api
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: nginx
+          image: nginx:1.29
+```
+
+```bash
+kubectl apply -f api.yaml
+kubectl get pods -l app=api -o wide
+```
+
+Một Pod chạy trên `worker1` và một Pod chạy trên `worker2`.
+
+Scale lên 3 replica:
+
+```bash
+kubectl scale deployment api --replicas=3
+kubectl get pods -l app=api -o wide
+kubectl describe pod -l app=api | grep -A5 Events
+```
+
+Pod thứ ba vẫn ở trạng thái `Pending`. Mỗi worker đã chạy một Pod `api`, nên rule anti-affinity chặn cả hai worker. Control plane node thì có một taint mà Pod không tolerate. Event `FailedScheduling` liệt kê cả hai lý do. Scale về 2 replica để dọn dẹp:
+
+```bash
+kubectl scale deployment api --replicas=2
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Rule về node chọn node theo node label. Gắn label bằng `kubectl label node`.
+- `nodeSelector` yêu cầu node có mọi label được liệt kê. Node affinity bổ sung operator, quan hệ OR giữa các term và rule ưu tiên có weight.
+- Rule bắt buộc lọc node. Rule ưu tiên chỉ thay đổi điểm. Cả hai chỉ được kiểm tra tại thời điểm schedule.
+- Inter-Pod affinity và anti-affinity chọn node theo những Pod đang chạy ở đó. `topologyKey` cho biết "ở đó" là một node hay một zone.
+- Nếu không node nào thỏa mãn một rule bắt buộc, Pod vẫn ở trạng thái `Pending`.

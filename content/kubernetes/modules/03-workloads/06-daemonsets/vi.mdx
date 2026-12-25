@@ -1,0 +1,309 @@
+---
+title: DaemonSet
+description: Chạy một bản sao của Pod trên mọi node hoặc trên các node được chọn, dùng cho network plugin, log collector và monitoring agent.
+---
+
+Có những phần mềm phải chạy trên mọi node: network plugin, `kube-proxy`, log collector. Deployment không bảo đảm được điều này, vì nó chỉ đếm số replica chứ không quan tâm tới node. **DaemonSet** chạy một bản sao của Pod trên mọi node, hoặc trên những node bạn chọn. Node mới tham gia cluster sẽ nhận được Pod. Khi một node bị gỡ khỏi cluster, Pod trên node đó cũng bị xóa theo.
+
+## DaemonSet dùng để làm gì
+
+DaemonSet là công cụ phù hợp cho những agent phục vụ chính node nơi chúng chạy:
+
+- **Network của cluster**: agent của CNI plugin (Calico, Cilium) và `kube-proxy`.
+- **Log**: collector đọc file log của mọi container trên node.
+- **Monitoring**: agent xuất metric của node.
+- **Storage**: phần chạy trên node của một CSI driver.
+
+Cluster của bạn đang chạy sẵn một vài DaemonSet:
+
+```bash
+kubectl get daemonsets -A
+```
+
+```text
+NAMESPACE     NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kube-system   kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   12d
+```
+
+DaemonSet không có field `replicas`. `DESIRED` là số node phải chạy Pod. Controller tự tính con số này từ các node trong cluster.
+
+```mermaid DaemonSet chạy một Pod trên mỗi node phù hợp
+flowchart TD
+    ds["DaemonSet node-agent"]
+    subgraph cp1["Node cp1 (control plane)"]
+        pod0["Pod node-agent-7xk2p"]
+    end
+    subgraph worker1["Node worker1"]
+        pod1["Pod node-agent-b9d4m"]
+    end
+    subgraph worker2["Node worker2"]
+        pod2["Pod node-agent-q5w8z"]
+    end
+    subgraph worker3["Node mới worker3"]
+        pod3["Pod được tạo tự động"]
+    end
+    ds --> pod0
+    ds --> pod1
+    ds --> pod2
+    ds --> pod3
+```
+
+## Manifest
+
+DaemonSet trông giống một Deployment không có `replicas` và `strategy`. Ví dụ này chạy một agent nhỏ, đếm số mục trong thư mục `/var/log` của node nơi nó chạy.
+
+```yaml title="node-agent-daemonset.yaml" {2,16-19}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  labels:
+    app: node-agent
+spec:
+  selector:
+    matchLabels:
+      app: node-agent
+  template:
+    metadata:
+      labels:
+        app: node-agent
+    spec:
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: agent
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - while true; do echo "node=$NODE_NAME logfiles=$(ls /host/var/log | wc -l)"; sleep 30; done
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: 50m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        volumeMounts:
+        - name: varlog
+          mountPath: /host/var/log
+          readOnly: true
+      volumes:
+      - name: varlog
+        hostPath:
+          path: /var/log
+```
+
+Các field quan trọng:
+
+- `selector` phải khớp với label của Pod template. Bạn không đổi được field này sau khi DaemonSet đã được tạo.
+- `restartPolicy` của template phải là `Always`, cũng là giá trị mặc định.
+- `tolerations` cho phép Pod chạy trên node có taint. Ví dụ này tolerate taint của control plane node.
+- Agent chạy trên node thường đọc file của node qua một volume `hostPath`. Xem bài [Volume](/learn/kubernetes/storage/volumes) để biết rủi ro của `hostPath`.
+- Hãy khai báo `resources`. Pod chạy trên mọi node, nên request của nó bị trừ vào resource của mọi node.
+
+Tạo DaemonSet rồi kiểm tra các Pod chạy ở đâu:
+
+```bash
+kubectl apply -f node-agent-daemonset.yaml
+kubectl get daemonset node-agent
+kubectl get pods -l app=node-agent -o wide
+```
+
+<Callout type="exam">
+`kubectl create` không có generator cho DaemonSet. Hãy sinh một Deployment bằng `kubectl create deployment node-agent --image=busybox:1.36 --dry-run=client -o yaml`, rồi đổi `kind` thành `DaemonSet` và xóa `replicas`, `strategy`, `status`. Cách này nhanh hơn viết manifest bằng tay.
+</Callout>
+
+## Pod của DaemonSet được schedule ra sao
+
+DaemonSet controller quyết định **những node nào** cần Pod. Nó tạo một Pod cho mỗi node đó và thêm một rule node affinity khớp với đúng một node:
+
+```yaml
+nodeAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    nodeSelectorTerms:
+    - matchFields:
+      - key: metadata.name
+        operator: In
+        values:
+        - worker1
+```
+
+Sau đó default scheduler bind Pod vào node đó. Vì việc này do scheduler thông thường đảm nhận nên các quy tắc thông thường vẫn áp dụng:
+
+- **Resource**: nếu node không còn đủ chỗ cho request của Pod, Pod vẫn ở phase `Pending`. Scheduler có thể preempt các Pod có priority thấp hơn. Hãy đặt `priorityClassName` cao cho agent quan trọng. Xem bài [Topology, Priority và Preemption](/learn/kubernetes/scheduling/topology-priority-and-preemption).
+- **Taint**: taint không có toleration tương ứng sẽ ngăn Pod chạy trên node đó.
+
+Controller tự thêm các toleration sau vào mọi Pod của DaemonSet:
+
+| Toleration key | Effect | Kết quả |
+| --- | --- | --- |
+| `node.kubernetes.io/not-ready` | `NoExecute` | Pod không bị evict khỏi node chưa ready. |
+| `node.kubernetes.io/unreachable` | `NoExecute` | Pod không bị evict khỏi node mà control plane không liên lạc được. |
+| `node.kubernetes.io/disk-pressure` | `NoSchedule` | Pod chạy được trên node đang bị disk pressure. |
+| `node.kubernetes.io/memory-pressure` | `NoSchedule` | Pod chạy được trên node đang bị memory pressure. |
+| `node.kubernetes.io/pid-pressure` | `NoSchedule` | Pod chạy được trên node đang bị process ID pressure. |
+| `node.kubernetes.io/unschedulable` | `NoSchedule` | Pod chạy được trên node đã bị cordon. |
+| `node.kubernetes.io/network-unavailable` | `NoSchedule` | Chỉ áp dụng cho Pod có `hostNetwork: true`. Pod start được trước khi network của node sẵn sàng. |
+
+Các toleration này giải thích hai điều. Network plugin start được trên node chưa ready, và chính nhờ nó mà node chuyển sang ready. Ngoài ra, `kubectl cordon` không chặn được Pod của DaemonSet, vì thế `kubectl drain` cần flag `--ignore-daemonsets`.
+
+### Chạy trên control plane node
+
+Taint `node-role.kubernetes.io/control-plane:NoSchedule` của control plane node **không** nằm trong danh sách trên. Nếu thiếu toleration cho taint này, DaemonSet chỉ chạy trên worker node. Hãy thêm toleration như trong manifest ví dụ (các dòng được highlight) để Pod chạy cả trên control plane node.
+
+<Callout type="note">
+Toleration chỉ có `operator: Exists` mà không có `key` sẽ khớp với mọi taint. `kube-proxy` và phần lớn network plugin dùng cách này, vì chúng phải chạy trên mọi node ở mọi trạng thái. Chỉ dùng nó cho những agent thật sự cần.
+</Callout>
+
+Bài [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations) giải thích cú pháp.
+
+### Chỉ chạy trên một số node
+
+Hãy thêm `nodeSelector` hoặc rule node affinity vào Pod template. Khi đó controller chỉ tạo Pod trên những node khớp.
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl patch daemonset node-agent -p '{"spec":{"template":{"spec":{"nodeSelector":{"disktype":"ssd"}}}}}'
+kubectl get pods -l app=node-agent -o wide
+```
+
+DaemonSet bám theo label của node. Khi bạn gắn label cho một node khác, node đó nhận được Pod. Khi bạn gỡ label, Pod bị xóa. Xem bài [Node Selection](/learn/kubernetes/scheduling/node-selection) về label và affinity.
+
+## Cập nhật và rollback
+
+Thay đổi trong Pod template sẽ khởi động một rollout. Field `spec.updateStrategy.type` có hai giá trị:
+
+| Type | Hành vi |
+| --- | --- |
+| `RollingUpdate` (mặc định) | Controller thay Pod lần lượt trên từng node. |
+| `OnDelete` | Controller chỉ tạo Pod mới sau khi bạn tự xóa Pod cũ. |
+
+Hai field dưới `rollingUpdate` điều khiển tốc độ:
+
+- `maxUnavailable` (mặc định 1): số node được phép không có Pod đang chạy trong lúc cập nhật. Giá trị là một số hoặc một tỷ lệ phần trăm.
+- `maxSurge` (mặc định 0): số node được phép chạy cùng lúc cả Pod cũ lẫn Pod mới. Với giá trị mặc định 0, controller xóa Pod cũ trước rồi mới tạo Pod mới, nên node không có agent trong một khoảng thời gian ngắn. Với `maxSurge: 1` và `maxUnavailable: 0`, Pod mới start trước khi Pod cũ bị xóa.
+
+Hai field này không thể cùng bằng 0.
+
+Các lệnh rollout giống hệt như với Deployment:
+
+```bash
+kubectl set image daemonset/node-agent agent=busybox:1.37
+kubectl rollout status daemonset/node-agent
+kubectl rollout history daemonset/node-agent
+kubectl rollout undo daemonset/node-agent
+kubectl rollout restart daemonset/node-agent
+```
+
+Khi rollout không hoàn tất, hãy tìm node có Pod mới chưa Ready bằng `kubectl get pods -l app=node-agent -o wide`. Nguyên nhân thường gặp là sai image hoặc node không còn resource trống.
+
+## DaemonSet, Deployment hay static Pod
+
+| | DaemonSet | Deployment | Static Pod |
+| --- | --- | --- | --- |
+| Ai quản lý Pod | DaemonSet controller, thông qua API | Deployment controller, thông qua API | Kubelet của một node, từ một file manifest |
+| Số Pod | Mỗi node phù hợp một Pod | Giá trị của `replicas` | Một Pod, trên node có file đó |
+| Vị trí | Mọi node thỏa điều kiện về node selector và taint | Node bất kỳ do scheduler chọn | Cố định trên một node |
+| Chạy được khi không có API server | Không | Không | Có |
+| Cập nhật | `kubectl`, rolling update và rollback | `kubectl`, rolling update và rollback | Sửa file trên node |
+| Thường dùng cho | Agent trên node: network, log, monitoring | Ứng dụng stateless | Các component của control plane trong cluster dựng bằng kubeadm |
+
+Hãy dùng Deployment khi số replica mới là điều quan trọng, còn node nào thì không quan trọng. Hãy dùng DaemonSet khi node nào cũng cần Pod. Static Pod dành cho phần mềm phải start trước khi có API server. Xem bài [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works) về static Pod.
+
+## Thực hành
+
+<Lab title="Chạy DaemonSet trên mọi node, kể cả control plane">
+
+Hãy dùng một cluster có một control plane node và ít nhất một worker, ví dụ một cluster [kind](/learn/kubernetes/cluster-setup/kind) nhiều node.
+
+1. Trong namespace `demo`, tạo DaemonSet `node-probe` dùng image `busybox:1.36` và lệnh `sleep 3600`.
+2. **Mọi** node đều phải chạy một Pod, kể cả control plane node.
+3. Cập nhật image lên `busybox:1.37` và chờ rollout xong. Sau đó rollback về phiên bản đầu tiên.
+
+<Solution>
+
+Sinh manifest của một Deployment làm điểm xuất phát:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment node-probe -n demo --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > node-probe.yaml
+```
+
+Sửa file: đổi `kind`, xóa `replicas`, `strategy`, `status` và thêm toleration.
+
+```yaml title="node-probe.yaml" {2,17-20}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-probe
+  namespace: demo
+  labels:
+    app: node-probe
+spec:
+  selector:
+    matchLabels:
+      app: node-probe
+  template:
+    metadata:
+      labels:
+        app: node-probe
+    spec:
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: busybox
+        image: busybox:1.36
+        command: ["sleep", "3600"]
+```
+
+Apply manifest rồi so sánh số Pod với số node:
+
+```bash
+kubectl apply -f node-probe.yaml
+kubectl get nodes
+kubectl get daemonset node-probe -n demo
+kubectl get pods -n demo -l app=node-probe -o wide
+```
+
+`DESIRED` và `READY` phải bằng số node, và cột `NODE` phải hiện mỗi node đúng một lần. Nếu thiếu control plane node, hãy xem các taint của node đó rồi so với toleration:
+
+```bash
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'
+```
+
+Cập nhật image, chờ rollout xong rồi rollback:
+
+```bash
+kubectl set image daemonset/node-probe -n demo busybox=busybox:1.37
+kubectl rollout status daemonset/node-probe -n demo
+kubectl rollout undo daemonset/node-probe -n demo
+kubectl rollout status daemonset/node-probe -n demo
+kubectl get daemonset node-probe -n demo -o wide
+```
+
+Cột `IMAGES` lại hiện `busybox:1.36`. Dọn dẹp:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- DaemonSet chạy một Pod trên mỗi node phù hợp và bám theo các node tham gia hoặc rời cluster. Nó không có field `replicas`.
+- Controller chọn node và đặt node affinity cho từng Pod. Default scheduler bind các Pod, nên request, taint và priority đều có hiệu lực.
+- Pod của DaemonSet tự động tolerate các taint not-ready, unreachable, pressure và unschedulable. Riêng taint của control plane cần toleration do bạn tự thêm.
+- `nodeSelector` hoặc node affinity trong template giới hạn DaemonSet vào một số node.
+- `RollingUpdate` cùng `maxUnavailable` và `maxSurge` thay Pod lần lượt trên từng node. `kubectl rollout` dùng giống như với Deployment.

@@ -1,0 +1,376 @@
+---
+title: Jobs and CronJobs
+description: Run work that must finish. A Job runs Pods until enough of them succeed, and a CronJob creates Jobs on a schedule.
+---
+
+A Deployment keeps its Pods running without an end. Some work must run once and then stop: a database migration, a report, a backup. A **Job** creates Pods and makes sure that the wanted number of them finish successfully. A **CronJob** creates a new Job at each time of a schedule.
+
+## How the objects fit together
+
+```mermaid A CronJob creates Jobs, and each Job creates Pods
+flowchart LR
+    cj["CronJob report<br/>schedule: */5 * * * *"]
+    cj -->|"12:00"| job1["Job report-29970000"]
+    cj -->|"12:05"| job2["Job report-29970005"]
+    job1 --> pod1["Pod report-29970000-x7k2p<br/>Completed"]
+    job2 --> pod2["Pod report-29970005-b9d4m<br/>Error"]
+    job2 --> pod3["Pod report-29970005-q5w8z<br/>Completed (retry)"]
+```
+
+Each controller has one task:
+
+- The **CronJob controller** creates a Job object when the schedule says so. It does nothing with Pods.
+- The **Job controller** creates the Pods and counts the successful ones. When a Pod fails, it creates a new Pod, until the Job is complete or the failure limit is reached.
+- A Pod is successful when all its containers exit with code 0.
+
+Pods of a finished Job are not deleted. You can still read their logs. They stay until you delete the Job or until an automatic cleanup removes it.
+
+## Job manifest
+
+```yaml title="job.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hello
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hello
+        image: busybox:1.36
+        command: ["sh", "-c", "echo Processing; sleep 5; echo Done"]
+```
+
+Only `template` is required. The other fields have these defaults:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `completions` | 1 | Number of Pods that must finish successfully. |
+| `parallelism` | 1 | Maximum number of Pods that run at the same time. |
+| `backoffLimit` | 6 | Number of retries before the Job is marked as failed. |
+| `activeDeadlineSeconds` | not set | Time limit for the whole Job, in seconds. |
+| `ttlSecondsAfterFinished` | not set | Delete the Job and its Pods this many seconds after the Job finishes. |
+| `suspend` | `false` | When `true`, the Job runs no Pods. |
+
+Two rules for the Pod template:
+
+- `restartPolicy` must be `Never` or `OnFailure`. The Pod default `Always` is not allowed, so you must set the field.
+- Do not write a `selector`. The Job controller adds the label `batch.kubernetes.io/job-name` to its Pods and selects them with it.
+
+Run the Job and look at the result:
+
+```bash
+kubectl apply -f job.yaml
+kubectl wait --for=condition=complete job/hello --timeout=60s
+kubectl get job hello
+kubectl get pods -l batch.kubernetes.io/job-name=hello
+kubectl logs job/hello
+```
+
+```text
+NAME    STATUS     COMPLETIONS   DURATION   AGE
+hello   Complete   1/1           9s         15s
+```
+
+You can also create a Job without a file. Everything after `--` is the command of the container:
+
+```bash
+kubectl create job hello --image=busybox:1.36 -- sh -c "echo Processing; sleep 5; echo Done"
+```
+
+You cannot change the containers in the Pod template of a Job after creation. To run the Job again with other settings, delete it and create it again, for example with `kubectl replace --force -f job.yaml`.
+
+## Completions and parallelism
+
+The two fields together give three patterns:
+
+| Pattern | `completions` | `parallelism` | The Job is complete when |
+| --- | --- | --- | --- |
+| Single Pod | not set | not set | One Pod succeeds. |
+| Fixed completion count | N | 1 to N | N Pods have succeeded. At most `parallelism` Pods run at the same time. |
+| Work queue | not set | P | The Pods take items from a queue. When one Pod succeeds, no new Pods are created. The Job is complete when all Pods have stopped. |
+
+With `completions: 6` and `parallelism: 2`, the controller runs two Pods at a time until six Pods have succeeded. The number of running Pods is never higher than the number of completions that are still missing.
+
+### Indexed Jobs
+
+With `completionMode: Indexed`, each Pod gets a number from 0 to `completions - 1`. The Job is complete when there is one successful Pod for each index. The Pod finds its index in three places:
+
+- the environment variable `JOB_COMPLETION_INDEX`,
+- the annotation and the label `batch.kubernetes.io/job-completion-index`,
+- its hostname, which is `<job name>-<index>`.
+
+Use an Indexed Job when each Pod must work on a different, fixed part of the data, for example file 0, file 1, and file 2. The default mode is `NonIndexed`.
+
+## When Pods fail
+
+The `restartPolicy` decides who retries:
+
+- `OnFailure`: the kubelet restarts the failed container **in the same Pod**. The Pod stays on its node.
+- `Never`: the Pod gets the phase `Failed`, and the Job controller creates a **new Pod**. The failed Pods stay, so you can read their logs.
+
+Both ways count against `backoffLimit`. The controller waits longer after each failure: 10 seconds, 20 seconds, 40 seconds, and so on, up to ten minutes. When the limit is reached, the Job gets the condition `Failed` and its running Pods are stopped.
+
+With `OnFailure`, the Pod that runs the Job is terminated when the backoff limit is reached. This makes the failure harder to examine. Use `restartPolicy: Never` while you debug a Job.
+
+`activeDeadlineSeconds` limits the time of the whole Job, with all its retries. When the time is over, the controller stops all running Pods and the Job fails with the reason `DeadlineExceeded`. This limit is stronger than `backoffLimit`: no new Pod is started after the deadline, even if retries are left. A failed Job is never started again automatically.
+
+<Callout type="warning" title="Two fields with the same name">
+`activeDeadlineSeconds` exists in the Job `spec` and in the Pod `spec` of the template. In the Job `spec` it limits the whole Job. In the Pod `spec` it limits each Pod separately. Check the indentation when a task asks for a time limit of the Job.
+</Callout>
+
+### Pod failure policy
+
+By default, every Pod failure counts as one retry. With `podFailurePolicy`, the Job reacts differently to different failures. The field is stable since v1.31 and needs `restartPolicy: Never`.
+
+```yaml title="job-failure-policy.yaml" {8-17}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: import
+spec:
+  completions: 4
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+    - action: FailJob
+      onExitCodes:
+        containerName: main
+        operator: In
+        values: [42]
+    - action: Ignore
+      onPodConditions:
+      - type: DisruptionTarget
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sh", "-c", "echo Importing; sleep 5"]
+```
+
+The rules are checked in order and the first match wins. Here, exit code 42 means a bug that a retry cannot fix, so the whole Job fails at once (`FailJob`). A Pod that was removed by a disruption such as a node drain is replaced without using a retry (`Ignore`). The other actions are `Count` (the default behavior) and `FailIndex` for Indexed Jobs.
+
+## Clean up and suspend
+
+Finished Jobs stay in the cluster. Three ways remove them:
+
+- `kubectl delete job hello` deletes the Job and its Pods.
+- `ttlSecondsAfterFinished` deletes the Job and its Pods automatically after the given number of seconds. The value 0 deletes the Job as soon as it finishes.
+- A CronJob deletes old Jobs by itself, see the history limits below.
+
+`spec.suspend: true` pauses a Job. The controller stops the running Pods and creates no new Pods until you set the field to `false`. The time limit of `activeDeadlineSeconds` starts again when the Job resumes.
+
+```bash
+kubectl patch job hello --type=strategic -p '{"spec":{"suspend":true}}'
+kubectl patch job hello --type=strategic -p '{"spec":{"suspend":false}}'
+```
+
+## CronJob manifest
+
+```yaml title="cronjob.yaml" {6-11}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+spec:
+  schedule: "*/5 * * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date; echo Report created"]
+```
+
+A CronJob has three levels of `spec`. The CronJob `spec` holds the schedule. `jobTemplate.spec` is a Job `spec`. `template.spec` inside it is a Pod `spec`. Put each field at the right level.
+
+### Schedule syntax
+
+The schedule has five fields, separated by spaces:
+
+| Position | Field | Values |
+| --- | --- | --- |
+| 1 | Minute | 0 to 59 |
+| 2 | Hour | 0 to 23 |
+| 3 | Day of the month | 1 to 31 |
+| 4 | Month | 1 to 12 |
+| 5 | Day of the week | 0 to 6, where 0 is Sunday, or `sun`, `mon`, `tue`, `wed`, `thu`, `fri`, `sat` |
+
+A `*` means every value. `*/5` means every fifth value, `1-5` is a range, and `1,15` is a list.
+
+| Schedule | Meaning |
+| --- | --- |
+| `*/5 * * * *` | Every 5 minutes |
+| `0 * * * *` | Every hour, at minute 0 |
+| `30 2 * * *` | Every day at 02:30 |
+| `0 8 * * 1-5` | Monday to Friday at 08:00 |
+| `0 0 1 * *` | On the first day of each month at 00:00 |
+| `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` | Short forms for common schedules |
+
+Without `timeZone`, the schedule uses the local time zone of `kube-controller-manager`. Set `timeZone` to a name from the IANA time zone database, for example `"Etc/UTC"` or `"Asia/Ho_Chi_Minh"`. A `TZ=` or `CRON_TZ=` prefix inside `schedule` is rejected.
+
+### Fields that control the runs
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `concurrencyPolicy` | `Allow` | What happens when the last Job is still running at the next scheduled time. `Allow` starts the new Job too. `Forbid` skips the new Job. `Replace` stops the running Job and starts the new one. |
+| `startingDeadlineSeconds` | not set | How many seconds after the scheduled time a Job may still start. When the deadline has passed, this run is skipped. |
+| `successfulJobsHistoryLimit` | 3 | Number of successful Jobs to keep. |
+| `failedJobsHistoryLimit` | 1 | Number of failed Jobs to keep. |
+| `suspend` | `false` | When `true`, no new Jobs are created. Jobs that are already running continue. |
+
+Details that cause problems:
+
+- The CronJob controller checks the schedules every 10 seconds. A `startingDeadlineSeconds` below 10 can lead to Jobs that never start.
+- A CronJob name can have at most 52 characters, because the controller adds a suffix to make the Job name.
+- In rare cases a schedule time creates two Jobs or none. Write the work so that it is safe to run it twice.
+- A change in a CronJob applies only to new Jobs. Running Jobs keep the old settings.
+
+### Commands
+
+```bash
+kubectl create cronjob report --image=busybox:1.36 --schedule="*/5 * * * *" -- sh -c "date; echo Report created"
+kubectl get cronjob report
+kubectl get jobs --watch
+kubectl create job report-manual --from=cronjob/report
+kubectl patch cronjob report -p '{"spec":{"suspend":true}}'
+```
+
+```text
+NAME     SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+report   */5 * * * *   <none>     False     0        2m10s           12m
+```
+
+`kubectl create job --from=cronjob/report` creates a Job from the template of the CronJob right now. Use it to test a CronJob without waiting for the schedule.
+
+<Callout type="exam">
+Start from a generator and add the missing fields: `kubectl create job NAME --image=... --dry-run=client -o yaml -- COMMAND` and `kubectl create cronjob NAME --image=... --schedule="..." --dry-run=client -o yaml -- COMMAND`. The generators have no flags for `completions`, `parallelism`, `backoffLimit`, or the deadlines. Find the right level with `kubectl explain cronjob.spec.jobTemplate.spec`. After you apply a CronJob, run `kubectl create job test --from=cronjob/NAME` to prove that it works.
+</Callout>
+
+## Practice
+
+<Lab title="A parallel Job and a CronJob with deadlines">
+
+Work in the namespace `batch`.
+
+1. Create a Job `crunch` with the image `busybox:1.36` and the command `sh -c 'echo working on $HOSTNAME; sleep 10'`. Six Pods must finish successfully, three at a time. The Job may retry at most 3 times and must be deleted automatically 120 seconds after it finishes.
+2. Create a CronJob `heartbeat` that runs `date` with the image `busybox:1.36` every 2 minutes. Two runs must never overlap. A run that cannot start within 30 seconds of its scheduled time is skipped. Each Job must be stopped if it runs longer than 20 seconds. Keep 2 successful and 2 failed Jobs.
+3. Start one run of `heartbeat` now, without waiting for the schedule, and read its log.
+
+<Solution>
+
+Generate the Job manifest:
+
+```bash
+kubectl create namespace batch
+kubectl create job crunch -n batch --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'echo working on $HOSTNAME; sleep 10' > crunch.yaml
+```
+
+Add the four fields under `spec`:
+
+```yaml title="crunch.yaml" {7-10}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: crunch
+  namespace: batch
+spec:
+  completions: 6
+  parallelism: 3
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 120
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: crunch
+        image: busybox:1.36
+        command: ["sh", "-c", "echo working on $HOSTNAME; sleep 10"]
+```
+
+```bash
+kubectl apply -f crunch.yaml
+kubectl get pods -n batch -l batch.kubernetes.io/job-name=crunch
+kubectl wait -n batch --for=condition=complete job/crunch --timeout=120s
+kubectl get job crunch -n batch
+```
+
+While the Job runs, at most three Pods are `Running`. At the end, `COMPLETIONS` shows `6/6`.
+
+Generate the CronJob manifest:
+
+```bash
+kubectl create cronjob heartbeat -n batch --image=busybox:1.36 --schedule="*/2 * * * *" --dry-run=client -o yaml -- date > heartbeat.yaml
+```
+
+Add the CronJob fields under the first `spec` and the time limit under `jobTemplate.spec`:
+
+```yaml title="heartbeat.yaml" {8-11,14}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: heartbeat
+  namespace: batch
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 20
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: heartbeat
+            image: busybox:1.36
+            command: ["date"]
+```
+
+Apply it, start a run by hand, and read the log:
+
+```bash
+kubectl apply -f heartbeat.yaml
+kubectl create job heartbeat-now -n batch --from=cronjob/heartbeat
+kubectl wait -n batch --for=condition=complete job/heartbeat-now --timeout=60s
+kubectl logs -n batch job/heartbeat-now
+kubectl get cronjob,job -n batch
+```
+
+Clean up:
+
+```bash
+kubectl delete namespace batch
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A Job runs Pods until `completions` Pods have succeeded, with at most `parallelism` Pods at the same time.
+- `restartPolicy` must be `Never` (new Pod after a failure) or `OnFailure` (container restart in the same Pod). `backoffLimit` limits the retries and `activeDeadlineSeconds` limits the total time.
+- `ttlSecondsAfterFinished` removes finished Jobs. `suspend` pauses a Job or a CronJob.
+- A CronJob creates Jobs from `jobTemplate` on a cron schedule. `concurrencyPolicy`, `startingDeadlineSeconds`, and the history limits control the runs.
+- `kubectl create job NAME --from=cronjob/NAME` starts a run of a CronJob immediately.

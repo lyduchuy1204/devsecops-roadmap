@@ -1,0 +1,366 @@
+---
+title: ConfigMaps
+description: Keep configuration outside the container image with a ConfigMap, then give it to containers as environment variables or as files.
+---
+
+A container image should be the same in every environment. The settings that change, such as a log level, a URL, or a whole configuration file, belong outside the image. A **ConfigMap** is the API object that stores these settings as key-value pairs. A Pod reads them as environment variables or as files.
+
+## What a ConfigMap is
+
+A ConfigMap has no `spec`. It has two data fields:
+
+- `data` holds UTF-8 text. Each key maps to a string.
+- `binaryData` holds binary content as base64 strings.
+
+A key can hold a short value (`LOG_LEVEL: debug`) or the full text of a file. The ConfigMap does not treat them differently. What matters is how the Pod consumes the key.
+
+Rules to remember:
+
+- A ConfigMap holds at most 1 MiB of data. Larger files need a volume or another store.
+- A key can use letters, digits, `-`, `_`, and `.`.
+- The Pod and the ConfigMap must be in the same namespace.
+- A ConfigMap gives no secrecy. Put passwords and tokens in a [Secret](/learn/kubernetes/configuration/secrets).
+
+```mermaid One ConfigMap, two ways to consume it
+flowchart LR
+    cm["ConfigMap web-config<br/>APP_COLOR: blue<br/>app.properties: (file text)"]
+    kubelet["kubelet on the node"]
+    subgraph pod["Pod web"]
+        env["Environment variable<br/>APP_COLOR=blue<br/>(copied once at container start)"]
+        file["File in a volume<br/>/etc/web/app.properties<br/>(kept in sync)"]
+    end
+    cm --> kubelet
+    kubelet -- "env, envFrom" --> env
+    kubelet -- "configMap volume" --> file
+```
+
+The kubelet on the node reads the ConfigMap when it starts the containers of a Pod. For an environment variable, it copies the value once. For a volume, it writes each key as a file and keeps the files in sync with the ConfigMap.
+
+## Manifest
+
+```yaml title="web-config.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  APP_COLOR: blue
+  APP_MODE: production
+  app.properties: |
+    cache.enabled=true
+    cache.ttl=300
+```
+
+- `APP_COLOR` and `APP_MODE` are short values. They fit well in environment variables.
+- `app.properties` holds a whole file. The `|` sign keeps the line breaks.
+- Every value is a string. Quote a value that YAML reads as a number or a boolean, for example `"8080"` or `"true"`. Without the quotes, the API server rejects the manifest.
+
+## Create a ConfigMap
+
+`kubectl create configmap` builds the object from values on the command line or from files. The short resource name is `cm`.
+
+```bash
+# From literal values
+kubectl create configmap web-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=production
+
+# From a file: the key is the file name, the value is the file content
+kubectl create configmap web-files --from-file=app.properties
+
+# From a file, with a key name that you choose
+kubectl create configmap web-files2 --from-file=settings=app.properties
+
+# From a directory: one key for each regular file in it
+kubectl create configmap web-dir --from-file=./config/
+
+# From an env file: one key for each KEY=value line
+kubectl create configmap web-env --from-env-file=app.env
+```
+
+`--from-file` and `--from-env-file` read the same file in different ways. Take a file `app.env` with the two lines `LOG_LEVEL=debug` and `APP_PORT=8080`:
+
+| Flag | Result |
+| --- | --- |
+| `--from-file=app.env` | One key, `app.env`. Its value is the whole file. |
+| `--from-env-file=app.env` | Two keys, `LOG_LEVEL` and `APP_PORT`. |
+
+In an env file, each line has the form `KEY=value`. Blank lines and lines that start with `#` are ignored. Quotation marks are not removed, so they become part of the value.
+
+To get a manifest and not an object in the cluster, add `--dry-run=client -o yaml`:
+
+```bash
+kubectl create configmap web-config --from-literal=APP_COLOR=blue --dry-run=client -o yaml > web-config.yaml
+```
+
+Check the result:
+
+```bash
+kubectl get configmap web-config -o yaml
+kubectl describe configmap web-config
+```
+
+## Use a ConfigMap as environment variables
+
+A container has two fields for this:
+
+- `env[].valueFrom.configMapKeyRef` reads one key. You choose the name of the variable.
+- `envFrom[].configMapRef` reads all keys. Each key becomes the name of a variable. An optional `prefix` is added in front of every name.
+
+```yaml title="web-env.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-env
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    env:
+    - name: COLOR
+      valueFrom:
+        configMapKeyRef:
+          name: web-config
+          key: APP_COLOR
+    envFrom:
+    - prefix: CFG_
+      configMapRef:
+        name: web-config
+```
+
+```bash
+kubectl apply -f web-env.yaml
+kubectl exec web-env -- printenv COLOR CFG_APP_MODE
+```
+
+```text
+blue
+production
+```
+
+Details that cause problems:
+
+- `envFrom` turns every key into a variable, also `app.properties`, which becomes `CFG_app.properties`. Kubernetes accepts any printable ASCII character except `=` in a variable name, but many programs and shells cannot read a name with a dot. Keep variable-like keys and file-like keys in separate ConfigMaps when you use `envFrom`.
+- When the same variable comes from `envFrom` and from `env`, the value in `env` wins. Between two `envFrom` sources, the last one wins.
+- You can use the variable in `command` and `args` with the `$(VAR)` syntax. See [Commands, args, and env](/learn/kubernetes/configuration/commands-args-and-env).
+
+## Use a ConfigMap as files
+
+Add a `configMap` volume to the Pod and mount it in the container. Each key becomes a file in the mount directory. The file name is the key and the file content is the value.
+
+```yaml title="web-files.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-files
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    volumeMounts:
+    - name: config
+      mountPath: /etc/web
+      readOnly: true
+  volumes:
+  - name: config
+    configMap:
+      name: web-config
+      items:
+      - key: app.properties
+        path: app.properties
+```
+
+- Without `items`, the volume has one file for each key: three files for `web-config`.
+- With `items`, the volume has only the listed keys. `path` sets the file name and can contain a sub-directory, for example `conf/app.properties`.
+- Files get the mode `0644`. Change it with `defaultMode` on the volume or with `mode` on one item.
+- The volume replaces the whole directory at `mountPath`. Files that the image has in this directory are hidden.
+
+### Mount one file with subPath
+
+To add one file to a directory that already has files, mount a single key with `subPath`:
+
+```yaml title="web-subpath.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-subpath
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    volumeMounts:
+    - name: config
+      mountPath: /usr/share/nginx/html/app.properties
+      subPath: app.properties
+  volumes:
+  - name: config
+    configMap:
+      name: web-config
+```
+
+The other files in `/usr/share/nginx/html` stay in place.
+
+<Callout type="warning" title="subPath mounts do not update">
+A container that mounts a ConfigMap with `subPath` never receives later changes of the ConfigMap. The file keeps the content from the time the container started.
+</Callout>
+
+## What happens when the ConfigMap changes
+
+Change a ConfigMap with `kubectl edit configmap web-config` or apply a changed manifest. Running Pods react in different ways:
+
+| How the container uses the key | Does it see the new value without a restart? |
+| --- | --- |
+| Environment variable (`env`, `envFrom`) | No. The value is copied when the container starts. |
+| `$(VAR)` in `command` or `args` | No. |
+| Volume | Yes, after a delay. |
+| Volume mount with `subPath` | No. |
+
+For a volume, the delay can be as long as the kubelet sync period (one minute by default) plus the delay of the kubelet cache. The kubelet writes the new files to a new directory and switches a symbolic link, so the application never sees a half-written file. The application still has to read the file again.
+
+To make a Deployment read new environment values, restart its Pods (see [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets)):
+
+```bash
+kubectl rollout restart deployment/web
+```
+
+## Immutable ConfigMaps
+
+Set `immutable: true` at the top level of the manifest to lock a ConfigMap:
+
+```yaml title="web-config-v1.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config-v1
+data:
+  APP_COLOR: blue
+immutable: true
+```
+
+After that you cannot change `data` or `binaryData`, and you cannot remove the `immutable` field. You can only delete the ConfigMap and create it again. Pods that mounted the deleted ConfigMap keep the old mount, so recreate them too.
+
+An immutable ConfigMap protects you from an accidental change that breaks running applications. It also lowers the load on `kube-apiserver`, because the kubelet stops watching it. A common pattern is one ConfigMap for each version of the configuration (`web-config-v1`, `web-config-v2`). You change the name in the Deployment, and this starts a rollout. Kustomize automates this pattern with a hash suffix, see [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize).
+
+## Missing ConfigMaps and optional references
+
+Create the ConfigMap before the Pod that uses it. If the ConfigMap or the key does not exist, the Pod does not start:
+
+- With an environment variable, the container stays in the status `CreateContainerConfigError`.
+- With a volume, the Pod stays in `ContainerCreating` and has a `FailedMount` event.
+
+`kubectl describe pod` shows the name of the missing ConfigMap in the events. The kubelet keeps trying, so the Pod starts soon after you create the ConfigMap.
+
+To let the Pod start without the ConfigMap, add `optional: true` under `configMapKeyRef`, under `configMapRef`, or under the `configMap` volume. The variable is then not set, or the volume is empty.
+
+Static Pods cannot refer to a ConfigMap or to any other API object.
+
+<Callout type="exam">
+Do not write a ConfigMap by hand. Create it with `kubectl create configmap`, and add `--dry-run=client -o yaml` when the task asks for a file. Read the task carefully: `--from-file` gives one key for each file, `--from-env-file` gives one key for each line. For the Pod part, generate a manifest with `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml`, then add `env` or `volumes`. `kubectl explain pod.spec.containers.env.valueFrom` shows the field names.
+</Callout>
+
+## Practice
+
+<Lab title="Create two ConfigMaps and use them in a Pod">
+
+Work in a new namespace `demo`.
+
+1. Create a ConfigMap `app-settings` with the keys `LOG_LEVEL=debug` and `APP_PORT=8080`.
+2. Create a file `index.html` with the text `Hello from a ConfigMap`. Create a ConfigMap `web-content` from this file.
+3. Create a Pod `web` with the image `nginx:1.29`. The container has an environment variable `LOG_LEVEL` that takes its value from the key `LOG_LEVEL` of `app-settings`. The ConfigMap `web-content` is mounted at `/usr/share/nginx/html`.
+4. Change `LOG_LEVEL` to `info` and the text of the page to `Updated page`. Do not restart the Pod. Which of the two changes does the container see?
+
+<Solution>
+
+Create the namespace and the two ConfigMaps:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo create configmap app-settings --from-literal=LOG_LEVEL=debug --from-literal=APP_PORT=8080
+echo "Hello from a ConfigMap" > index.html
+kubectl -n demo create configmap web-content --from-file=index.html
+```
+
+Generate a Pod manifest and add the `env`, `volumeMounts`, and `volumes` parts:
+
+```bash
+kubectl -n demo run web --image=nginx:1.29 --dry-run=client -o yaml > web.yaml
+```
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    run: web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    env:
+    - name: LOG_LEVEL
+      valueFrom:
+        configMapKeyRef:
+          name: app-settings
+          key: LOG_LEVEL
+    volumeMounts:
+    - name: content
+      mountPath: /usr/share/nginx/html
+      readOnly: true
+  volumes:
+  - name: content
+    configMap:
+      name: web-content
+```
+
+Create the Pod and check both values:
+
+```bash
+kubectl apply -f web.yaml
+kubectl -n demo exec web -- printenv LOG_LEVEL
+kubectl -n demo exec web -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+debug
+Hello from a ConfigMap
+```
+
+Change both ConfigMaps:
+
+```bash
+kubectl -n demo patch configmap app-settings --type merge -p '{"data":{"LOG_LEVEL":"info"}}'
+echo "Updated page" > index.html
+kubectl -n demo create configmap web-content --from-file=index.html --dry-run=client -o yaml | kubectl -n demo replace -f -
+```
+
+Wait one or two minutes, then run the two `exec` commands again:
+
+```text
+debug
+Updated page
+```
+
+The file in the volume changed. The environment variable still has the old value, because the kubelet copied it when the container started. Recreate the Pod to get the new value:
+
+```bash
+kubectl replace --force -f web.yaml
+kubectl -n demo exec web -- printenv LOG_LEVEL
+```
+
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A ConfigMap stores configuration as key-value pairs in `data` and `binaryData`, at most 1 MiB, in the same namespace as the Pods that use it.
+- Create it with `kubectl create configmap` and `--from-literal`, `--from-file`, or `--from-env-file`.
+- A Pod reads a ConfigMap as environment variables (`configMapKeyRef`, `envFrom`) or as files in a `configMap` volume.
+- Files in a volume follow changes of the ConfigMap after a delay. Environment variables and `subPath` mounts do not.
+- `immutable: true` locks the data. A missing ConfigMap stops the Pod from starting unless the reference has `optional: true`.
