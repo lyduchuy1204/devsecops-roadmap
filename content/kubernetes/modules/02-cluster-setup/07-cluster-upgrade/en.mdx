@@ -1,0 +1,431 @@
+---
+title: Upgrade a kubeadm Cluster
+description: Upgrade a kubeadm cluster from v1.37 to v1.38 in the supported order, control plane first and workers after, with drain and uncordon on every node.
+---
+
+The Kubernetes project maintains only the three most recent minor releases, and each release gets about one year of patches. A cluster that is not upgraded soon runs a version without security fixes. This lesson upgrades the kubeadm cluster of this course (`cp1`, `worker1`, `worker2`) from v1.37.4 to v1.38.0.
+
+## Versions and the skew policy
+
+A Kubernetes version has the form `x.y.z`: major, minor, patch.
+
+- A **patch upgrade** (1.38.0 to 1.38.2) brings bug fixes. The package repository stays the same.
+- A **minor upgrade** (1.37 to 1.38) brings new features and API changes. You must switch the package repository.
+
+You cannot skip a minor version. To go from 1.36 to 1.38, upgrade to 1.37 first.
+
+During an upgrade the components run different versions for a short time. The **version skew policy** says which differences are supported. The table shows the rules for a cluster where `kube-apiserver` runs 1.38:
+
+| Component | Rule | Supported versions |
+| --- | --- | --- |
+| `kube-apiserver` (HA cluster) | Newest and oldest instance are within one minor version | 1.38, 1.37 |
+| `kube-controller-manager`, `kube-scheduler`, `cloud-controller-manager` | Not newer than `kube-apiserver`, at most one minor version older | 1.38, 1.37 |
+| `kubelet` | Not newer than `kube-apiserver`, at most three minor versions older | 1.38, 1.37, 1.36, 1.35 |
+| `kube-proxy` | Not newer than `kube-apiserver`, at most three minor versions older | 1.38, 1.37, 1.36, 1.35 |
+| `kubectl` | One minor version newer or older than `kube-apiserver` | 1.39, 1.38, 1.37 |
+
+kubeadm has its own rule: the kubeadm binary that upgrades a node must have the same minor version as the kubeadm that managed the node before, or be one minor version newer.
+
+These rules decide the order. The kubelet must never be newer than the API server, so the control plane goes first. The kubelet may be older, so you can upgrade the workers later, one by one.
+
+## Upgrade order
+
+```mermaid Upgrade order for a kubeadm cluster
+flowchart LR
+    old["All nodes run v1.37"] --> first["First control plane node (cp1)<br/>kubeadm upgrade apply v1.38.0"]
+    first --> others["Other control plane nodes<br/>kubeadm upgrade node"]
+    others --> w1["worker1<br/>kubeadm upgrade node"]
+    w1 --> w2["worker2<br/>kubeadm upgrade node"]
+    w2 --> new["All nodes run v1.38"]
+```
+
+Work on one node at a time. The steps on each node follow the same pattern:
+
+```mermaid Steps on one node
+flowchart LR
+    repo["Switch the package<br/>repository to v1.38"] --> adm["Upgrade kubeadm"]
+    adm --> up["kubeadm upgrade<br/>(apply or node)"]
+    up --> drain["kubectl drain"]
+    drain --> kubelet["Upgrade kubelet<br/>and restart it"]
+    kubelet --> uncordon["kubectl uncordon"]
+```
+
+The new kubeadm binary comes first, because it knows how to configure the new version. The kubelet package comes last, on a drained node.
+
+## Before you start
+
+- Read the [release notes](https://git.k8s.io/kubernetes/CHANGELOG) of the new version. Look for removed APIs and changed defaults.
+- Check that every node is `Ready` with `kubectl get nodes`. `kubeadm upgrade` checks this too, together with the health of the control plane.
+- Save an etcd snapshot. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+- `kubeadm upgrade` does not touch your workloads, but all containers restart after the upgrade, because the container spec hash changes.
+
+<Callout type="warning" title="cgroup v2 is required by default">
+In v1.38 the kubelet configuration option `failCgroupV1` is `true` by default, so the kubelet on Linux supports only cgroup v2. Run `stat -fc %T /sys/fs/cgroup/` on each node before the upgrade. The output must be `cgroup2fs`.
+</Callout>
+
+## Upgrade the first control plane node
+
+Run these steps on `cp1`. It has the file `/etc/kubernetes/admin.conf`, which `kubeadm upgrade` needs.
+
+<Steps>
+
+### Switch the package repository to v1.38
+
+Each minor version has its own repository on `pkgs.k8s.io`. Change `v1.37` to `v1.38` in the repository file, then list the available kubeadm versions. The file can have a different name on your system.
+
+<Tabs labels={["Debian and Ubuntu", "RHEL and Fedora"]}>
+<Tab>
+
+```bash
+sudo sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
+cat /etc/apt/sources.list.d/kubernetes.list
+```
+
+```text
+deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.38/deb/ /
+```
+
+```bash
+sudo apt update
+sudo apt-cache madison kubeadm
+```
+
+</Tab>
+<Tab>
+
+```bash
+sudo sed -i 's/v1.37/v1.38/g' /etc/yum.repos.d/kubernetes.repo
+cat /etc/yum.repos.d/kubernetes.repo
+```
+
+```ini
+[kubernetes]
+name=Kubernetes
+baseurl=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key
+exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+```
+
+```bash
+sudo dnf list --showduplicates kubeadm --disableexcludes=kubernetes
+```
+
+</Tab>
+</Tabs>
+
+The list shows package versions such as `1.38.0-1.1`. Pick the latest patch of 1.38. This lesson uses 1.38.0.
+
+On systems with DNF5 (Fedora 41 and later, RHEL 10 and later), replace `--disableexcludes=kubernetes` with `--setopt=disable_excludes=kubernetes` in every `dnf` command of this lesson.
+
+### Upgrade kubeadm
+
+The packages are on hold (apt) or excluded (dnf), so a normal system update does not change them. Release kubeadm, install the new version, and hold it again.
+
+<Tabs labels={["Debian and Ubuntu", "RHEL and Fedora"]}>
+<Tab>
+
+```bash
+sudo apt-mark unhold kubeadm && \
+sudo apt-get update && sudo apt-get install -y kubeadm='1.38.0-*' && \
+sudo apt-mark hold kubeadm
+```
+
+</Tab>
+<Tab>
+
+```bash
+sudo dnf install -y kubeadm-'1.38.0-*' --disableexcludes=kubernetes
+```
+
+</Tab>
+</Tabs>
+
+Check the result:
+
+```bash
+kubeadm version
+```
+
+### Check the upgrade plan
+
+```bash
+sudo kubeadm upgrade plan
+```
+
+The command checks that the cluster can be upgraded and prints the versions you can upgrade to. Nothing changes yet. Fix every problem that it reports before you continue.
+
+### Apply the upgrade
+
+```bash
+sudo kubeadm upgrade apply v1.38.0
+```
+
+kubeadm asks for confirmation. Then it pulls the new images and replaces the static Pod manifests of `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and `etcd` one after the other. If a component does not come up, kubeadm rolls it back. It also renews the certificates that it manages on this node and upgrades the CoreDNS and kube-proxy addons. The API server restarts, so `kubectl` can fail for a few seconds.
+
+The command ends with this line:
+
+```text
+[upgrade/successful] SUCCESS! Your cluster was upgraded to "v1.38.0". Enjoy!
+```
+
+After this step, check the documentation of your CNI plugin. Some plugins need their own upgrade for a new Kubernetes version.
+
+### Drain the node
+
+```bash
+kubectl drain cp1 --ignore-daemonsets
+```
+
+The command marks `cp1` as unschedulable and evicts its Pods, for example CoreDNS. The static Pods of the control plane stay.
+
+### Upgrade kubelet and kubectl
+
+<Tabs labels={["Debian and Ubuntu", "RHEL and Fedora"]}>
+<Tab>
+
+```bash
+sudo apt-mark unhold kubelet kubectl && \
+sudo apt-get update && sudo apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*' && \
+sudo apt-mark hold kubelet kubectl
+```
+
+</Tab>
+<Tab>
+
+```bash
+sudo dnf install -y kubelet-'1.38.0-*' kubectl-'1.38.0-*' --disableexcludes=kubernetes
+```
+
+</Tab>
+</Tabs>
+
+Restart the kubelet:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+```
+
+### Uncordon the node
+
+```bash
+kubectl uncordon cp1
+kubectl get nodes
+```
+
+```text
+NAME      STATUS   ROLES           AGE   VERSION
+cp1       Ready    control-plane   40d   v1.38.0
+worker1   Ready    <none>          40d   v1.37.4
+worker2   Ready    <none>          40d   v1.37.4
+```
+
+</Steps>
+
+The `VERSION` column shows the version of the kubelet on each node, not the version of the API server. It changes only after you upgrade and restart the kubelet.
+
+### Other control plane nodes
+
+A cluster with a [highly available control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) has more control plane nodes. Upgrade them one at a time, after the first one. The steps are the same with two differences:
+
+- Run `sudo kubeadm upgrade node` instead of `sudo kubeadm upgrade apply v1.38.0`.
+- Do not run `kubeadm upgrade plan`, and do not upgrade the CNI plugin again.
+
+kubeadm upgrades CoreDNS and kube-proxy only after all control plane nodes run the new version.
+
+## Upgrade the worker nodes
+
+Upgrade one worker at a time, so the other nodes can run the evicted Pods. The steps for `worker1`:
+
+<Steps>
+
+### Upgrade kubeadm and kubectl on the worker
+
+On `worker1`, switch the package repository to v1.38 in the same way as on `cp1`. Then upgrade kubeadm and kubectl together, so `kubectl` on the node stays within the supported skew.
+
+<Tabs labels={["Debian and Ubuntu", "RHEL and Fedora"]}>
+<Tab>
+
+```bash
+sudo apt-mark unhold kubeadm kubectl && \
+sudo apt-get update && sudo apt-get install -y kubeadm='1.38.0-*' kubectl='1.38.0-*' && \
+sudo apt-mark hold kubeadm kubectl
+```
+
+</Tab>
+<Tab>
+
+```bash
+sudo dnf install -y kubeadm-'1.38.0-*' kubectl-'1.38.0-*' --disableexcludes=kubernetes
+```
+
+</Tab>
+</Tabs>
+
+### Upgrade the kubelet configuration
+
+```bash
+sudo kubeadm upgrade node
+```
+
+On a worker, this command only downloads the cluster configuration and upgrades the local kubelet configuration.
+
+### Drain the worker
+
+Run this command on `cp1`, where `kubectl` has admin access:
+
+```bash
+kubectl drain worker1 --ignore-daemonsets
+```
+
+### Upgrade the kubelet
+
+Back on `worker1`:
+
+<Tabs labels={["Debian and Ubuntu", "RHEL and Fedora"]}>
+<Tab>
+
+```bash
+sudo apt-mark unhold kubelet && \
+sudo apt-get update && sudo apt-get install -y kubelet='1.38.0-*' && \
+sudo apt-mark hold kubelet
+```
+
+</Tab>
+<Tab>
+
+```bash
+sudo dnf install -y kubelet-'1.38.0-*' --disableexcludes=kubernetes
+```
+
+</Tab>
+</Tabs>
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+```
+
+### Uncordon the worker
+
+On `cp1`:
+
+```bash
+kubectl uncordon worker1
+```
+
+</Steps>
+
+Repeat the steps for `worker2`. Then check that all nodes are `Ready` and show `v1.38.0`:
+
+```bash
+kubectl get nodes
+```
+
+## What drain does
+
+`kubectl drain` does two things. It cordons the node, so the scheduler places no new Pods on it. Then it evicts the Pods, and their controllers create replacements on other nodes. `kubectl uncordon` only removes the unschedulable mark. It does not move Pods back.
+
+Drain stops with an error when it finds Pods that it cannot evict safely. These flags tell it what to do:
+
+| Flag | Use it when | Effect |
+| --- | --- | --- |
+| `--ignore-daemonsets` | The node runs DaemonSet Pods (almost always: kube-proxy, CNI) | Drain skips these Pods. They keep running on the node. |
+| `--delete-emptydir-data` | Pods use `emptyDir` volumes | Drain evicts them. The data in the `emptyDir` is lost. |
+| `--force` | Pods have no controller (bare Pods) | Drain deletes them. Nothing creates them again. |
+| `--timeout` | You do not want to wait without limit | Drain gives up after this time, for example `--timeout=120s`. |
+
+Drain uses the Eviction API, so it respects every PodDisruptionBudget (PDB). If an eviction would break a budget, the API refuses it, and drain tries again every few seconds:
+
+```text
+error when evicting pods/"web-7c5ddbdf54-x8k2p" -n "demo" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+```
+
+The drain blocks until the budget allows the eviction. A PDB with `minAvailable: 2` on a Deployment with two replicas never allows it. List the budgets with `kubectl get pdb -A`, then add a replica or correct the PDB. The flag `--disable-eviction` deletes the Pods and ignores all budgets, so avoid it. See [Topology, priority, and preemption](/learn/kubernetes/scheduling/topology-priority-and-preemption) for the PDB object and [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes) for more drain problems.
+
+## When the upgrade fails
+
+- `kubeadm upgrade` is idempotent. If it stopped in the middle, for example after a reboot, run the same command again.
+- `sudo kubeadm upgrade apply --force` repairs a bad state without a change of version.
+- kubeadm writes backups to `/etc/kubernetes/tmp`: the folder `kubeadm-backup-etcd-...` holds the etcd data of this node, and `kubeadm-backup-manifests-...` holds the old static Pod manifests. If the automatic rollback fails, copy them back to `/var/lib/etcd` and `/etc/kubernetes/manifests`. Delete the folders yourself after a good upgrade.
+- If the kubelet does not start after the upgrade, read `systemctl status kubelet` and `journalctl -xeu kubelet`.
+
+<Lab title="Upgrade the control plane node cp1 to v1.38.0">
+
+The cluster runs Kubernetes v1.37.4. The node `cp1` uses apt packages from `pkgs.k8s.io`.
+
+Upgrade `cp1` to v1.38.0:
+
+- Upgrade kubeadm, then upgrade the control plane components with kubeadm.
+- Drain `cp1` before you upgrade the kubelet.
+- Upgrade kubelet and kubectl, and restart the kubelet.
+- At the end, `cp1` must be `Ready`, schedulable, and show `v1.38.0`.
+
+Do not upgrade the worker nodes.
+
+<Solution>
+
+Connect to the node and become root:
+
+```bash
+ssh cp1
+sudo -i
+```
+
+Switch the repository and upgrade kubeadm:
+
+```bash
+sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
+apt-get update
+apt-cache madison kubeadm
+apt-mark unhold kubeadm
+apt-get install -y kubeadm='1.38.0-*'
+apt-mark hold kubeadm
+kubeadm version
+```
+
+Upgrade the control plane:
+
+```bash
+kubeadm upgrade plan
+kubeadm upgrade apply v1.38.0
+```
+
+Drain the node, upgrade kubelet and kubectl, and restart the kubelet:
+
+```bash
+kubectl drain cp1 --ignore-daemonsets
+apt-mark unhold kubelet kubectl
+apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*'
+apt-mark hold kubelet kubectl
+systemctl daemon-reload
+systemctl restart kubelet
+```
+
+Make the node schedulable again and check:
+
+```bash
+kubectl uncordon cp1
+kubectl get nodes
+kubectl -n kube-system get pods -o wide
+```
+
+`cp1` shows `Ready` and `v1.38.0`, without `SchedulingDisabled`. The workers still show `v1.37.4`, which the skew policy allows. If `kubectl` as root has no configuration, run `export KUBECONFIG=/etc/kubernetes/admin.conf` first.
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+A CKA upgrade task names the node and the exact target version. Upgrade only that node, and use the version from the task in the package name and in `kubeadm upgrade apply`. The page "Upgrading kubeadm clusters" on kubernetes.io has every command. Open it and copy from it. The steps people forget most: `systemctl daemon-reload` with `systemctl restart kubelet`, and `kubectl uncordon` at the end. Run `kubectl drain` and `kubectl uncordon` where `kubectl` has admin access, not on a worker.
+</Callout>
+
+## Summary
+
+- Upgrade one minor version at a time, and never run a kubelet that is newer than `kube-apiserver`.
+- Order: first control plane node (`kubeadm upgrade apply`), other control plane nodes (`kubeadm upgrade node`), then the workers one by one.
+- On each node: switch the repository, upgrade kubeadm, run `kubeadm upgrade`, drain, upgrade and restart the kubelet, uncordon.
+- `kubectl drain` needs `--ignore-daemonsets` on almost every node, and a PodDisruptionBudget can block it.
+- `kubeadm upgrade` renews the certificates it manages. See [Cluster certificates](/learn/kubernetes/security/cluster-certificates).

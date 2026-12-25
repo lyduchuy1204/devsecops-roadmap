@@ -1,0 +1,326 @@
+---
+title: kind
+description: Chạy Kubernetes cluster trong Docker bằng kind. Tạo cluster nhiều node và cluster HA từ file cấu hình, chọn version Kubernetes, map port và load image local.
+---
+
+kind là viết tắt của "Kubernetes in Docker". Nó chạy mỗi node của cluster dưới dạng một container. Một cluster ba node khởi động trong một hai phút, và bạn xóa nó chỉ bằng một lệnh. Chính project Kubernetes dùng kind để test Kubernetes, và đây là một tool tốt để luyện tập hằng ngày.
+
+## kind hoạt động như thế nào
+
+Mỗi node là một container mà kind tạo ra từ một **node image** (`kindest/node`). Node image chứa container runtime (containerd), kubelet và kubeadm. kind chạy `kubeadm init` trên control plane node đầu tiên và `kubeadm join` trên mọi node còn lại. Bên trong các node container, control plane chạy dưới dạng static Pod, giống như trên một cluster bạn tự dựng bằng kubeadm.
+
+```mermaid Kiến trúc của kind: mỗi node là một container
+flowchart LR
+    kubectl["kubectl trên máy của bạn"] -->|"127.0.0.1:port ngẫu nhiên"| cp
+    subgraph docker["Docker (hoặc Podman, nerdctl)"]
+        cp["Container lab-control-plane<br/>kubelet, containerd,<br/>static Pod của control plane"]
+        w1["Container lab-worker<br/>kubelet, containerd"]
+        w2["Container lab-worker2<br/>kubelet, containerd"]
+    end
+    cp --- w1
+    cp --- w2
+```
+
+Sau khi kubeadm chạy xong, kind cài thêm hai thứ: một network plugin đơn giản (kindnetd) và một StorageClass cho PersistentVolumeClaim. kind tự tìm Docker, Podman hoặc nerdctl trên máy của bạn. Muốn ép dùng một engine cụ thể, hãy đặt `KIND_EXPERIMENTAL_PROVIDER` thành `docker`, `podman` hoặc `nerdctl`.
+
+## Cài kind
+
+kind cần Docker, Podman hoặc nerdctl. Nó không cần `kubectl`, nhưng bạn cần `kubectl` để dùng cluster. Xem bài [Các cách dựng cluster](/learn/kubernetes/cluster-setup/setup-options).
+
+<Tabs labels={["Linux", "macOS", "Windows"]}>
+<Tab>
+
+Dùng binary release cho x86-64. Trên ARM64, hãy thay `amd64` bằng `arm64`.
+
+```bash
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+```
+
+</Tab>
+<Tab>
+
+Với Homebrew:
+
+```bash
+brew install kind
+```
+
+Hoặc dùng binary release. Lệnh này dành cho Apple Silicon. Trên máy Mac dùng chip Intel, hãy thay `arm64` bằng `amd64`.
+
+```bash
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-darwin-arm64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+```
+
+</Tab>
+<Tab>
+
+Với package manager, hãy chạy một trong các lệnh sau:
+
+```bash
+winget install Kubernetes.kind
+choco install kind
+```
+
+Hoặc tải binary release trong PowerShell rồi chuyển nó vào một thư mục nằm trong `PATH`:
+
+```bash
+curl.exe -Lo kind-windows-amd64.exe https://kind.sigs.k8s.io/dl/v0.33.0/kind-windows-amd64
+```
+
+</Tab>
+</Tabs>
+
+Nếu bạn dùng Go, lệnh `go install sigs.k8s.io/kind@v0.33.0` cũng dùng được. Các package của Homebrew, winget và Chocolatey do cộng đồng duy trì, không phải do project kind.
+
+```bash
+kind version
+```
+
+## Tạo và xóa cluster
+
+```bash
+kind create cluster
+```
+
+Lệnh này tạo một cluster tên `kind` có một node. Node đó là control plane và cũng chạy các Pod của bạn. kind thêm một context tên `kind-kind` vào file kubeconfig và đặt nó làm context hiện tại.
+
+Các flag hữu ích nhất:
+
+| Flag | Tác dụng |
+| --- | --- |
+| `--name lab` | Đặt tên cluster. Khi đó context là `kind-lab`. |
+| `--config kind.yaml` | Đọc danh sách node và các thiết lập khác từ file cấu hình |
+| `--image kindest/node:...` | Dùng node image khác, qua đó chọn version Kubernetes |
+| `--wait 2m` | Chờ tới khi control plane sẵn sàng. Giá trị phải có đơn vị thời gian. |
+
+Liệt kê cluster và node, rồi xóa:
+
+```bash
+kind get clusters
+kind get nodes --name lab
+kind delete cluster --name lab
+```
+
+Nếu không có `--name`, `kind delete cluster` xóa cluster tên `kind`. Xóa một cluster không tồn tại sẽ không báo lỗi.
+
+## Cluster nhiều node với file cấu hình
+
+File cấu hình mô tả các node. File dưới đây tạo một control plane node và hai worker:
+
+```yaml title="kind-3nodes.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: lab
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+  labels:
+    disktype: ssd
+```
+
+```bash
+kind create cluster --config kind-3nodes.yaml
+```
+
+File này đặt tên `lab`, nên các node là những container `lab-control-plane`, `lab-worker` và `lab-worker2`. Field `labels` gắn label cho node, và bạn dùng được các label này với `nodeSelector`. Flag trên command line được ưu tiên hơn cùng thiết lập trong file, nên `--name test` sẽ thay cho `lab`.
+
+Các worker container dùng chung CPU và memory của máy bạn. Thêm worker không làm tăng tài nguyên thật. Các worker này hữu ích để quan sát scheduling, DaemonSet, drain và rolling update trên nhiều node.
+
+### Control plane có tính sẵn sàng cao
+
+Thêm control plane node để thử một control plane có nhiều API server:
+
+```yaml title="kind-ha.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: control-plane
+- role: control-plane
+- role: worker
+- role: worker
+```
+
+Khi có nhiều hơn một control plane node, kind còn khởi động một container tên `<name>-external-load-balancer`. Đây là load balancer đứng trước các API server và nó không phải là Kubernetes node. Xem bài [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) để biết cơ chế này hoạt động như thế nào trên máy thật.
+
+## Chọn version Kubernetes
+
+Mỗi bản release của kind có một node image mặc định. Với kind v0.33, đó là Kubernetes v1.37.0. Release note liệt kê các image được build cho bản release đó, mỗi image kèm một digest `sha256`. Hãy dùng digest, vì chỉ digest mới bảo đảm image khớp với version kind của bạn.
+
+```yaml title="kind-version.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+- role: worker
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+```
+
+Trên command line, flag `--image` cũng làm được việc tương tự. Các image của kind v0.33 trải từ v1.34 tới v1.37.
+
+<Callout type="note" title="Kubernetes v1.38 trên kind">
+Tại thời điểm viết bài này, kind v0.33 là bản mới nhất và chưa có image v1.38 dựng sẵn. Bạn có thể tự build một image từ file release chính thức bằng `kind build node-image --type release v1.38.0`, rồi truyền kết quả vào bằng `--image`. Việc build cần nhiều tài nguyên hơn: tài liệu của kind yêu cầu ít nhất 6 GB, tốt nhất là 8 GB, memory cho máy ảo Docker trên macOS và Windows. Hãy xem release note trước, vì một bản kind mới hơn có thể đã có sẵn image v1.38.
+</Callout>
+
+## Truy cập ứng dụng: port mapping
+
+Các node là container. Trên Linux không dùng Docker Desktop, máy của bạn truy cập trực tiếp được IP của node. Với Docker Desktop trên macOS, Windows hoặc Linux thì không, nên bạn phải map port từ máy của bạn vào một node bằng `extraPortMappings`. Mapping này được thiết lập lúc tạo cluster.
+
+Cấu hình sau chuyển port 8080 trên máy bạn tới port 30080 của control plane node:
+
+```yaml title="kind-ports.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30080
+    hostPort: 8080
+    listenAddress: "127.0.0.1"
+    protocol: TCP
+- role: worker
+```
+
+Với NodePort Service, `containerPort` phải trùng số với `nodePort` của Service:
+
+```yaml title="web-nodeport.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+  - port: 80
+    targetPort: 80
+    nodePort: 30080
+```
+
+Khi đó `curl http://127.0.0.1:8080` sẽ tới các Pod có label `app: web`, dù chúng chạy ở node nào.
+
+### LoadBalancer Service và Ingress
+
+Với Service kiểu LoadBalancer, project kind cung cấp **Cloud Provider KIND**. Đây là một chương trình riêng mà bạn cài trên máy (`go install sigs.k8s.io/cloud-provider-kind@latest` hoặc một binary release) và để chạy liên tục trong một terminal. Nó theo dõi các cluster kind và cấp external IP cho từng LoadBalancer Service. Từ v0.9.0, nó còn hiện thực Ingress và Gateway API, nên cluster kind không cần Ingress controller của bên thứ ba. Bạn vẫn có thể cài controller khác theo tài liệu riêng của controller đó. Xem bài [Ingress](/learn/kubernetes/services-networking/ingress) và [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+
+Control plane node có label `node.kubernetes.io/exclude-from-external-load-balancers`. Nếu Pod của bạn chạy trên node đó, như trong cluster một node, hãy gỡ label này để load balancer truy cập được các Pod:
+
+```bash
+kubectl label node kind-control-plane node.kubernetes.io/exclude-from-external-load-balancers-
+```
+
+## Load image local
+
+Các node có kho image containerd riêng. Image bạn build bằng Docker chưa có trong cluster cho tới khi bạn load nó vào:
+
+```bash
+docker build -t web:1.0 .
+kind load docker-image web:1.0 --name lab
+```
+
+Lệnh này copy image vào mọi node của cluster `lab`. Nếu không có `--name`, nó dùng cluster `kind`. Image đã lưu thành file tar thì load bằng `kind load image-archive web.tar --name lab`.
+
+Kiểm tra image trên một node bằng `crictl` bên trong node container:
+
+```bash
+docker exec -it lab-control-plane crictl images
+```
+
+Đừng dùng tag `latest` cho image đã load. Với `latest`, hoặc image không có tag, `imagePullPolicy` mặc định là `Always`, và kubelet sẽ thử pull từ registry. Hãy dùng tag theo version, hoặc đặt `imagePullPolicy: IfNotPresent` hay `Never`.
+
+## kubeconfig và context
+
+kind ghi thông tin cluster vào `$HOME/.kube/config`, hoặc vào các file trong `KUBECONFIG` nếu biến này đã được đặt. Các mục context, cluster và user đều có tên `kind-<tên cluster>`.
+
+```bash
+kubectl config get-contexts
+kubectl cluster-info --context kind-lab
+kind get kubeconfig --name lab
+kind export kubeconfig --name lab
+```
+
+`kind get kubeconfig` in ra kubeconfig của cluster. `kind export kubeconfig` ghi lại nó vào file kubeconfig của bạn, ví dụ sau khi bạn lỡ xóa mục đó. Mặc định API server lắng nghe trên `127.0.0.1` với một port ngẫu nhiên, và tài liệu của kind khuyên giữ nó trên địa chỉ loopback. Xem bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+<Callout type="tip" title="Giới hạn của kind">
+kind được làm ra để test và học, không dành cho production. Mọi node dùng chung kernel, CPU và memory của một máy. Bạn không luyện được việc upgrade bằng kubeadm hay cài package trên kind, vì node image đã cố định các version. Network plugin mặc định có thể thay được: đặt `networking.disableDefaultCNI: true` trong file cấu hình rồi cài plugin khác, ví dụ Calico.
+</Callout>
+
+## Thực hành
+
+<Lab title="Tạo cluster 3 node từ file cấu hình">
+
+1. Viết file cấu hình của kind để tạo cluster tên `cka-lab` gồm một control plane node và hai worker. Worker thứ hai phải có label `tier=backend`.
+2. Tạo cluster và chờ control plane tối đa 3 phút.
+3. Chứng minh ba node đều `Ready` và cho biết node nào có label.
+4. Liệt kê các container đang chạy các node.
+5. Xóa cluster.
+
+<Solution>
+
+File cấu hình:
+
+```yaml title="cka-lab.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: cka-lab
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+  labels:
+    tier: backend
+```
+
+Tạo cluster:
+
+```bash
+kind create cluster --config cka-lab.yaml --wait 3m
+```
+
+kind đặt context hiện tại thành `kind-cka-lab`. Kiểm tra các node và label:
+
+```bash
+kubectl get nodes
+kubectl get nodes -l tier=backend
+```
+
+```text
+NAME                    STATUS   ROLES           AGE   VERSION
+cka-lab-control-plane   Ready    control-plane   75s   v1.37.0
+cka-lab-worker          Ready    <none>          55s   v1.37.0
+cka-lab-worker2         Ready    <none>          55s   v1.37.0
+```
+
+Lệnh thứ hai chỉ liệt kê `cka-lab-worker2`. Nếu có node ở trạng thái `NotReady`, hãy chờ vài giây: network plugin khởi động sau khi node join.
+
+Các node là container:
+
+```bash
+kind get nodes --name cka-lab
+docker ps --filter name=cka-lab
+```
+
+Xóa cluster:
+
+```bash
+kind delete cluster --name cka-lab
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- kind chạy mỗi Kubernetes node dưới dạng một container và bootstrap node đó bằng kubeadm.
+- Một file cấu hình có `kind: Cluster` và `apiVersion: kind.x-k8s.io/v1alpha4` định nghĩa các node: một hoặc nhiều control plane và số worker tùy ý.
+- Node image quyết định version Kubernetes. Hãy ghim nó bằng digest `sha256` lấy từ release note.
+- `extraPortMappings` giúp máy của bạn truy cập được NodePort, còn Cloud Provider KIND bổ sung hỗ trợ LoadBalancer, Ingress và Gateway API.
+- Load image local bằng `kind load docker-image`, và tìm cluster trong kubectl qua context `kind-<name>`.

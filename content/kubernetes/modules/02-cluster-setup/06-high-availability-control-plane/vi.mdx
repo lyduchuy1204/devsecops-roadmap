@@ -1,0 +1,335 @@
+---
+title: High Availability Control Plane
+description: Chạy ba control plane node sau một load balancer bằng kubeadm. So sánh stacked etcd và external etcd, hiểu quorum, join control plane node và kiểm tra etcd member.
+---
+
+Cluster ở [bài trước](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) chỉ có một control plane node. Nếu `cp1` hỏng, không ai thay đổi được cluster, và nếu ổ đĩa của nó chết mà không có bản backup etcd, cluster sẽ mất. Control plane có tính sẵn sàng cao (HA) chạy API server, scheduler, controller manager và etcd trên ba máy, nhờ vậy cluster chịu được một máy hỏng.
+
+## Vì sao một control plane node là chưa đủ
+
+Khi control plane node duy nhất bị sập, các workload trên worker vẫn chạy tiếp. Nhưng không còn gì quản lý chúng: `kubectl` báo lỗi, Pod hỏng không được thay, Pod mới không được đặt lên node nào và node mới không join được. Với ba control plane node và một load balancer, client không hề nhận ra khi mất một node.
+
+## Hai topology
+
+kubeadm hỗ trợ hai cách bố trí. Ở cả hai cách, mỗi control plane node đều chạy `kube-apiserver`, `kube-scheduler` và `kube-controller-manager`, còn các worker kết nối tới API server qua load balancer.
+
+<Figure
+  src="/images/kubernetes/official/kubeadm-ha-topology-stacked-etcd.svg"
+  alt="Topology stacked etcd: ba control plane node đứng sau một load balancer. Mỗi node chạy kube-apiserver, kube-scheduler, kube-controller-manager và một etcd member cục bộ. Các worker node kết nối tới load balancer."
+  caption="Stacked etcd: mỗi control plane node chạy thêm một etcd member"
+  source="Kubernetes documentation: Options for Highly Available Topology"
+  sourceUrl="https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/"
+/>
+
+Trong topology **stacked**, mỗi control plane node chạy một etcd member cục bộ. API server của node đó chỉ nói chuyện với member cục bộ này. Đây là mặc định của kubeadm: `kubeadm init` và `kubeadm join --control-plane` tự tạo etcd member.
+
+<Figure
+  src="/images/kubernetes/official/kubeadm-ha-topology-external-etcd.svg"
+  alt="Topology external etcd: ba control plane node đứng sau một load balancer và một cluster riêng gồm ba etcd host. Mọi API server đều nói chuyện với cluster etcd."
+  caption="External etcd: etcd chạy trên các host riêng"
+  source="Kubernetes documentation: Options for Highly Available Topology"
+  sourceUrl="https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/"
+/>
+
+Trong topology **external**, etcd chạy trên các host riêng, và mọi API server đều nói chuyện với cluster etcd đó.
+
+| | Stacked etcd | External etcd |
+| --- | --- | --- |
+| Số host tối thiểu cho control plane | 3 | 6 (3 control plane + 3 etcd) |
+| Thiết lập | Đơn giản, kubeadm tự tạo etcd | Bạn dựng etcd trước rồi khai báo endpoint và certificate cho kubeadm trong file cấu hình |
+| Khi mất một máy | Mất cùng lúc một API server và một etcd member | Chỉ mất một API server hoặc một etcd member |
+| Chi phí và vận hành | Ít máy hơn | Gấp đôi số máy |
+| Trường hợp dùng thường gặp | Phần lớn cluster, kể cả lab CKA | Cluster lớn, nơi etcd cần tài nguyên riêng |
+
+Bài này dựng topology stacked.
+
+## Quorum của etcd
+
+etcd dùng giao thức Raft. Một thao tác ghi chỉ thành công khi đa số member (quorum) đồng ý. Nếu cluster mất quorum, etcd ngừng nhận thao tác ghi, và API server không thay đổi được object nào.
+
+| Số etcd member | Đa số | Số member được phép hỏng |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+Hãy dùng số member lẻ. Bốn member không chịu được nhiều máy hỏng hơn ba member, mà lại có thêm một máy có thể hỏng. Ba member là mức tối thiểu cho HA, còn năm member chịu được hai máy hỏng. Hơn bảy member sẽ làm thao tác ghi chậm lại, vì mỗi lần ghi phải gửi tới mọi member.
+
+## Load balancer
+
+Mọi node và client đều dùng một địa chỉ duy nhất cho API: control plane endpoint. Trong cluster của khóa học, đó là `k8s-api:6443`. Một TCP load balancer đứng sau tên này và chuyển traffic tới mọi API server còn healthy.
+
+```mermaid Cluster HA: tên k8s-api trỏ tới load balancer
+flowchart TD
+    client["kubectl và kubelet của worker"] --> lb["Load balancer lb 10.0.0.10<br/>k8s-api:6443, TCP"]
+    lb --> cp1["cp1 10.0.0.11<br/>apiserver + etcd"]
+    lb --> cp2["cp2 10.0.0.12<br/>apiserver + etcd"]
+    lb --> cp3["cp3 10.0.0.13<br/>apiserver + etcd"]
+    cp1 <-. "etcd peer TCP 2380" .-> cp2
+    cp2 <-. "etcd peer TCP 2380" .-> cp3
+    cp1 <-. "etcd peer TCP 2380" .-> cp3
+```
+
+Các yêu cầu từ hướng dẫn chính thức:
+
+- Load balancer chuyển tiếp TCP và không kết thúc TLS. API server tự xử lý TLS.
+- Nó kiểm tra health của từng API server ở port 6443 và chỉ gửi traffic tới các API server healthy.
+- Nó kết nối được tới mọi control plane node ở port 6443 và nhận traffic ở port lắng nghe của chính nó.
+- Địa chỉ của nó luôn khớp với `controlPlaneEndpoint` của kubeadm.
+
+Trên server riêng, lựa chọn phổ biến là **HAProxy kèm keepalived** (keepalived chuyển một virtual IP giữa nhiều host HAProxy) và **kube-vip** (một static Pod trên mỗi control plane node, vừa quản lý virtual IP vừa cân bằng traffic). Trên cloud, hãy dùng TCP load balancer của cloud provider. Bài lab dùng một host HAProxy tên `lb` ở `10.0.0.10`. Bản thân một load balancer đơn lẻ cũng là điểm hỏng duy nhất, vì vậy môi trường production chạy từ hai load balancer trở lên với một virtual IP.
+
+Cấu hình HAProxy sau dựa theo ví dụ của project kubeadm. Nó kiểm tra `/healthz` trên từng API server qua HTTPS:
+
+```text title="/etc/haproxy/haproxy.cfg"
+global
+    log stdout format raw local0
+    daemon
+
+defaults
+    mode                    http
+    log                     global
+    option                  httplog
+    option                  dontlognull
+    option http-server-close
+    option forwardfor       except 127.0.0.0/8
+    option                  redispatch
+    retries                 1
+    timeout http-request    10s
+    timeout queue           20s
+    timeout connect         5s
+    timeout client          35s
+    timeout server          35s
+    timeout http-keep-alive 10s
+    timeout check           10s
+
+frontend apiserver
+    bind *:6443
+    mode tcp
+    option tcplog
+    default_backend apiserverbackend
+
+backend apiserverbackend
+    option httpchk
+    http-check connect ssl
+    http-check send meth GET uri /healthz
+    http-check expect status 200
+    mode tcp
+    balance roundrobin
+    server cp1 10.0.0.11:6443 check verify none
+    server cp2 10.0.0.12:6443 check verify none
+    server cp3 10.0.0.13:6443 check verify none
+```
+
+Trên `lb`, cài HAProxy từ package của bản phân phối, copy file này vào rồi chạy `sudo systemctl enable --now haproxy`. Sau đó sửa `/etc/hosts` trên mọi máy để `k8s-api` trỏ tới load balancer:
+
+```text title="/etc/hosts"
+10.0.0.10 k8s-api
+10.0.0.11 cp1
+10.0.0.12 cp2
+10.0.0.13 cp3
+10.0.0.21 worker1
+10.0.0.22 worker2
+```
+
+`cp2` và `cp3` được chuẩn bị giống hệt `cp1` trong bài [Chuẩn bị các node](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). Kiểm tra đường đi qua load balancer từ một node bất kỳ:
+
+```bash
+nc -zv -w 2 k8s-api 6443
+```
+
+Khi chưa có API server nào chạy, HAProxy chấp nhận kết nối rồi đóng ngay, vì không có backend nào healthy. Load balancer khác có thể trả về `connection refused`. Ở bước này, cả hai kết quả đều bình thường. Timeout nghĩa là node này không kết nối được tới load balancer: hãy kiểm tra bản ghi `k8s-api` và firewall.
+
+## Dựng một cluster HA mới
+
+<Steps>
+
+### Khởi tạo control plane node đầu tiên và upload certificate
+
+Trên `cp1`:
+
+```bash
+sudo kubeadm init \
+  --control-plane-endpoint=k8s-api:6443 \
+  --upload-certs \
+  --pod-network-cidr=192.168.0.0/16 \
+  --kubernetes-version=v1.38.0
+```
+
+`--upload-certs` mã hóa các certificate mà mọi control plane node dùng chung (cluster CA, etcd CA, front-proxy CA và cặp key của service account) rồi lưu vào Secret `kubeadm-certs` trong `kube-system`. Output in ra một certificate key và hai lệnh join:
+
+```text
+You can now join any number of control-plane node by running the following command on each as a root:
+    kubeadm join k8s-api:6443 --token <token> --discovery-token-ca-cert-hash sha256:<hash> --control-plane --certificate-key <key>
+
+Please note that the certificate-key gives access to cluster sensitive data, keep it secret!
+As a safeguard, uploaded-certs will be deleted in two hours; If necessary, you can use kubeadm init phase upload-certs to reload certs afterward.
+```
+
+Nếu dùng file cấu hình, hãy đặt key vào field `certificateKey` của `InitConfiguration` và `JoinConfiguration`. Hai flag `--config` và `--certificate-key` không dùng chung được.
+
+### Cài network plugin
+
+Thiết lập kubectl như ở bài trước và cài Calico bằng đúng ba lệnh `kubectl create -f`. Chờ `cp1` chuyển sang `Ready` rồi mới join thêm control plane node.
+
+### Join cp2 và cp3 làm control plane node
+
+Trên `cp2`, chạy lệnh join cho control plane với quyền root, kèm địa chỉ của node này:
+
+```bash
+sudo kubeadm join k8s-api:6443 --token <token> \
+  --discovery-token-ca-cert-hash sha256:<hash> \
+  --control-plane --certificate-key <key> \
+  --apiserver-advertise-address=10.0.0.12
+```
+
+`--control-plane` báo cho kubeadm tạo một control plane instance mới. `--certificate-key` cho phép kubeadm tải và giải mã các certificate dùng chung từ `kubeadm-certs`. Sau đó kubeadm tạo certificate riêng của node, ghi các static Pod manifest và thêm một etcd member cục bộ. Member mới khởi đầu là learner không có quyền bỏ phiếu, rồi trở thành member có quyền bỏ phiếu khi đã đồng bộ xong dữ liệu. Chờ `cp2` chuyển sang `Ready`, rồi join `cp3` theo cùng cách với `--apiserver-advertise-address=10.0.0.13`. Hãy join từng control plane node một.
+
+### Join các worker và dàn đều CoreDNS
+
+Join `worker1` và `worker2` bằng lệnh join cho worker, không có `--control-plane`. Các Pod CoreDNS có lẽ đều đã chạy trên node đầu tiên. Hãy dàn đều chúng ra:
+
+```bash
+kubectl -n kube-system rollout restart deployment coredns
+kubectl get nodes
+```
+
+</Steps>
+
+## Chuyển một cluster có sẵn sang HA
+
+Cluster ở bài trước được tạo với `--control-plane-endpoint=k8s-api:6443`, nên bạn có thể mở rộng nó. Trước tiên hãy dựng load balancer với `cp1` làm backend và trỏ `k8s-api` tới `10.0.0.10` trên mọi máy. Sau đó, trên `cp1`, upload certificate và in lệnh join cho control plane:
+
+```bash
+sudo kubeadm init phase upload-certs --upload-certs
+sudo kubeadm token create --print-join-command --certificate-key <key-from-the-first-command>
+```
+
+Lệnh đầu in ra một certificate key mới. Lệnh thứ hai in ra lệnh join có token mới cùng `--control-plane --certificate-key`. Chạy lệnh đó trên `cp2` và `cp3` như ở trên.
+
+<Callout type="warning" title="Certificate key hết hạn sau hai giờ">
+Secret `kubeadm-certs` và key giải mã của nó bị xóa sau hai giờ. Nếu lệnh join control plane báo lỗi liên quan tới certificate key hoặc Secret `kubeadm-certs`, hãy chạy lại `sudo kubeadm init phase upload-certs --upload-certs` trên một control plane node đang hoạt động để tạo key mới. Key này cho phép truy cập các key của cluster CA, vì vậy hãy giữ nó như mật khẩu.
+</Callout>
+
+## Kiểm tra etcd member và leader
+
+Chạy `etcdctl` bên trong container etcd trên một control plane node bất kỳ. Các đường dẫn giống như trong bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore):
+
+```bash
+sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  member list -w table
+```
+
+Output tương tự như sau. kubeadm đặt tên mỗi member theo tên node:
+
+```text
++------------------+---------+------+------------------------+------------------------+------------+
+|        ID        | STATUS  | NAME |       PEER ADDRS       |      CLIENT ADDRS      | IS LEARNER |
++------------------+---------+------+------------------------+------------------------+------------+
+| 1f3a9c2e5d7b8a40 | started | cp1  | https://10.0.0.11:2380 | https://10.0.0.11:2379 |      false |
+| 6b2d4e8f1a3c5e70 | started | cp2  | https://10.0.0.12:2380 | https://10.0.0.12:2379 |      false |
+| c8e1f5a7b9d3e260 | started | cp3  | https://10.0.0.13:2380 | https://10.0.0.13:2379 |      false |
++------------------+---------+------+------------------------+------------------------+------------+
+```
+
+Để tìm leader, thay `member list -w table` bằng `endpoint status --cluster -w table`. Lệnh này hỏi từng member và hiển thị cột `IS LEADER`, cột này là `true` ở đúng một member. Dùng `endpoint health --cluster` để kiểm tra xem mọi member có trả lời hay không.
+
+Scheduler và controller manager cũng chạy trên cả ba node, nhưng mỗi loại chỉ có một instance hoạt động. Chúng bầu leader bằng một Lease object:
+
+```bash
+kubectl -n kube-system get lease kube-scheduler kube-controller-manager
+```
+
+Cột `HOLDER` cho biết node nào đang giữ từng Lease.
+
+## Khi một control plane node hỏng
+
+Giả sử `cp2` mất điện:
+
+- Health check của load balancer thất bại với `cp2`, và HAProxy chỉ gửi traffic API tới `cp1` và `cp3`.
+- etcd vẫn còn hai trong ba member, đủ quorum. Thao tác đọc và ghi tiếp tục bình thường. Nếu `cp2` là leader thì etcd bầu leader mới.
+- Nếu `cp2` đang giữ Lease của scheduler hoặc controller manager, Lease đó hết hạn và một instance trên node khác tiếp quản.
+- `cp2` chuyển sang `NotReady`, và các Pod của nó (không tính static Pod) bị evict sang node khác sau thời gian toleration mặc định là năm phút.
+
+Nếu control plane node thứ hai hỏng, etcd mất quorum. API server không ghi được, nên cluster không thay đổi được cho tới khi một member hoạt động trở lại. Các container đang chạy trên worker vẫn tiếp tục chạy. Để gỡ hẳn một control plane node hỏng, hãy chạy `kubeadm reset` trên node đó nếu nó còn khởi động được, lệnh này cũng gỡ etcd member của nó. Nếu không, hãy gỡ member bằng `etcdctl member remove <id>` và xóa Node object, rồi join một node thay thế.
+
+<Callout type="exam">
+Với kỳ thi CKA, hãy thuộc các lệnh HA: `kubeadm init --control-plane-endpoint ... --upload-certs`, `kubeadm join ... --control-plane --certificate-key ...`, và `kubeadm init phase upload-certs --upload-certs` khi key đã hết hạn. Hãy nhớ ba etcd member chịu được một member hỏng, còn năm member chịu được hai.
+</Callout>
+
+## Thực hành
+
+<Lab title="Thêm cp2 và cp3 vào cluster có sẵn">
+
+Cluster ở bài trước đang chạy với `cp1`, `worker1` và `worker2`. Nó được tạo với `--control-plane-endpoint=k8s-api:6443`. Hai máy `cp2` (`10.0.0.12`) và `cp3` (`10.0.0.13`) đã được chuẩn bị giống `cp1`. HAProxy chạy trên `lb` (`10.0.0.10`) với cả ba control plane node làm backend.
+
+Hãy làm cho control plane có tính sẵn sàng cao:
+
+1. Trỏ `k8s-api` tới load balancer trên mọi máy.
+2. Join `cp2` rồi `cp3` làm control plane node.
+3. Chứng minh cluster có ba control plane node và ba etcd member.
+4. Ghi lại số control plane node được phép hỏng trước khi etcd mất quorum.
+
+<Solution>
+
+Trên mọi máy, sửa dòng `k8s-api` trong `/etc/hosts`, rồi kiểm tra load balancer:
+
+```bash
+sudo sed -i 's/^10\.0\.0\.11 k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
+getent hosts k8s-api
+kubectl get nodes
+```
+
+Certificate của API server có chứa tên `k8s-api`, nên client vẫn tin tưởng nó khi tên này trỏ tới load balancer.
+
+Trên `cp1`, upload certificate và tạo lệnh join cho control plane:
+
+```bash
+sudo kubeadm init phase upload-certs --upload-certs
+sudo kubeadm token create --print-join-command --certificate-key <key>
+```
+
+Trên `cp2`, chạy lệnh vừa in kèm địa chỉ của node, rồi chờ `Ready`:
+
+```bash
+sudo kubeadm join k8s-api:6443 --token <token> \
+  --discovery-token-ca-cert-hash sha256:<hash> \
+  --control-plane --certificate-key <key> \
+  --apiserver-advertise-address=10.0.0.12
+```
+
+Lặp lại trên `cp3` với `--apiserver-advertise-address=10.0.0.13`. Nếu đã quá hai giờ kể từ lúc upload, hãy chạy lại hai lệnh trên `cp1` trước.
+
+Kiểm tra:
+
+```bash
+kubectl get nodes -l node-role.kubernetes.io/control-plane
+kubectl -n kube-system get pods -l component=etcd -o wide
+sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint status --cluster -w table
+kubectl -n kube-system rollout restart deployment coredns
+```
+
+Bạn thấy ba control plane node, ba Pod `etcd-cp*` và ba etcd endpoint, trong đó có một leader. Với ba member, đa số là hai, nên cluster chịu được một control plane node hỏng.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Control plane HA chạy từ ba control plane node trở lên, đứng sau một TCP load balancer tại `controlPlaneEndpoint`, ở đây là `k8s-api:6443`.
+- Stacked etcd (mặc định của kubeadm) đặt một etcd member trên mỗi control plane node. External etcd cần các etcd host riêng nhưng tách biệt được các lỗi.
+- etcd cần đa số: ba member chịu được một member hỏng, năm member chịu được hai. Hãy dùng số member lẻ.
+- `kubeadm init --upload-certs` và `kubeadm join --control-plane --certificate-key` chia sẻ certificate. Key hết hạn sau hai giờ, và `kubeadm init phase upload-certs --upload-certs` tạo key mới.
+- `etcdctl member list` và `endpoint status --cluster` cho biết các member và leader. Bài tiếp theo: [upgrade cluster](/learn/kubernetes/cluster-setup/cluster-upgrade).

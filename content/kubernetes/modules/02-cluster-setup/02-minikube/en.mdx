@@ -1,0 +1,378 @@
+---
+title: minikube
+description: Run a local Kubernetes cluster with minikube. Choose a driver, start one or more nodes, use profiles and addons, and reach your applications.
+---
+
+minikube runs a Kubernetes cluster on your own computer. One command creates the cluster. Other commands add nodes, install addons, and open a path from your machine to the applications in the cluster.
+
+## How minikube works
+
+minikube does not run Kubernetes directly on your operating system. It asks a **driver** to create a machine for each node. The driver is a container engine such as Docker or a hypervisor such as KVM or Hyper-V. A node is then a container or a virtual machine.
+
+Inside each node, minikube installs a container runtime and the kubelet, and it uses kubeadm to start the control plane. At the end it writes a context to your kubeconfig file, so `kubectl` on your machine talks to the new cluster.
+
+```mermaid How minikube runs a cluster on your machine
+flowchart LR
+    subgraph host["Your computer"]
+        cli["minikube CLI"]
+        kubectl["kubectl"]
+        kubeconfig["kubeconfig file<br/>context: minikube"]
+        subgraph driver["Driver: Docker, KVM, Hyper-V or another"]
+            cp["Node minikube<br/>control plane, kubelet,<br/>containerd"]
+            worker["Node minikube-m02<br/>kubelet, containerd"]
+        end
+    end
+    cli -->|"creates nodes,<br/>runs kubeadm"| cp
+    cli --> worker
+    cli -->|"writes"| kubeconfig
+    kubectl -->|"reads"| kubeconfig
+    kubectl -->|"HTTPS"| cp
+```
+
+The container runtime inside the nodes is containerd by default since minikube v1.39. Earlier releases used Docker Engine by default.
+
+## Drivers
+
+| Operating system | Preferred drivers | Other drivers |
+| --- | --- | --- |
+| Linux | Docker (container), KVM2 (virtual machine) | VirtualBox, QEMU, Podman (experimental), None (bare metal), SSH |
+| macOS | Docker (container inside a virtual machine), VFkit (virtual machine) | VirtualBox, Parallels, VMware Fusion, QEMU, Podman (experimental), Krunkit (experimental), SSH |
+| Windows | Hyper-V (virtual machine), Docker (container inside a virtual machine) | VirtualBox, VMware Workstation, QEMU (experimental), Podman (experimental), SSH |
+
+When you do not name a driver, minikube selects one that it finds on your machine. The Docker driver is the easiest start if Docker is already installed.
+
+Choose a driver for one cluster with `--driver`, or set a default for all new clusters:
+
+```bash
+minikube start --driver=docker
+minikube config set driver docker
+```
+
+## Install minikube
+
+You need 2 CPUs, 2 GB of free memory, 20 GB of free disk space, an internet connection, and one of the drivers above.
+
+<Tabs labels={["Linux", "macOS", "Windows"]}>
+<Tab>
+
+Download the binary for x86-64 and install it. On ARM64, replace `amd64` with `arm64` in both lines.
+
+```bash
+curl -LO https://github.com/kubernetes/minikube/releases/latest/download/minikube-linux-amd64
+sudo install minikube-linux-amd64 /usr/local/bin/minikube && rm minikube-linux-amd64
+```
+
+The minikube documentation also offers a Debian package and an RPM package.
+
+</Tab>
+<Tab>
+
+With Homebrew:
+
+```bash
+brew install minikube
+```
+
+Without Homebrew, download the binary. This command is for Apple Silicon. On an Intel Mac, replace `arm64` with `amd64`.
+
+```bash
+curl -LO https://github.com/kubernetes/minikube/releases/latest/download/minikube-darwin-arm64
+sudo install minikube-darwin-arm64 /usr/local/bin/minikube
+```
+
+</Tab>
+<Tab>
+
+Run one of these commands:
+
+```bash
+winget install Kubernetes.minikube
+choco install minikube
+```
+
+You can also download the installer from the minikube release page.
+
+</Tab>
+</Tabs>
+
+Check the installation:
+
+```bash
+minikube version
+```
+
+## Start a cluster
+
+```bash
+minikube start
+```
+
+minikube selects a driver, downloads the node image, creates the node, and starts Kubernetes. Then it sets your current kubectl context to `minikube`.
+
+Check the result:
+
+```bash
+minikube status
+kubectl get nodes
+```
+
+```text
+minikube
+type: Control Plane
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+```
+
+The most useful flags of `minikube start`:
+
+| Flag | What it sets | Default |
+| --- | --- | --- |
+| `--driver` | The driver that creates the nodes | Selected automatically |
+| `--kubernetes-version` | The Kubernetes version, for example `v1.37.0`, or `stable`, or `latest` | `stable` |
+| `--nodes` | The total number of nodes | `1` |
+| `--cpus` | The number of CPUs for each node | `2` |
+| `--memory` | The memory for each node, for example `4g` or `4096m` | Chosen by minikube |
+| `--cni` | The network plugin: `auto`, `bridge`, `calico`, `cilium`, `flannel`, `kindnet`, or the path to a manifest | `auto` |
+| `--container-runtime` | The runtime in the nodes: `containerd`, `cri-o`, or `docker` | `containerd` |
+| `--addons` | Extra addons to enable, separated by commas | No extra addons |
+
+An example with several flags:
+
+```bash
+minikube start --driver=docker --kubernetes-version=v1.37.0 --cpus=2 --memory=4g
+```
+
+`minikube start` on a stopped cluster starts it again. The number of CPUs, the memory, and the disk size are fixed when the cluster is created. To change them, delete the cluster and create it again.
+
+<Callout type="note" title="Which Kubernetes version do you get?">
+The value `stable` means the Kubernetes version that your minikube release was built for. For minikube v1.39 this is v1.37.0. List the versions that your release knows with `minikube config defaults kubernetes-version`. If you ask for a newer version, minikube prints a warning that the version is newer than the newest supported version, checks that the version exists, and then tries to start it. A newer minikube release is the safer way to get a newer Kubernetes version.
+</Callout>
+
+If `kubectl` is not installed on your machine, minikube can download a matching client and run it for you:
+
+```bash
+minikube kubectl -- get pods -A
+```
+
+## Profiles
+
+Each minikube cluster is a **profile**. The default profile is named `minikube`. The flag `-p` (or `--profile`) creates or selects another one, so you can keep several clusters side by side.
+
+```bash
+minikube start -p dev
+minikube profile list
+kubectl config get-contexts
+```
+
+Each profile has a kubectl context with the same name. minikube commands work on the active profile, which is `minikube` until you change it. Add `-p` to select another profile for one command. To change the active profile, run:
+
+```bash
+minikube profile dev
+```
+
+This command also sets the current kubectl context to `dev`. More about contexts is in [kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+## Multi-node clusters
+
+The flag `--nodes` sets the total number of nodes. The first node is the control plane. The other nodes are workers.
+
+```bash
+minikube start -p multi --nodes 3
+kubectl get nodes
+```
+
+```text
+NAME        STATUS   ROLES           AGE     VERSION
+multi       Ready    control-plane   2m10s   v1.37.0
+multi-m02   Ready    <none>          95s     v1.37.0
+multi-m03   Ready    <none>          61s     v1.37.0
+```
+
+The first node has the name of the profile. The next nodes get the suffixes `-m02`, `-m03`, and so on. You can change the nodes of an existing cluster:
+
+```bash
+minikube node add -p multi
+minikube node list -p multi
+minikube node delete m03 -p multi
+```
+
+Three things to know about multi-node clusters:
+
+- With `--cni=auto`, minikube installs the kindnet network plugin in a multi-node cluster. The minikube documentation says that kindnet does not support NetworkPolicy. To practice [network policies](/learn/kubernetes/services-networking/network-policies), create the cluster with `--cni=calico` or `--cni=cilium`.
+- The default storage provisioner of minikube does not support multi-node clusters. The minikube documentation recommends the `csi-hostpath-driver` addon for volumes in such a cluster.
+- The flag `--ha` creates a cluster with at least three control plane nodes. See [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) for the concept.
+
+## Addons
+
+An addon is a component that minikube installs for you with one command.
+
+```bash
+minikube addons list
+minikube addons enable metrics-server
+minikube addons enable ingress
+minikube addons disable metrics-server
+```
+
+| Addon | What it installs |
+| --- | --- |
+| `metrics-server` | Metrics Server, which `kubectl top` and the HorizontalPodAutoscaler need. See [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server). |
+| `ingress` | The ingress-nginx controller, so Ingress objects work. See [Ingress](/learn/kubernetes/services-networking/ingress) for the status of this controller and the alternatives. |
+| `dashboard` | The Kubernetes Dashboard, a web interface for the cluster |
+| `storage-provisioner` and `default-storageclass` | A provisioner and a default StorageClass for PersistentVolumeClaims. Both are enabled by default. |
+
+The command `minikube dashboard` enables the dashboard addon and opens it in your browser. Add `--url` to print the address only. Press Ctrl+C to stop the proxy that the command starts.
+
+Add `-p` to work on the addons of another profile, for example `minikube addons enable metrics-server -p multi`.
+
+## Reach your applications
+
+A Service inside the cluster is not reachable from your machine by default. minikube gives you two commands, and `kubectl port-forward` works too.
+
+| Command | Use it for | How it works |
+| --- | --- | --- |
+| `minikube service NAME --url` | A NodePort Service | Prints a URL that reaches the Service from your machine |
+| `minikube tunnel` | LoadBalancer Services | Runs in its own terminal and gives each LoadBalancer Service an external IP |
+| `kubectl port-forward service/NAME 8080:80` | Any Service or Pod, on any cluster | Forwards a local port through the API server |
+
+`minikube service` without `--url` opens the Service in your browser. With a virtual machine driver, or with the Docker driver on Linux, the URL contains the node IP (see `minikube ip`) and the node port.
+
+<Callout type="warning" title="Docker driver on macOS and Windows">
+With the Docker driver on macOS, Windows, or WSL, your machine cannot reach the node IP directly. `minikube service NAME --url` then opens a tunnel and prints a URL that starts with `http://127.0.0.1`. The command keeps running. Leave that terminal open and use the URL from another terminal.
+</Callout>
+
+`minikube tunnel` must keep running too. Without it, the `EXTERNAL-IP` of a LoadBalancer Service stays `<pending>`. The command can ask for your password, because it adds a network route on your machine. Press Ctrl+C to stop the tunnel and remove the route.
+
+## Use local images
+
+The nodes have their own image store. An image that you build on your machine is not in the cluster until you load it:
+
+```bash
+docker build -t web:1.0 .
+minikube image load web:1.0
+minikube image ls
+```
+
+You can also build the image directly in the cluster:
+
+```bash
+minikube image build -t web:1.0 .
+```
+
+Use a version tag, not `latest`. For an image with the tag `latest`, the default `imagePullPolicy` is `Always`. The kubelet then tries to pull the image from a registry and does not use the loaded copy. With another tag, the default is `IfNotPresent`. See [Container images](/learn/kubernetes/workloads/container-images).
+
+## Look inside a node
+
+`minikube ssh` opens a shell on a node. Without a flag you get the control plane node. The flag `-n` selects another node.
+
+```bash
+minikube ssh
+minikube ssh -n m02 -p multi
+```
+
+On the node you can use the same tools as on a kubeadm node:
+
+```bash
+sudo crictl ps
+ls /etc/kubernetes/manifests
+sudo systemctl status kubelet
+```
+
+`minikube logs` prints the logs of the running cluster. It is made for debugging minikube itself, for example when a cluster does not start correctly.
+
+## Stop, pause, and delete
+
+| Command | Effect |
+| --- | --- |
+| `minikube pause` | Pauses Kubernetes without stopping the nodes. `minikube unpause` continues. |
+| `minikube stop` | Stops the containers or virtual machines of the nodes and keeps the data. `minikube start` brings the cluster back. |
+| `minikube delete` | Deletes the cluster of the selected profile and all its files. |
+| `minikube delete --all` | Deletes all profiles. |
+
+Stop a cluster when you want your CPU and memory back and you need the cluster again later. Delete it when you want a clean start.
+
+## Practice
+
+<Lab title="Start a 2-node cluster, deploy nginx, and reach it">
+
+1. Create a minikube cluster with two nodes in a profile named `lab`.
+2. Create a Deployment named `web` with the image `nginx:1.29` and 2 replicas.
+3. Expose it with a NodePort Service named `web` on port 80.
+4. Show on which node each Pod runs.
+5. Get the nginx welcome page from your machine.
+6. Delete the cluster.
+
+<Solution>
+
+Create the cluster and check the nodes:
+
+```bash
+minikube start -p lab --nodes 2
+kubectl get nodes
+```
+
+```text
+NAME      STATUS   ROLES           AGE   VERSION
+lab       Ready    control-plane   90s   v1.37.0
+lab-m02   Ready    <none>          55s   v1.37.0
+```
+
+Create the Deployment and the Service:
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl expose deployment web --type=NodePort --port=80
+kubectl rollout status deployment/web
+```
+
+The `NODE` column shows where each Pod runs:
+
+```bash
+kubectl get pods -l app=web -o wide
+```
+
+Get the URL of the Service. The profile is not the default one, so add `-p lab`:
+
+```bash
+minikube service web -p lab --url
+```
+
+```text
+http://192.168.49.2:31520
+```
+
+Your IP address and port are different. Request the page with the URL that you got:
+
+```bash
+curl http://192.168.49.2:31520
+```
+
+The answer contains `Welcome to nginx!`. With the Docker driver on macOS or Windows, the URL starts with `http://127.0.0.1` and the command keeps running. Run `curl` in a second terminal.
+
+A way that works with every driver is a port forward:
+
+```bash
+kubectl port-forward service/web 8080:80
+curl http://localhost:8080
+```
+
+Run the `curl` command in a second terminal, because `kubectl port-forward` keeps running.
+
+Delete the cluster:
+
+```bash
+minikube delete -p lab
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- minikube creates each node as a container or a virtual machine through a driver, and bootstraps Kubernetes in it with kubeadm.
+- `minikube start` accepts flags for the driver, the Kubernetes version, the number of nodes, CPUs, memory, and the network plugin.
+- A profile (`-p`) is one cluster. Each profile has a kubectl context with the same name.
+- Addons install components such as Metrics Server and an Ingress controller with one command.
+- Use `minikube service` for NodePort Services, `minikube tunnel` for LoadBalancer Services, and `minikube image load` for local images.
