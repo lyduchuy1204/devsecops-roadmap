@@ -1,0 +1,528 @@
+---
+title: CKA Quick Review
+description: A two week plan for the CKA exam, with timed skills, common traps, and one drill for each domain, plus the paths, search words, and exam day checklist.
+---
+
+The CKA exam gives you 120 minutes for 15 to 20 hands-on tasks, and you pass with 66%. This page is for the last one or two weeks before the exam. It lists what your hands must do without a guide, the traps that cost points, and one timed drill for each domain.
+
+## Two week plan
+
+Run the five drills of this page on day 1 and write down every step that you could not do from memory. This gap list decides where your time goes.
+
+| Days | What to do | Lessons |
+| --- | --- | --- |
+| 1 | Read the exam rules. Run the five drills with a timer. Write your gap list. | [CKA exam guide](/learn/kubernetes/exam-preparation/cka-exam-guide), [Create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) |
+| 2 to 3 | Troubleshooting: break the cluster and repair it, one fault at a time. | [Cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components), [Nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes), [Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking) |
+| 4 to 5 | Cluster architecture: upgrade, etcd restore, RBAC, Helm. | [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade), [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore), [RBAC](/learn/kubernetes/security/rbac), [Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) |
+| 6 | Networking: NetworkPolicy, Gateway API, CoreDNS. | [Network policies](/learn/kubernetes/services-networking/network-policies), [Gateway API](/learn/kubernetes/services-networking/gateway-api), [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) |
+| **7** | **Mock exam 1.** 120 minutes, one terminal, only the allowed documentation. | [CKA exam page](/exams/cka) |
+| 8 | Read the solution of every task that you missed. Repeat the lab of its lesson. | The lessons on your gap list |
+| 9 | Workloads, scheduling, and storage. | [Deployments](/learn/kubernetes/workloads/deployments-and-replicasets), [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations), [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| 10 to 11 | Do the twelve practice tasks, 6 to 8 minutes for each one. | [CKA practice tasks](/learn/kubernetes/exam-preparation/cka-practice-tasks), [kubectl speed techniques](/learn/kubernetes/exam-preparation/kubectl-speed-techniques) |
+| **12** | **Mock exam 2.** Start at the same time of day as your real exam. | [CKA exam page](/exams/cka) |
+| 13 | Close the gaps that mock exam 2 shows. Run the drills of these domains again. | The lessons on your gap list |
+| 14 | The day before the exam: a short review and the checklist. | [The day before](#the-day-before-and-the-first-five-minutes) |
+
+The mock exams are on the [CKA exam page](/exams/cka). If your registration includes the killer.sh simulator, a session can replace one of them. With one week only, do days 1, 7, 8, 12, 13, and 14, and give the free day to your weakest domain.
+
+<Callout type="warning" title="Drills break things">
+The drills need a practice cluster with the nodes `cp1`, `worker1`, and `worker2` and a network plugin that enforces NetworkPolicy. Do not run them on a cluster that other people need. Work on `cp1` as a user with a kubeconfig and `sudo` rights. Set the timer, solve the drill, and only then open the solution.
+</Callout>
+
+## Troubleshooting (30%)
+
+Every troubleshooting task starts with the same question: which layer is broken? Ask in this order. The first "no" names the layer.
+
+<Diagram name="find-broken-layer" />
+
+Repair that layer first, because its fault can cause the symptoms in the layers below it. Then follow the checklist in the lesson of the layer.
+
+This table and the tables of the other domains show what you must do without a guide in the given minutes. Without a guide means no lesson and no notes. The allowed documentation is fine.
+
+| Do this without a guide | Minutes | Fastest way | Lesson |
+| --- | --- | --- | --- |
+| Name the broken layer | 1 | `kubectl get nodes`, then `kubectl get pods -A` | [Cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) |
+| Bring a `NotReady` node back | 5 | `systemctl status kubelet`, `journalctl -u kubelet -e`, fix the file, restart the kubelet | [Nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes) |
+| Repair an API server that does not answer | 7 | `crictl ps -a`, `crictl logs <container-id>`, then edit the manifest in `/etc/kubernetes/manifests` | [Cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) |
+| Explain a `Pending` Pod | 2 | `kubectl describe pod <name>` and the `FailedScheduling` event. With no events, check `kube-scheduler`. | [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) |
+| Find why a container restarts | 3 | `kubectl logs <pod> -c <container> --previous`, then `Last State` in `kubectl describe pod` | [Debugging Pods](/learn/kubernetes/troubleshooting/debugging-pods) |
+| Repair a Service with no endpoints | 3 | Compare `kubectl get svc -o wide` with `kubectl get pods --show-labels` | [Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking) |
+| Find the Pod that uses the most CPU | 2 | `kubectl top pods -A --sort-by=cpu` | [Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) |
+| Save log lines to a file | 1 | `kubectl logs <pod> -c <container>` with `grep` and `>` | [Logs](/learn/kubernetes/troubleshooting/logs) |
+
+Traps that cost points:
+
+- **Started is not enabled.** After `systemctl start kubelet` the node is `Ready`, but only until the next reboot. Use `systemctl enable --now kubelet`.
+- **A changed unit or drop-in file is not active yet.** Run `systemctl daemon-reload` before the restart. A change in `/var/lib/kubelet/config.yaml` needs only the restart.
+- **The connection to `localhost:8080` was refused.** The cluster is probably fine, but this shell has no kubeconfig. As root on the control plane node, run `export KUBECONFIG=/etc/kubernetes/admin.conf`.
+- **One fault hides the next one.** A Service can have a wrong selector and a wrong `targetPort`. After each fix, run the failing request again.
+- **A static Pod needs time.** The API server can need a minute or more after an edit. Watch `crictl ps`, and do not edit the file again while the container starts.
+
+<Lab title="Drill 1: three faults in 15 minutes">
+
+Break the cluster. Run this as root on `worker1`:
+
+```bash
+systemctl disable --now kubelet
+```
+
+Then run this on `cp1`:
+
+```bash
+sudo sed -i 's/--leader-elect=/--leader-elekt=/' /etc/kubernetes/manifests/kube-scheduler.yaml
+sleep 60
+kubectl create namespace drill
+kubectl create deployment web -n drill --image=nginx:1.29 --replicas=2
+kubectl create service clusterip web -n drill --tcp=80:8080
+```
+
+The command below must print the nginx welcome page. All nodes must be `Ready`, also after a reboot of `worker1`. Do not delete the Deployment or the Service.
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web.drill
+```
+
+<Solution>
+
+```bash
+# Node layer: worker1 is NotReady because its kubelet is stopped and disabled
+kubectl get nodes
+ssh -t worker1 sudo systemctl enable --now kubelet
+
+# Component layer: the Pods are Pending without events, and the scheduler log says "unknown flag"
+kubectl get pods -n drill
+kubectl get pods -n kube-system
+kubectl logs -n kube-system kube-scheduler-cp1
+sudo sed -i 's/--leader-elekt=/--leader-elect=/' /etc/kubernetes/manifests/kube-scheduler.yaml
+kubectl rollout status deployment/web -n drill
+
+# Service layer: the endpoints have port 8080, but nginx listens on port 80
+kubectl get endpointslices -n drill -l kubernetes.io/service-name=web
+kubectl patch service web -n drill --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+
+# Check, then clean up
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web.drill
+kubectl get nodes
+kubectl delete namespace drill
+```
+
+</Solution>
+
+</Lab>
+
+## Cluster Architecture, Installation and Configuration (25%)
+
+| Do this without a guide | Minutes | Fastest way | Lesson |
+| --- | --- | --- | --- |
+| Upgrade one node by one minor version | 10 | Package repository, `kubeadm`, `kubeadm upgrade`, drain, `kubelet`, restart, uncordon | [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) |
+| Save an etcd snapshot | 3 | `etcdctl snapshot save <file>`, with the endpoint and the certificate paths from `etcd.yaml` | [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) |
+| Restore an etcd snapshot | 8 | `etcdutl snapshot restore <file> --data-dir <new-dir>`, then change the `hostPath` of `etcd-data` | [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) |
+| Create a cluster and make the node `Ready` | 10 | `kubeadm init --pod-network-cidr=<cidr>`, copy `admin.conf`, install the CNI plugin | [Create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) |
+| Join a worker | 3 | `kubeadm token create --print-join-command` | [Create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) |
+| Join another control plane node | 6 | `kubeadm init phase upload-certs --upload-certs`, then the join command with `--certificate-key` | [High availability](/learn/kubernetes/cluster-setup/high-availability-control-plane) |
+| Give a ServiceAccount a permission and prove it | 3 | `kubectl create role`, `kubectl create rolebinding`, `kubectl auth can-i --as` | [RBAC](/learn/kubernetes/security/rbac) |
+| Print when a certificate expires | 1 | `kubeadm certs check-expiration` | [Cluster certificates](/learn/kubernetes/security/cluster-certificates) |
+| Install a chart with a given version and values | 3 | `helm upgrade --install` with `--version`, `-n`, `--create-namespace`, and `-f` | [Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) |
+| Apply an overlay | 2 | `kubectl kustomize <dir>`, read the output, `kubectl apply -k <dir>` | [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize) |
+| List what an operator added to the API | 2 | `kubectl get crd`, `kubectl api-resources --api-group=<group>`, `kubectl explain <kind>.spec` | [CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) |
+
+Traps that cost points:
+
+- **The new minor version is not in the package list.** Each minor version has its own repository. Change the version in `/etc/apt/sources.list.d/kubernetes.list` and run `apt-get update` first.
+- **The upgrade stops too early.** `kubectl get nodes` shows the version of the kubelet. The task is done when the node shows the new version and no `SchedulingDisabled`.
+- **`kubeadm upgrade apply` runs on the wrong node.** Use `apply` only on the first control plane node. All other nodes use `kubeadm upgrade node`.
+- **The etcd `hostPath` has a typo.** The volume type is `DirectoryOrCreate`, so etcd starts with a new empty directory and the cluster has no objects. Copy the path, do not type it.
+- **The restore uses the wrong tool.** `etcdctl` takes the snapshot. `etcdutl` restores it and shows its status.
+- **ClusterRole does not mean cluster-wide.** With a RoleBinding, a ClusterRole gives rights in one namespace only. Read in the task where the rights must apply.
+- **`helm upgrade --set` drops the old values.** Pass the complete values file again, or add `--reuse-values`.
+
+<Lab title="Drill 2: certificate, rights, overlay, and drain in 15 minutes">
+
+1. Renew the serving certificate of the API server. The running API server must present the new certificate.
+2. The ServiceAccount `deployer` in the namespace `drill` may read, create, and change Deployments in `drill`, but not in other namespaces. Use a ClusterRole named `deployment-manager`.
+3. In the directory `web-app`, build a kustomization for a generated Deployment `web` with the image `nginx:1.28`. It sets the namespace `drill`, the image tag `1.29`, and 2 replicas. Apply it.
+4. Empty `worker2` for maintenance, then put it back in service.
+
+<Solution>
+
+```bash
+kubectl create namespace drill
+
+# 1. Renew the file, then restart the static Pod
+sudo kubeadm certs renew apiserver
+sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+sleep 30
+sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+until kubectl get --raw=/readyz; do sleep 5; done
+sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate
+echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
+
+# 2. A ClusterRole that a RoleBinding limits to one namespace
+kubectl create serviceaccount deployer -n drill
+kubectl create clusterrole deployment-manager --verb=get,list,watch,create,update,patch --resource=deployments.apps
+kubectl create rolebinding deployer -n drill --clusterrole=deployment-manager --serviceaccount=drill:deployer
+kubectl auth can-i create deployments -n drill --as=system:serviceaccount:drill:deployer      # yes
+kubectl auth can-i create deployments -n default --as=system:serviceaccount:drill:deployer    # no
+
+# 3. Generate, render, apply
+mkdir -p web-app
+kubectl create deployment web --image=nginx:1.28 --dry-run=client -o yaml > web-app/deployment.yaml
+cat > web-app/kustomization.yaml <<'EOF'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: drill
+resources:
+- deployment.yaml
+images:
+- name: nginx
+  newTag: "1.29"
+replicas:
+- name: web
+  count: 2
+EOF
+kubectl kustomize web-app
+kubectl apply -k web-app
+
+# 4. Drain and uncordon
+kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
+kubectl get pods -A -o wide --field-selector spec.nodeName=worker2
+kubectl uncordon worker2
+kubectl get nodes
+
+# Clean up
+kubectl delete namespace drill
+kubectl delete clusterrole deployment-manager
+```
+
+In step 1, both `openssl` commands must print the same date. In step 4, `--force` deletes Pods without a controller, and `--delete-emptydir-data` deletes the data of `emptyDir` volumes. In a real task, first run the drain without these two flags and read the error.
+
+</Solution>
+
+</Lab>
+
+## Services and Networking (20%)
+
+| Do this without a guide | Minutes | Fastest way | Lesson |
+| --- | --- | --- | --- |
+| Expose a Deployment | 1 | `kubectl expose deployment <name> --port=80 --target-port=8080 --type=NodePort` | [Services](/learn/kubernetes/services-networking/services) |
+| Use a given node port | 2 | The same command with `--dry-run=client -o yaml`, then add `nodePort` | [Services](/learn/kubernetes/services-networking/services) |
+| Test a Service from a Pod | 1 | `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://<service>.<namespace>:<port>` | [Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking) |
+| Deny all traffic of a namespace | 2 | `podSelector: {}` and `policyTypes`, with no rules | [Network policies](/learn/kubernetes/services-networking/network-policies) |
+| Allow one client on one port | 5 | Copy the example from the Network Policies page, delete the parts that you do not need | [Network policies](/learn/kubernetes/services-networking/network-policies) |
+| Create an Ingress with TLS | 3 | `kubectl create ingress <name> --class=<class> --rule="<host>/*=<service>:<port>,tls=<secret>"` | [Ingress](/learn/kubernetes/services-networking/ingress) |
+| Write a Gateway and an HTTPRoute | 8 | Copy both, then set `gatewayClassName`, `parentRefs`, `hostnames`, and `backendRefs` | [Gateway API](/learn/kubernetes/services-networking/gateway-api) |
+| Find why a route does not work | 2 | `kubectl describe httproute <name>`, conditions `Accepted` and `ResolvedRefs` | [Gateway API](/learn/kubernetes/services-networking/gateway-api) |
+| Change the CoreDNS configuration | 4 | `kubectl -n kube-system edit configmap coredns`, then `kubectl -n kube-system rollout restart deployment coredns` | [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) |
+
+Traps that cost points:
+
+- **A policy uses the port of the Pod.** For a Service with `port: 8080` and `targetPort: 80`, the rule needs port 80.
+- **An egress policy also blocks DNS.** Add a rule for UDP and TCP port 53, or names stop working.
+- **Two sides need two rules.** When both directions are denied, the client needs an egress rule and the server needs an ingress rule.
+- **One dash changes AND to OR.** `namespaceSelector` and `podSelector` in one list item must both match. As two items, one match is enough.
+- **`kubectl create service` guesses the selector.** It is always `app=<service name>`. `kubectl expose` copies the real one.
+- **`kubectl expose` runs without `--target-port`.** Then the traffic goes to the same port number as `--port`.
+- **An Ingress path without `*` is `Exact`.** The rule `<host>/api=api:80` does not match `/api/orders`. Write `/api*`.
+- **The Gateway is in another namespace.** Then `parentRefs` needs its `namespace`, and the listener must allow the namespace of the route. By default it allows only its own namespace.
+
+<Lab title="Drill 3: one node port and one policy in 10 minutes">
+
+1. In the namespace `drill`, run the Deployment `api` with 2 replicas of `nginx:1.29`. The Service `api` listens on port 8080, sends traffic to port 80 of the Pods, and uses the node port 30081.
+2. Create the NetworkPolicy `api-from-clients` in `drill`. Only Pods with the label `access=granted` in the namespace `clients` may connect to the `api` Pods, and only to the port of the web server.
+3. Prove both cases: one Pod gets the page, another Pod does not.
+
+<Solution>
+
+The name of the Service is the same as the `app` label of the Pods, so the selector that `kubectl create service` guesses is correct here:
+
+```bash
+kubectl create namespace drill
+kubectl create namespace clients
+kubectl create deployment api -n drill --image=nginx:1.29 --replicas=2
+kubectl create service nodeport api -n drill --tcp=8080:80 --node-port=30081
+kubectl rollout status deployment/api -n drill
+kubectl get endpointslices -n drill -l kubernetes.io/service-name=api
+curl -m 3 http://worker1:30081
+```
+
+```yaml title="api-from-clients.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-clients
+  namespace: drill
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: clients
+      podSelector:
+        matchLabels:
+          access: granted
+    ports:
+    - protocol: TCP
+      port: 80
+```
+
+```bash
+kubectl apply -f api-from-clients.yaml
+kubectl run granted -n clients --rm -it --restart=Never --image=busybox:1.36 --labels=access=granted \
+  -- wget -qO- -T 3 http://api.drill:8080
+kubectl run other -n clients --rm -it --restart=Never --image=busybox:1.36 \
+  -- wget -qO- -T 3 http://api.drill:8080
+
+# Clean up
+kubectl delete namespace drill clients
+```
+
+The client calls port 8080 of the Service, but the policy names port 80 of the Pod. The Pod `granted` prints the page. The Pod `other` ends with `download timed out`.
+
+</Solution>
+
+</Lab>
+
+## Workloads and Scheduling (15%)
+
+| Do this without a guide | Minutes | Fastest way | Lesson |
+| --- | --- | --- | --- |
+| Update an image and go back to a revision | 3 | `kubectl set image`, `kubectl rollout history`, `kubectl rollout undo --to-revision=<n>` | [Deployments](/learn/kubernetes/workloads/deployments-and-replicasets) |
+| Give a ConfigMap to a Deployment as variables | 2 | `kubectl create configmap`, then `kubectl set env deployment/<name> --from=configmap/<name>` | [ConfigMaps](/learn/kubernetes/configuration/configmaps) |
+| Mount a Secret as files | 4 | Generate the YAML, then add `volumes` and `volumeMounts` | [Secrets](/learn/kubernetes/configuration/secrets) |
+| Set requests and limits | 1 | `kubectl set resources deployment/<name> --requests=cpu=100m,memory=128Mi --limits=memory=256Mi` | [Requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits) |
+| Autoscale a Deployment | 2 | `kubectl autoscale deployment <name> --min=2 --max=6 --cpu=60%` | [Autoscaling](/learn/kubernetes/scheduling/autoscaling) |
+| Reserve a node for one application | 4 | `kubectl taint nodes`, `kubectl label node`, then `tolerations` and `nodeSelector` | [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations) |
+| Run one Pod on every node | 3 | Generate a Deployment, change `kind` to `DaemonSet`, delete `replicas`, `strategy`, and `status` | [DaemonSets](/learn/kubernetes/workloads/daemonsets) |
+| Create a static Pod on a given node | 3 | `kubectl run` with `--dry-run=client -o yaml`, then save the file in the `staticPodPath` of that node | [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) |
+| Limit a namespace | 2 | `kubectl create quota <name> --hard=pods=10,requests.cpu=2` | [LimitRanges and quotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas) |
+
+Traps that cost points:
+
+- **A toleration does not attract.** It only lets the Pod use the tainted node. Add a `nodeSelector` or node affinity to send the Pod there.
+- **`kubectl set image` wants the container name.** `web=nginx:1.29` fails when the container is named `nginx`. The `CONTAINERS` column of `kubectl get deployment -o wide` shows the name.
+- **Variables do not follow the ConfigMap.** A running container keeps the old value. Run `kubectl rollout restart`.
+- **The HPA shows `<unknown>`.** The containers need a CPU request, and metrics-server must run.
+- **Pods are missing and nothing shows an error.** When a quota rejects Pods, the reason is in the events of the ReplicaSet. Run `kubectl describe rs`.
+- **`kubectl delete pod` does not remove a static Pod.** Delete its file on the node.
+
+<Lab title="Drill 4: dedicated node and new configuration in 8 minutes">
+
+1. Reserve `worker2` with the taint `dedicated=app:NoSchedule`.
+2. Create the ConfigMap `app-config` with `LOG_LEVEL=debug` in the namespace `drill`. The Deployment `app` with 2 replicas of `nginx:1.29` reads it as an environment variable.
+3. Both replicas must run on `worker2` and on no other node.
+4. Change `LOG_LEVEL` to `info`. The running Pods must use the new value.
+
+<Solution>
+
+```bash
+kubectl create namespace drill
+kubectl taint nodes worker2 dedicated=app:NoSchedule
+kubectl label node worker2 dedicated=app
+
+kubectl create configmap app-config -n drill --from-literal=LOG_LEVEL=debug
+kubectl create deployment app -n drill --image=nginx:1.29 --replicas=2
+kubectl set env deployment/app -n drill --from=configmap/app-config
+
+# The toleration opens the node, the nodeSelector sends the Pods there
+kubectl patch deployment app -n drill -p '{"spec":{"template":{"spec":{"nodeSelector":{"dedicated":"app"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"app","effect":"NoSchedule"}]}}}}'
+kubectl rollout status deployment/app -n drill
+kubectl get pods -n drill -o wide
+
+# New value, then new Pods
+kubectl patch configmap app-config -n drill --type merge -p '{"data":{"LOG_LEVEL":"info"}}'
+kubectl rollout restart deployment/app -n drill
+kubectl rollout status deployment/app -n drill
+kubectl exec -n drill deployment/app -- printenv LOG_LEVEL
+
+# Clean up
+kubectl delete namespace drill
+kubectl taint nodes worker2 dedicated=app:NoSchedule-
+kubectl label node worker2 dedicated-
+```
+
+</Solution>
+
+</Lab>
+
+## Storage (10%)
+
+| Do this without a guide | Minutes | Fastest way | Lesson |
+| --- | --- | --- | --- |
+| Create a PersistentVolume and a claim that binds to it | 5 | Copy both manifests, then make class, size, and access mode fit | [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| Mount a claim in a Pod | 2 | `persistentVolumeClaim.claimName` in `volumes`, and `volumeMounts` in the container | [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| Explain a `Pending` claim | 2 | `kubectl describe pvc <name>`, then compare with `kubectl get pv` | [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| Create the default StorageClass | 3 | Copy a StorageClass, add the annotation `storageclass.kubernetes.io/is-default-class: "true"` | [StorageClasses](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) |
+| Keep the data of a volume | 1 | `kubectl patch pv <name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'` | [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| Use a `Released` volume again | 2 | Remove `spec.claimRef` with `kubectl edit pv <name>` | [PersistentVolumes](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+| Make a claim larger | 1 | Raise `resources.requests.storage` with `kubectl edit pvc <name>` | [StorageClasses](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) |
+
+Traps that cost points:
+
+- **No class is not the same as an empty class.** Without `storageClassName`, the claim gets the default StorageClass. With `storageClassName: ""`, it binds only to a volume without a class.
+- **`Pending` can be correct.** With `WaitForFirstConsumer`, the claim waits until a Pod uses it.
+- **The access mode of a claim cannot change.** Delete the claim and create it again. For a bound claim you can only raise the size, and only when its class allows expansion.
+- **The event `storageclass "manual" not found` misleads.** A volume that you made by hand needs no StorageClass. The event appears because no volume fits. Compare size, access mode, and class.
+- **The claim must be in the namespace of the Pod.** A PersistentVolume has no namespace.
+
+<Lab title="Drill 5: a Pending claim in 5 minutes">
+
+Create the namespace with `kubectl create namespace drill`, then apply this file:
+
+```yaml title="storage-drill.yaml"
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: drill-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: manual
+  hostPath:
+    path: /srv/drill
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: drill
+spec:
+  accessModes:
+  - ReadWriteMany
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+  namespace: drill
+spec:
+  containers:
+  - name: nginx
+    image: nginx:1.29
+    volumeMounts:
+    - name: data
+      mountPath: /usr/share/nginx/html
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data
+```
+
+The Pod `app` must be `Running` and use the volume `drill-pv`. Do not change the PersistentVolume, and do not create a StorageClass.
+
+<Solution>
+
+```bash
+# The claim wants more than the volume offers: 2Gi and ReadWriteMany
+kubectl describe pvc data -n drill
+kubectl get pv drill-pv
+
+# The access mode of a claim cannot change, so create the claim again
+kubectl delete pod app -n drill
+kubectl delete pvc data -n drill
+sed -i 's/ReadWriteMany/ReadWriteOnce/; s/storage: 2Gi/storage: 1Gi/' storage-drill.yaml
+kubectl apply -f storage-drill.yaml
+kubectl wait -n drill --for=condition=Ready pod/app --timeout=120s
+kubectl get pv,pvc -n drill
+
+# Clean up
+kubectl delete -f storage-drill.yaml
+kubectl delete namespace drill
+```
+
+</Solution>
+
+</Lab>
+
+## Files and paths to know by heart
+
+These are the default paths of a kubeadm cluster with containerd. The package repository path is the one for Debian and Ubuntu.
+
+| Path | Content | You need it when |
+| --- | --- | --- |
+| `/etc/kubernetes/manifests/` | Static Pod manifests of etcd, API server, scheduler, and controller manager | You change a flag, or a component does not start |
+| `/etc/kubernetes/admin.conf` | kubeconfig of the administrator | `kubectl` fails in a root shell |
+| `/etc/kubernetes/kubelet.conf` | kubeconfig of the kubelet | The kubelet cannot reach the API server |
+| `/etc/kubernetes/pki/` | Certificates and keys of the cluster | You read a certificate with `openssl` |
+| `/etc/kubernetes/pki/etcd/` | `ca.crt`, `server.crt`, and `server.key` of etcd | You take a snapshot |
+| `/var/lib/etcd` | Data directory of etcd | You restore a snapshot |
+| `/var/lib/kubelet/config.yaml` | Kubelet configuration, with `staticPodPath` and `clusterDNS` | The kubelet does not start, or static Pods are ignored |
+| `/var/lib/kubelet/kubeadm-flags.env` | Kubelet flags that kubeadm wrote | The kubelet log says `unknown flag` |
+| `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | systemd drop-in with the start command of the kubelet | The kubelet starts with a wrong path |
+| `/etc/cni/net.d/` and `/opt/cni/bin/` | Configuration and binaries of the CNI plugin | The node reports `cni plugin not initialized` |
+| `/etc/containerd/config.toml` | Configuration of containerd, with `SystemdCgroup` | The runtime does not start, or it uses the wrong cgroup driver |
+| `/etc/crictl.yaml` | Runtime socket for `crictl` | `crictl` cannot connect |
+| `/var/log/pods/` and `/var/log/containers/` | Log files of the containers | The API server is down |
+| `/etc/apt/sources.list.d/kubernetes.list` | Package repository, one for each minor version | You upgrade a node |
+| `/etc/sysctl.d/` and `/etc/fstab` | `net.ipv4.ip_forward`, and swap at boot | You prepare a node |
+
+Learn these ports too: 6443 (API server), 2379 (etcd clients), 2380 (etcd members), 10250 (kubelet), 53 (DNS), and 30000-32767 (NodePort). [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes) and [Cluster certificates](/learn/kubernetes/security/cluster-certificates) explain the files in detail.
+
+## What to look up and what to type from memory
+
+Look up long manifests and long procedures. Type everything else. The table in [kubectl speed techniques](/learn/kubernetes/exam-preparation/kubectl-speed-techniques) names the pages for kinds without a generator. Learn to find these pages too, with the search box of kubernetes.io:
+
+| Search for | Open this page | For |
+| --- | --- | --- |
+| `upgrade kubeadm` | [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) | All commands for a control plane node |
+| `upgrading linux nodes` | [Upgrading Linux nodes](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/upgrading-linux-nodes/) | All commands for a worker |
+| `operating etcd` | [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) | Snapshot and restore |
+| `highly available kubeadm` | [Creating Highly Available Clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/) | One more control plane node |
+| `persistentvolume storage pod` | [Configure a Pod to Use a PersistentVolume for Storage](https://kubernetes.io/docs/tutorials/configuration/configure-persistent-volume-storage/) | Volume, claim, and Pod that fit together |
+| `assign pods node affinity` | [Assign Pods to Nodes using Node Affinity](https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes-using-node-affinity/) | The deep YAML of an affinity rule |
+| `liveness readiness` | [Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) | Probe blocks |
+| `certificatesigningrequest client` | [Issue a Certificate for a Kubernetes API Client Using a CertificateSigningRequest](https://kubernetes.io/docs/tasks/tls/certificate-issue-client-csr/) | A new user with a certificate |
+| `customizing dns` | [Customizing DNS Service](https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/) | Stub domains in the Corefile |
+| `crictl` | [Debugging Kubernetes nodes with crictl](https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/) | Containers without the API server |
+
+Type these from memory:
+
+- **Objects**: `kubectl run`, `create`, `expose`, `set`, `scale`, `autoscale`, `label`, `taint`, and `rollout`.
+- **Rights**: `kubectl create role`, `rolebinding`, `clusterrole`, `clusterrolebinding`, and `kubectl auth can-i <verb> <resource> --as=system:serviceaccount:<namespace>:<name>`.
+- **Nodes**: `kubectl drain`, `kubectl uncordon`, `systemctl enable --now kubelet`, `journalctl -u kubelet -e`, `crictl ps -a`, and `crictl logs`.
+- **kubeadm**: `kubeadm upgrade plan`, `kubeadm token create --print-join-command`, and `kubeadm certs check-expiration`.
+- **Tests**: the temporary `busybox` Pod with `wget` or `nslookup`, and `kubectl get endpointslices`.
+
+<Callout type="exam">
+Ask the terminal before the browser. `kubectl create ingress --help` and `kubectl create quota --help` print complete examples, and `kubectl explain pod.spec.affinity --recursive` prints the field names. The search on kubernetes.io can also list pages of other sites. The exam rules do not allow you to open them.
+</Callout>
+
+## The day before and the first five minutes
+
+The day before:
+
+- Test your computer with the PSI Remote Testing Tutorial if you have not done it yet. The Linux Foundation recommends this one to three days before the exam, on the computer and in the place that you will use for the exam.
+- Check your ID. It must be an original, valid document from a government, and the name must match the name in your registration exactly.
+- Clear the desk: no paper, no pens, no other electronic devices. Use one monitor and a private room with a closed door.
+- Read the traps and the path table of this page once. Do not start a new topic.
+- Check the start time in your time zone. The self check-in opens 30 minutes before the start. If you start more than 30 minutes late, you count as a no-show.
+
+The first five minutes of the exam:
+
+1. Set the zoom and the width of the task panel until you can read without effort.
+2. Open a terminal, and open `kubernetes.io/docs` in the browser of the exam desktop.
+3. Test copy and paste once: Ctrl+Shift+C and Ctrl+Shift+V in the terminal, Ctrl+C and Ctrl+V in the browser.
+4. Read the first task to the end. Connect to its host with `ssh`, then run `hostname` and `kubectl get nodes`.
+5. If the task needs YAML, set the shell variables and the vim options from [kubectl speed techniques](/learn/kubernetes/exam-preparation/kubectl-speed-techniques) on this host.
+
+Never reboot the host `base`. A reboot does not restart the exam environment. The workflow for each task and the time plan are in the [CKA exam guide](/learn/kubernetes/exam-preparation/cka-exam-guide).
+
+## Summary
+
+- Start with the five drills, keep a gap list, and take the [mock exams](/exams/cka) on days 7 and 12.
+- In a troubleshooting task, find the layer first: control plane, node, cluster component, Pod, then Service. Continue with [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) or [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+- Know the kubeadm paths by heart, and know where the [upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) and the [etcd restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) commands are.
+- Check the small things: the kubelet is enabled, the policy uses the port of the Pod, the claim fits the volume, and no node stays cordoned.
+- When a drill takes too long, repeat its lesson, then do the [CKA practice tasks](/learn/kubernetes/exam-preparation/cka-practice-tasks) again.
