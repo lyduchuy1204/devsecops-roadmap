@@ -1,0 +1,68 @@
+---
+title: Scale a Deployment on CPU usage
+---
+
+The Deployment `thumbnails` in the namespace `condor` gets most of its traffic in short waves. Let Kubernetes choose the number of its Pods.
+
+1. The container `web` of `thumbnails` requests `100m` CPU. Its memory settings stay the same.
+2. A HorizontalPodAutoscaler `thumbnails` keeps the Deployment between 2 and 6 replicas, with an average CPU utilization of 70%.
+3. When the load falls, the HPA waits 120 seconds before it removes Pods. Then it removes at most 1 Pod every 60 seconds.
+4. The HPA shows a current value for the CPU usage.
+
+<Solution>
+
+A utilization target is a percentage of the CPU request. Without the request the HPA shows `<unknown>` and cannot calculate anything, so start with the Deployment.
+
+```bash
+kubectl -n condor get deployment thumbnails -o jsonpath='{.spec.template.spec.containers[*].resources}{"\n"}'
+kubectl -n condor set resources deployment thumbnails -c web --requests=cpu=100m
+kubectl -n condor rollout status deployment thumbnails
+```
+
+`kubectl autoscale` creates the first part of the manifest. It has no flags for the scale down behavior, so write its output to a file and add the rest.
+
+```bash
+kubectl -n condor autoscale deployment thumbnails --min=2 --max=6 --cpu=70% --dry-run=client -o yaml > hpa.yaml
+kubectl explain hpa.spec.behavior.scaleDown --api-version=autoscaling/v2
+```
+
+```yaml title="hpa.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: thumbnails
+  namespace: condor
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: thumbnails
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+```
+
+`stabilizationWindowSeconds` is the time that the HPA waits, and a policy limits how many Pods it removes in one period.
+
+```bash
+kubectl apply -f hpa.yaml
+kubectl -n condor wait --for=condition=ScalingActive hpa/thumbnails --timeout=180s
+kubectl -n condor get hpa thumbnails
+```
+
+The metrics of new Pods need a minute, so `<unknown>` is normal at the start. If it stays for some minutes, look at the events in `kubectl -n condor describe hpa thumbnails`. A common mistake is a request on only some containers of the Pod. The HPA needs the CPU request of every container.
+
+</Solution>

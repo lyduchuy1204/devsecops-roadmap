@@ -1,0 +1,91 @@
+---
+title: Stream a log file with a sidecar
+---
+
+The Deployment `billing` in the namespace `puffin` writes its log to the file `/var/log/billing/billing.log`, so `kubectl logs` shows nothing. Change the Deployment. The command of the container `billing` stays the same.
+
+1. Add an `emptyDir` volume with the name `logs` and mount it at `/var/log/billing` in the container `billing`.
+2. Add a sidecar container `log-stream` with the image `busybox:1.37`. It starts before the container `billing` and runs as long as the Pod runs.
+3. `log-stream` mounts the volume at the same path, but it cannot write to it.
+4. `log-stream` prints the lines of the log file to its standard output, also the new ones.
+
+<Solution>
+
+Look at the Deployment first, and save it to a file. In the exam you can also change it with `kubectl -n puffin edit deployment billing`.
+
+```bash
+kubectl -n puffin get pods
+kubectl -n puffin logs deployment/billing
+kubectl -n puffin exec deployment/billing -- tail -n 3 /var/log/billing/billing.log
+kubectl -n puffin get deployment billing -o yaml > billing.yaml
+```
+
+A sidecar is an entry in `initContainers` with `restartPolicy: Always`. The kubelet starts it before the app containers and does not wait for its end. `kubectl explain pod.spec.initContainers.restartPolicy` describes the field. Without the fields that the cluster adds, the changed file looks like this:
+
+```yaml title="billing.yaml" {19-27,46-51}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing
+  namespace: puffin
+  labels:
+    app: billing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing
+  template:
+    metadata:
+      labels:
+        app: billing
+    spec:
+      terminationGracePeriodSeconds: 2
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/billing/billing.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/billing
+              readOnly: true
+      containers:
+        - name: billing
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /var/log/billing
+              number=1000
+              while true; do
+                number=$((number + 1))
+                echo "$(date) invoice $number sent" >> /var/log/billing/billing.log
+                sleep 3
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/billing
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+`tail -F` waits for a file that does not exist yet. This matters here, because the sidecar starts before `billing` creates the file. With `tail -f` the sidecar ends with an error and restarts.
+
+```bash
+kubectl apply -f billing.yaml
+kubectl -n puffin rollout status deployment/billing
+kubectl -n puffin get pods
+sleep 5
+kubectl -n puffin logs deployment/billing -c log-stream --tail 3
+```
+
+The Pod shows `2/2`, because a sidecar counts as a running container. Two mistakes are common. Without `restartPolicy: Always`, the Pod stays in `Init:0/1`, because `tail` never ends. And a second entry in `containers` also prints the log, but nothing guarantees that it starts before `billing`.
+
+</Solution>

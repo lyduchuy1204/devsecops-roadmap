@@ -1,0 +1,54 @@
+---
+title: Update one Deployment, roll back another
+---
+
+The Deployments `tracker` and `parcel` run in the namespace `merlin`. Do not change their number of replicas.
+
+1. During an update, all 4 replicas of `tracker` must stay available, and the Deployment may create at most 1 extra Pod. Set the rollout strategy of `tracker`.
+2. Update the container `web` of `tracker` to the image `nginx:1.30-alpine`. All Pods must run the new image.
+3. The rollout history of `tracker` must show the change cause `nginx 1.30` for this revision.
+4. The environment variable `RELEASE` of `parcel` holds the release of the application. The current release `2.4` shows wrong prices. Bring `parcel` back to the revision with release `2.2`, with all settings of that revision.
+
+<Solution>
+
+Look at the strategy before you change it. `tracker` may lose 2 Pods at the same time.
+
+```bash
+kubectl -n merlin get deployments
+kubectl -n merlin get deployment tracker -o jsonpath='{.spec.strategy}{"\n"}'
+```
+
+`maxUnavailable: 0` keeps all replicas available, and `maxSurge: 1` allows one extra Pod. In the exam, `kubectl -n merlin edit deployment tracker` is also fast. Change the strategy first, so that the whole rollout follows it.
+
+```bash
+kubectl -n merlin patch deployment tracker \
+  -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+```
+
+`kubectl set image` needs the name of the container. The change cause is an annotation on the Deployment. Set it after the image, and Kubernetes copies it to the new revision.
+
+```bash
+kubectl -n merlin set image deployment/tracker web=nginx:1.30-alpine
+kubectl -n merlin annotate deployment/tracker kubernetes.io/change-cause='nginx 1.30' --overwrite
+kubectl -n merlin rollout status deployment/tracker
+kubectl -n merlin rollout history deployment/tracker
+```
+
+The history of `parcel` has no change causes. Print the Pod template of each revision to find release `2.2`.
+
+```bash
+kubectl -n merlin rollout history deployment/parcel
+for revision in 1 2 3; do
+  kubectl -n merlin rollout history deployment/parcel --revision=$revision
+done
+```
+
+Revision 2 has `RELEASE: 2.2` and also its own value of `CACHE_TTL`. A rollback restores the whole Pod template. A common mistake is `kubectl set env` with only `RELEASE=2.2`: the wrong `CACHE_TTL` stays. `kubectl rollout undo` without `--to-revision` is also wrong here, because it goes back to release `2.3`.
+
+```bash
+kubectl -n merlin rollout undo deployment/parcel --to-revision=2
+kubectl -n merlin rollout status deployment/parcel
+kubectl -n merlin set env deployment/parcel --list
+```
+
+</Solution>

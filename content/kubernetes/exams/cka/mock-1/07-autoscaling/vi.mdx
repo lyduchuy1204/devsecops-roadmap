@@ -1,0 +1,68 @@
+---
+title: Scale Deployment theo mức dùng CPU
+---
+
+Deployment `thumbnails` trong namespace `condor` nhận phần lớn traffic theo từng đợt ngắn. Hãy để Kubernetes tự chọn số Pod cho nó.
+
+1. Container `web` của `thumbnails` có CPU request là `100m`. Các thiết lập memory giữ nguyên.
+2. HorizontalPodAutoscaler `thumbnails` giữ Deployment trong khoảng từ 2 đến 6 replica, với CPU utilization trung bình là 70%.
+3. Khi tải giảm, HPA chờ 120 giây rồi mới gỡ Pod. Sau đó, cứ 60 giây nó gỡ tối đa 1 Pod.
+4. HPA hiển thị được giá trị CPU hiện tại.
+
+<Solution>
+
+Mục tiêu utilization là tỷ lệ phần trăm so với CPU request. Nếu không có request, HPA hiện `<unknown>` và không tính được gì, vì vậy hãy bắt đầu từ Deployment.
+
+```bash
+kubectl -n condor get deployment thumbnails -o jsonpath='{.spec.template.spec.containers[*].resources}{"\n"}'
+kubectl -n condor set resources deployment thumbnails -c web --requests=cpu=100m
+kubectl -n condor rollout status deployment thumbnails
+```
+
+`kubectl autoscale` tạo giúp bạn phần đầu của manifest. Lệnh này không có flag cho scale down behavior, nên hãy ghi output ra file rồi thêm phần còn lại.
+
+```bash
+kubectl -n condor autoscale deployment thumbnails --min=2 --max=6 --cpu=70% --dry-run=client -o yaml > hpa.yaml
+kubectl explain hpa.spec.behavior.scaleDown --api-version=autoscaling/v2
+```
+
+```yaml title="hpa.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: thumbnails
+  namespace: condor
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: thumbnails
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+```
+
+`stabilizationWindowSeconds` là thời gian HPA chờ, còn policy giới hạn số Pod mà nó gỡ trong một chu kỳ.
+
+```bash
+kubectl apply -f hpa.yaml
+kubectl -n condor wait --for=condition=ScalingActive hpa/thumbnails --timeout=180s
+kubectl -n condor get hpa thumbnails
+```
+
+Metric của Pod mới cần khoảng một phút mới có, nên lúc đầu thấy `<unknown>` là bình thường. Nếu sau vài phút vẫn thấy `<unknown>`, hãy xem phần event trong `kubectl -n condor describe hpa thumbnails`. Một lỗi thường gặp là chỉ đặt request cho một vài container của Pod. HPA cần CPU request của mọi container.
+
+</Solution>

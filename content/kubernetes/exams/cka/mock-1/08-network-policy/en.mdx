@@ -1,0 +1,104 @@
+---
+title: Open only the traffic that one app needs
+---
+
+The Service `ledger` in the namespace `stork` has the ports `http` (80) and `metrics` (9090). Today every Pod of the cluster can use both. Limit the traffic of the Pods with the label `app=ledger` with a NetworkPolicy `ledger` in the namespace `stork`. Do not change Pods, Services, or labels.
+
+1. Only Pods with the label `app=web` in the namespace `stork` can connect to the port `http`.
+2. Only Pods with the label `app=scraper` in the namespace `egret` can connect to the port `metrics`.
+3. The `ledger` Pods can send DNS queries to the cluster DNS over UDP and TCP. They cannot open any other connection.
+4. The traffic between all other Pods works as before.
+
+All Pods have the tool `wget` for your tests.
+
+<Solution>
+
+List the labels of the Pods and the namespaces, and look at the ports of the Service.
+
+```bash
+kubectl -n stork get pods --show-labels
+kubectl -n egret get pods --show-labels
+kubectl get namespace egret --show-labels
+kubectl -n stork get service ledger -o jsonpath='{range .spec.ports[*]}{.name} {.port} {.targetPort}{"\n"}{end}'
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+```
+
+The Service port `http` is 80, but the Pods listen on 8080. A NetworkPolicy works with the port of the Pod, so a rule for port 80 lets no request through. This is a common mistake.
+
+There is no `kubectl create networkpolicy`. Copy an example from the page Network Policies of the Kubernetes documentation and change it.
+
+```yaml title="ledger-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ledger
+  namespace: stork
+spec:
+  podSelector:
+    matchLabels:
+      app: ledger
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: egret
+          podSelector:
+            matchLabels:
+              app: scraper
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+Each kind of client has its own rule, because a rule combines all its sources with all its ports. In the second rule, `namespaceSelector` and `podSelector` are one entry of the list, so both must match. With a second dash, every Pod in `egret` could read the metrics.
+
+```bash
+kubectl apply -f ledger-policy.yaml
+sleep 5
+kubectl -n stork describe networkpolicy ledger
+```
+
+Test the allowed requests first. All of them must print an answer.
+
+```bash
+kubectl -n stork exec deployment/web -- wget -T 2 -qO- http://ledger
+kubectl -n egret exec deployment/scraper -- wget -T 2 -qO- http://ledger.stork:9090
+kubectl -n stork exec deployment/ledger -- nslookup web.stork.svc.cluster.local
+kubectl -n stork exec deployment/batch -- wget -T 2 -qO- http://web
+```
+
+Then test requests that the policy must block. Each one ends with `download timed out`.
+
+```bash
+kubectl -n stork exec deployment/web -- wget -T 2 -qO- http://ledger:9090
+kubectl -n stork exec deployment/batch -- wget -T 2 -qO- http://ledger
+kubectl -n egret exec deployment/web -- wget -T 2 -qO- http://ledger.stork
+kubectl -n stork exec deployment/ledger -- wget -T 2 -qO- http://web
+```
+
+The answer to an allowed connection always gets through, so `ledger` needs no egress rule for its clients.
+
+</Solution>

@@ -1,0 +1,91 @@
+---
+title: Đọc file log bằng sidecar
+---
+
+Deployment `billing` trong namespace `puffin` ghi log vào file `/var/log/billing/billing.log`, nên `kubectl logs` không hiện gì. Hãy sửa Deployment này. Command của container `billing` giữ nguyên.
+
+1. Thêm một volume `emptyDir` tên `logs` và mount nó tại `/var/log/billing` trong container `billing`.
+2. Thêm sidecar container `log-stream` với image `busybox:1.37`. Nó start trước container `billing` và chạy trong suốt thời gian Pod chạy.
+3. `log-stream` mount volume này ở cùng đường dẫn nhưng không ghi được vào đó.
+4. `log-stream` in các dòng của file log ra standard output của nó, kể cả những dòng mới.
+
+<Solution>
+
+Trước tiên hãy xem Deployment và lưu nó ra file. Khi thi, bạn cũng có thể sửa trực tiếp bằng `kubectl -n puffin edit deployment billing`.
+
+```bash
+kubectl -n puffin get pods
+kubectl -n puffin logs deployment/billing
+kubectl -n puffin exec deployment/billing -- tail -n 3 /var/log/billing/billing.log
+kubectl -n puffin get deployment billing -o yaml > billing.yaml
+```
+
+Sidecar là một mục trong `initContainers` có `restartPolicy: Always`. Kubelet start nó trước các app container và không chờ nó kết thúc. `kubectl explain pod.spec.initContainers.restartPolicy` mô tả field này. Bỏ đi các field do cluster tự thêm, file sau khi sửa như sau:
+
+```yaml title="billing.yaml" {19-27,46-51}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing
+  namespace: puffin
+  labels:
+    app: billing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing
+  template:
+    metadata:
+      labels:
+        app: billing
+    spec:
+      terminationGracePeriodSeconds: 2
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/billing/billing.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/billing
+              readOnly: true
+      containers:
+        - name: billing
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /var/log/billing
+              number=1000
+              while true; do
+                number=$((number + 1))
+                echo "$(date) invoice $number sent" >> /var/log/billing/billing.log
+                sleep 3
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/billing
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+`tail -F` biết chờ một file chưa tồn tại. Điều này quan trọng ở đây, vì sidecar start trước khi `billing` tạo file. Với `tail -f`, sidecar kết thúc với lỗi rồi bị restart.
+
+```bash
+kubectl apply -f billing.yaml
+kubectl -n puffin rollout status deployment/billing
+kubectl -n puffin get pods
+sleep 5
+kubectl -n puffin logs deployment/billing -c log-stream --tail 3
+```
+
+Pod hiện `2/2`, vì sidecar cũng được tính là một container đang chạy. Có hai lỗi thường gặp. Nếu thiếu `restartPolicy: Always`, Pod sẽ kẹt ở `Init:0/1`, vì `tail` không bao giờ kết thúc. Còn nếu thêm container thứ hai vào `containers`, log vẫn được in ra, nhưng không có gì bảo đảm container đó start trước `billing`.
+
+</Solution>

@@ -1,0 +1,63 @@
+---
+title: Quản lý các release của một chart
+---
+
+Một công ty phà chạy hai release của chart `~/cka-mock-1/3/ferry` trong namespace `ibis`: `tickets` và `timetable`. Không sửa chart này.
+
+1. Sau các lần upgrade gần đây, Pod mới của release `tickets` không khởi động được. Rollback release về revision gần nhất từng chạy tốt.
+2. Upgrade release `timetable` để nó chạy 2 replica. Message và port của Service phải giữ nguyên.
+3. Release `lounge` sẽ được cài sau. Render manifest của nó cho namespace `ibis` với các values trong `~/cka-mock-1/3/lounge-values.yaml`, rồi lưu vào `~/cka-mock-1/3/lounge.yaml`. File phải dùng được ngay với `kubectl apply -f`. Không cài release này.
+
+<Solution>
+
+Bắt đầu bằng danh sách release, lịch sử và các Pod. Lệnh nào cũng cần `-n ibis`.
+
+```bash
+helm list -n ibis
+helm history tickets -n ibis
+kubectl -n ibis get pods -l app=tickets
+```
+
+Lịch sử có bốn revision, và lần upgrade nào cũng ghi `Upgrade complete`. Helm báo như vậy ngay khi API server nhận các object, nên dòng này không chứng minh rằng Pod đang chạy. Hãy so sánh values của các revision.
+
+```bash
+for revision in 1 2 3 4; do
+  echo "revision $revision"
+  helm get values tickets -n ibis --revision $revision
+done
+```
+
+Revision 3 đổi image tag thành `1.73`, một tag không tồn tại, và revision 4 vẫn giữ tag đó. Vậy revision 2 là revision gần nhất từng chạy tốt. Nếu không có số revision, `helm rollback` chỉ lùi một bước, về revision 3 vốn cũng bị lỗi.
+
+```bash
+helm rollback tickets 2 -n ibis --wait
+helm history tickets -n ibis
+```
+
+Tiếp theo là `timetable`. Hãy xem các values đã dùng lúc cài trước khi upgrade.
+
+```bash
+helm get values timetable -n ibis
+helm show values ~/cka-mock-1/3/ferry
+```
+
+Nếu upgrade mà chỉ có `--set replicaCount=2`, mọi values lúc cài đều bị bỏ, message và port quay về giá trị mặc định của chart. Hãy lưu values cũ ra file rồi truyền lại file đó.
+
+```bash
+helm get values timetable -n ibis -o yaml > timetable-values.yaml
+helm upgrade timetable ~/cka-mock-1/3/ferry -n ibis -f timetable-values.yaml --set replicaCount=2 --wait
+helm get values timetable -n ibis
+kubectl -n ibis get deployment,service timetable
+```
+
+Ở đây, flag `--reuse-values` đi cùng `--set replicaCount=2` cũng cho kết quả như vậy.
+
+`helm template` render chart mà không cần cluster. Lệnh này cũng cần `-n ibis`, vì các template ghi namespace của release vào từng object. Server-side dry run cho thấy API server chấp nhận file.
+
+```bash
+helm template lounge ~/cka-mock-1/3/ferry -n ibis -f ~/cka-mock-1/3/lounge-values.yaml > ~/cka-mock-1/3/lounge.yaml
+kubectl apply --dry-run=server -f ~/cka-mock-1/3/lounge.yaml
+helm list -n ibis
+```
+
+</Solution>

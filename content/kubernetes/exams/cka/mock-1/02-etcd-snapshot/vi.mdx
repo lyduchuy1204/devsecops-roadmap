@@ -1,0 +1,58 @@
+---
+title: Backup etcd và thử restore
+---
+
+etcd đang chạy trên `ops-control-plane` chưa có bản backup nào. Mở shell trên node này bằng `docker exec -it ops-control-plane bash`. Hai tool `etcdctl` và `etcdutl` nằm trong `/usr/local/bin`. etcd lắng nghe ở `https://127.0.0.1:2379`, còn certificate của nó nằm trong `/etc/kubernetes/pki/etcd`.
+
+1. Lưu snapshot của etcd đang chạy vào file `/var/backups/etcd/ops.db` trên node.
+2. Ghi revision và tổng số key của snapshot này vào `~/cka-mock-1/2/snapshot.txt` trên máy của bạn. File có hai dòng: `revision=<number>` và `keys=<number>`.
+3. Thử bản backup: restore nó vào data directory mới `/var/lib/etcd-drill` trên node.
+
+etcd đang chạy vẫn dùng data directory `/var/lib/etcd`, và khi bạn làm xong, cluster phải hoạt động bình thường.
+
+<Solution>
+
+etcd chỉ chấp nhận client có certificate. Hãy đọc các đường dẫn trong manifest của static Pod để khỏi phải đoán.
+
+```bash
+docker exec ops-control-plane grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file|data-dir)=' /etc/kubernetes/manifests/etcd.yaml
+```
+
+`etcdctl` làm việc với etcd đang chạy, nên đây là tool để lấy snapshot. Nó không tự tạo thư mục còn thiếu, vì vậy hãy tạo thư mục trước.
+
+```bash
+docker exec ops-control-plane mkdir -p /var/backups/etcd
+docker exec ops-control-plane etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /var/backups/etcd/ops.db
+```
+
+`etcdutl` làm việc với file. Nó không cần endpoint hay certificate.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot status /var/backups/etcd/ops.db --write-out table
+```
+
+Bạn có thể tự gõ hai con số vào file. Lệnh dưới đây cho kết quả tương tự. Output dạng ngắn của `etcdutl` gồm hash, revision và số key, cách nhau bằng dấu phẩy.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot status /var/backups/etcd/ops.db |
+  awk -F', ' '{print "revision=" $2 "\nkeys=" $3}' > ~/cka-mock-1/2/snapshot.txt
+cat ~/cka-mock-1/2/snapshot.txt
+```
+
+Lệnh restore dựng một data directory mới từ snapshot. Nó không đụng tới etcd đang chạy, nên bạn không phải dừng thành phần nào. Thư mục này không được tồn tại từ trước.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot restore /var/backups/etcd/ops.db --data-dir /var/lib/etcd-drill
+docker exec ops-control-plane ls /var/lib/etcd-drill/member
+kubectl get --raw /readyz
+```
+
+Một lỗi thường gặp là làm quá yêu cầu: sửa luôn `hostPath` của volume `etcd-data` trong `etcd.yaml`. Bước đó chỉ dành cho lúc khôi phục thật. Task này chỉ yêu cầu thử bản backup, nên hãy giữ nguyên manifest.
+
+Hãy để ý nơi bạn ghi từng file. Snapshot nằm trên node, còn `snapshot.txt` nằm trên máy của bạn. Trong shell của node, `~` là home directory của node.
+
+</Solution>
