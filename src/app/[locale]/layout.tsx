@@ -4,6 +4,7 @@ import { notFound } from "next/navigation"
 
 import { Footer } from "@/components/layout/Footer"
 import { Header } from "@/components/layout/Header"
+import { SkipLink } from "@/components/layout/SkipLink"
 import { siteConfig } from "@/config/site"
 import { getDictionary } from "@/lib/dictionary"
 import { isLocale, locales } from "@/lib/i18n"
@@ -65,14 +66,9 @@ export default async function RootLayout({ children, params }: LayoutProps<"/[lo
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body className="flex min-h-full flex-col">
-        <a
-          href="#content"
-          className="sr-only z-50 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-fg focus:not-sr-only focus:fixed focus:top-3 focus:left-3"
-        >
-          {dict.nav.skip}
-        </a>
+        <SkipLink label={dict.nav.skip} />
         <Header locale={locale} dict={dict} />
-        <main id="content" className="flex-1">
+        <main id="content" tabIndex={-1} className="flex-1 outline-none">
           {children}
         </main>
         <Footer locale={locale} dict={dict} />

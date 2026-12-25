@@ -13,23 +13,29 @@ function rememberLocale(locale: Locale) {
 type Props = {
   locale: Locale
   label: string
-  fallbackPath?: string
 }
 
-function Switch({ locale, label, pathname }: Props & { pathname: string }) {
+export function LocaleSwitch({ locale, label }: Props) {
+  const pathname = usePathname()
+
   return (
-    <div role="group" aria-label={label} className="flex items-center rounded-lg border border-border bg-surface p-0.5">
+    <div
+      role="group"
+      aria-label={label}
+      className="flex h-10 items-center rounded-lg border border-border-control bg-surface p-0.5"
+    >
       {locales.map((item) => (
         <Link
           key={item}
           href={switchLocalePath(pathname, item)}
+          prefetch={false}
           hrefLang={item}
           lang={item}
           title={localeNames[item]}
           aria-current={item === locale ? "true" : undefined}
           onClick={() => rememberLocale(item)}
           className={clsx(
-            "rounded-md px-2 py-1 text-xs font-bold tracking-wide uppercase transition-colors",
+            "grid h-full min-w-10 place-items-center rounded-md text-xs font-bold tracking-wide uppercase transition-colors",
             item === locale ? "bg-primary text-primary-fg" : "text-muted hover:text-fg",
           )}
         >
@@ -38,13 +44,4 @@ function Switch({ locale, label, pathname }: Props & { pathname: string }) {
       ))}
     </div>
   )
-}
-
-export function LocaleSwitch(props: Props) {
-  const pathname = usePathname()
-  return <Switch {...props} pathname={pathname} />
-}
-
-export function LocaleSwitchFallback(props: Props) {
-  return <Switch {...props} pathname={props.fallbackPath ?? `/${props.locale}`} />
 }

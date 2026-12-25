@@ -1,9 +1,9 @@
 import Link from "next/link"
-import { Suspense } from "react"
 
-import { LocaleSwitch, LocaleSwitchFallback } from "@/components/layout/LocaleSwitch"
+import { HeaderContainer } from "@/components/layout/HeaderContainer"
+import { LocaleSwitch } from "@/components/layout/LocaleSwitch"
 import { MobileMenu } from "@/components/layout/MobileMenu"
-import { NavLinks, NavLinksFallback, type NavItem } from "@/components/layout/NavLinks"
+import { NavLinks, type NavItem } from "@/components/layout/NavLinks"
 import { ThemeToggle } from "@/components/layout/ThemeToggle"
 import { SearchButton } from "@/components/search/SearchButton"
 import { GitHubIcon, Logo } from "@/components/ui/Logo"
@@ -25,24 +25,22 @@ export function Header({ locale, dict }: Props) {
     { href: `/${locale}/contribute`, label: dict.nav.contribute },
   ]
 
-  const localeSwitch = (
-    <Suspense fallback={<LocaleSwitchFallback locale={locale} label={dict.nav.language} />}>
-      <LocaleSwitch locale={locale} label={dict.nav.language} />
-    </Suspense>
-  )
+  const localeSwitch = <LocaleSwitch locale={locale} label={dict.nav.language} />
 
   return (
     <header className="sticky top-0 z-40 border-b border-border bg-bg/85 backdrop-blur-md">
-      <div className="container-page relative flex h-16 items-center gap-3">
-        <Link href={`/${locale}`} className="flex shrink-0 items-center gap-2.5 font-bold tracking-tight">
+      <HeaderContainer>
+        <Link
+          href={`/${locale}`}
+          aria-label={siteConfig.name}
+          className="flex h-10 shrink-0 items-center gap-2.5 rounded-lg font-bold tracking-tight"
+        >
           <Logo className="size-8" />
           <span className="hidden text-[0.95rem] sm:block">{siteConfig.name}</span>
         </Link>
 
-        <nav className="ml-4 hidden lg:block" aria-label="Main">
-          <Suspense fallback={<NavLinksFallback items={items} />}>
-            <NavLinks items={items} />
-          </Suspense>
+        <nav className="ml-4 hidden lg:block" aria-label={dict.nav.main}>
+          <NavLinks items={items} />
         </nav>
 
         <div className="ml-auto flex items-center gap-1.5">
@@ -55,24 +53,24 @@ export function Header({ locale, dict }: Props) {
             rel="noopener noreferrer"
             aria-label={dict.nav.github}
             title={dict.nav.github}
-            className="hidden size-9 place-items-center rounded-lg text-muted transition-colors hover:bg-bg-soft hover:text-fg sm:grid"
+            className="hidden size-10 place-items-center rounded-lg text-muted transition-colors hover:bg-bg-soft hover:text-fg sm:grid"
           >
             <GitHubIcon className="size-[1.15rem]" />
           </a>
-          <MobileMenu items={items} openLabel={dict.nav.openMenu} closeLabel={dict.nav.closeMenu}>
+          <MobileMenu items={items} label={dict.nav.main} openLabel={dict.nav.openMenu} closeLabel={dict.nav.closeMenu}>
             <div className="sm:hidden">{localeSwitch}</div>
             <a
               href={siteConfig.repoUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-2 text-sm font-semibold text-muted"
+              className="flex h-10 items-center gap-2 rounded-lg px-2 text-sm font-semibold text-muted hover:text-fg"
             >
               <GitHubIcon className="size-4" />
               GitHub
             </a>
           </MobileMenu>
         </div>
-      </div>
+      </HeaderContainer>
     </header>
   )
 }
