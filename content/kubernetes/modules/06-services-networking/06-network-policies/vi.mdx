@@ -1,0 +1,339 @@
+---
+title: NetworkPolicy
+description: Kiểm soát Pod nào được nói chuyện với Pod nào bằng NetworkPolicy, gồm isolation, ingress và egress rule, selector, default deny và DNS egress.
+---
+
+Mặc định, mọi Pod trong cluster đều gọi được mọi Pod khác, ở bất kỳ namespace nào. NetworkPolicy giới hạn điều đó. Nó chọn một nhóm Pod và liệt kê những kết nối được phép đi vào và đi ra khỏi các Pod này ở layer 3 và 4: IP address, protocol và port. Bài này nói về mô hình isolation, các field của policy, những mẫu dùng nhiều nhất và cách kiểm thử chúng.
+
+## Network policy cần plugin thực thi
+
+API server lưu các NetworkPolicy object nhưng không lọc packet nào cả. Network plugin mới là bên làm việc đó. Nếu plugin không hỗ trợ NetworkPolicy, policy vẫn được lưu nhưng không có tác dụng, và cũng không có lỗi nào được báo.
+
+- Calico, Cilium, Antrea và kube-router thực thi NetworkPolicy. Xem bài [networking model](/learn/kubernetes/services-networking/networking-model) để hiểu vai trò của CNI plugin.
+- Flannel khi dùng một mình thì không thực thi policy.
+- kind thực thi NetworkPolicy với network plugin mặc định kể từ v0.24.0.
+- Network plugin mặc định của minikube thì không. Hãy start minikube với `--cni calico` để thực hành.
+
+## Mô hình isolation
+
+Mỗi Pod có hai chiều: ingress (kết nối đi vào) và egress (kết nối đi ra). Mỗi chiều ở trạng thái non-isolated hoặc isolated.
+
+- Pod ở trạng thái **non-isolated** cho một chiều khi không có policy nào chọn nó cho chiều đó. Mọi kết nối đều được phép.
+- Pod trở thành **isolated** cho chiều ingress khi có ít nhất một policy chọn nó và có `Ingress` trong `policyTypes`. Chiều egress cũng vậy với `Egress`.
+- Ở chiều đã isolated, chỉ những kết nối được một policy nào đó cho phép mới đi qua. Mọi thứ khác bị drop.
+- Các policy **cộng dồn**. Tập kết nối được phép là hợp của mọi policy chọn Pod đó. Không có deny rule và không có thứ tự, nên các policy không thể xung đột.
+- Kết nối giữa hai Pod cần cả hai phía đồng ý: chiều egress của Pod nguồn và chiều ingress của Pod đích đều phải cho phép.
+- Packet trả lời của một kết nối đã được phép luôn đi qua được. Bạn không cần viết rule cho traffic chiều về.
+- Traffic từ node đang chạy Pod luôn được phép đi vào Pod, nhờ vậy probe của kubelet vẫn hoạt động.
+
+```mermaid Các luồng được phép và bị chặn trong namespace app
+flowchart LR
+    frontend["Pod frontend<br/>app=frontend"] -->|"được phép: TCP 80"| backend["Pod backend<br/>app=backend"]
+    other["Pod other<br/>app=other"] -.->|"bị chặn"| backend
+    frontend -->|"được phép: UDP và TCP 53"| dns["CoreDNS<br/>namespace kube-system"]
+    frontend -.->|"bị chặn"| internet["Internet"]
+```
+
+Diagram này là kết quả của bài lab ở cuối bài: một default deny policy cộng với ba allow rule.
+
+## Manifest của NetworkPolicy
+
+```yaml title="backend-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - to:
+    - ipBlock:
+        cidr: 10.20.0.0/16
+        except:
+        - 10.20.5.0/24
+    ports:
+    - protocol: TCP
+      port: 5432
+```
+
+Ý nghĩa của từng field:
+
+- `metadata.namespace`: NetworkPolicy là resource thuộc namespace. Nó chỉ chọn Pod trong namespace của chính nó.
+- `podSelector`: các Pod mà policy áp dụng. Selector rỗng `{}` chọn mọi Pod trong namespace.
+- `policyTypes`: các chiều mà policy này isolate. Nếu bỏ trống, `Ingress` luôn được đặt, còn `Egress` chỉ được đặt khi policy có rule `egress`. Hãy viết rõ field này để tránh bất ngờ.
+- `ingress`: một danh sách rule. Một rule cho phép traffic khớp với `from` **và** `ports` của nó. Rule không có `from` cho phép mọi nguồn. Rule không có `ports` cho phép mọi port.
+- `egress`: tương tự, với `to` và `ports`.
+
+Policy này isolate các Pod `backend` theo cả hai chiều. Nó cho phép TCP 8080 đi vào từ các Pod `frontend` cùng namespace và từ mọi Pod trong namespace `monitoring`. Nó cho phép TCP 5432 đi ra tới `10.20.0.0/16`, trừ `10.20.5.0/24`. Mọi traffic khác của các Pod này bị drop, kể cả DNS.
+
+## Selector trong from và to
+
+| Selector | Chọn những gì |
+| --- | --- |
+| `podSelector` | Các Pod có những label này trong namespace của policy |
+| `namespaceSelector` | Mọi Pod trong các namespace có những label này |
+| `namespaceSelector` và `podSelector` trong cùng một phần tử | Các Pod có label này nằm trong các namespace có label kia |
+| `ipBlock` | Một dải IP viết theo CIDR, có thể kèm các dải loại trừ trong `except` |
+
+Namespace nào cũng có label `kubernetes.io/metadata.name` với giá trị là tên của chính nó. Control plane đặt label này và bạn không đổi được. Hãy dùng nó để chọn một namespace theo tên, như trong ví dụ ở trên.
+
+`ipBlock` dành cho địa chỉ bên ngoài cluster. IP address của Pod thay đổi liên tục, vì vậy hãy chọn Pod theo label. Source NAT trên đường vào cluster cũng có thể che mất địa chỉ thật của client.
+
+### Cái bẫy AND và OR
+
+Chỉ một dấu gạch đầu dòng trong YAML đã đổi hẳn ý nghĩa. Rule dưới đây có **một** phần tử với hai selector. Nó cho phép các Pod có `role=client` chạy trong namespace có `team=web`:
+
+```yaml title="one-entry-and.yaml"
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          team: web
+      podSelector:
+        matchLabels:
+          role: client
+```
+
+Rule dưới đây có **hai** phần tử. Nó cho phép mọi Pod trong namespace có `team=web`, **hoặc** các Pod có `role=client` trong namespace của policy:
+
+```yaml title="two-entries-or.yaml"
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          team: web
+    - podSelector:
+        matchLabels:
+          role: client
+```
+
+Cách viết thứ hai cho phép rộng hơn nhiều. Hãy chạy `kubectl describe networkpolicy` để xem Kubernetes hiểu policy của bạn ra sao.
+
+### Port và dải port
+
+Một phần tử port có `protocol` (`TCP`, `UDP` hoặc `SCTP`, mặc định là `TCP`) và `port` (một số hoặc tên của một container port). Thêm `endPort` để cho phép một dải: `port: 32000` cùng `endPort: 32768` cho phép mọi port từ 32000 tới 32768. `endPort` phải lớn hơn hoặc bằng `port`, và cả hai phải là số.
+
+## Các mẫu thường dùng
+
+Một điểm khởi đầu tốt là chặn mọi thứ trong namespace, rồi cho phép từng luồng mà ứng dụng cần.
+
+Default deny cho cả hai chiều. `podSelector` rỗng chọn mọi Pod, và vì không có rule nào nên không có gì được phép:
+
+```yaml title="default-deny-all.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+```
+
+Chỉ dùng `policyTypes: [Ingress]` khi bạn muốn chặn traffic đi vào mà vẫn để traffic đi ra tự do.
+
+Default deny cho egress cũng chặn luôn DNS, khiến Pod không phân giải được tên Service. Hãy cho phép mọi Pod trong namespace gửi DNS tới CoreDNS:
+
+```yaml title="allow-dns.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+```
+
+Trong cluster dựng bằng kubeadm, kind và minikube, các Pod CoreDNS có label `k8s-app=kube-dns`. Hãy kiểm tra label trong cluster của bạn bằng `kubectl get pods -n kube-system --show-labels`. Bài [DNS](/learn/kubernetes/services-networking/dns-and-coredns) giải thích đường đi của một DNS query.
+
+Cho phép mọi traffic từ một namespace, ví dụ từ Ingress controller hoặc hệ thống monitoring:
+
+```yaml title="allow-from-monitoring.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-monitoring
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+```
+
+Để cho phép mọi ingress tới các Pod đã chọn, hãy dùng một rule rỗng: `ingress: [{}]`. Khi đó không policy nào khác chặn được traffic đi vào các Pod này.
+
+<Callout type="exam">
+Không có lệnh `kubectl create networkpolicy`. Hãy copy một ví dụ từ trang Network Policies trên kubernetes.io rồi chỉnh sửa. Trước khi viết, hãy liệt kê các label cần dùng: `kubectl get pods -n app --show-labels` và `kubectl get ns --show-labels`. Với task yêu cầu đọc policy có sẵn, hãy tìm dấu gạch đầu dòng biến AND thành OR.
+</Callout>
+
+## Kiểm thử policy
+
+Chạy một Pod client tạm thời mang đúng label bạn muốn thử, rồi gửi request với timeout ngắn:
+
+```bash
+kubectl run client -n app --rm -it --restart=Never --image=busybox:1.36 \
+  --labels=app=frontend -- wget -qO- --timeout=2 http://backend
+```
+
+Kết nối bị chặn sẽ kết thúc bằng `wget: download timed out`. Nếu bạn nhận `bad address 'backend'` thì request còn chưa bắt đầu: DNS đang bị chặn. Đổi `--labels` để thử cùng request đó dưới danh nghĩa một Pod khác.
+
+Một số lệnh hữu ích:
+
+```bash
+kubectl get networkpolicy -n app
+kubectl describe networkpolicy backend -n app
+kubectl get pods -n app -l app=backend
+```
+
+Lệnh cuối kiểm tra `podSelector` của policy có thật sự chọn được Pod nào không. Selector gõ sai sẽ không chọn Pod nào, và khi đó policy không làm gì cả.
+
+Policy mới không có hiệu lực ngay lập tức. Plugin cần một chút thời gian, và Kubernetes API không cho biết khi nào policy bắt đầu có tác dụng. Hãy đợi vài giây trước khi kiểm thử.
+
+## Giới hạn của NetworkPolicy
+
+<Callout type="warning" title="Những gì NetworkPolicy không làm được">
+NetworkPolicy không có deny rule, không ghi log kết nối được phép hay bị drop, và không có rule ở layer 7 như HTTP path hay TLS. Nó không chọn được Service theo tên, không chọn được node theo tên, và không chặn được traffic từ chính node chạy Pod hoặc từ localhost. Nó chỉ bảo đảm lọc TCP, UDP và SCTP. Cách xử lý ICMP tùy vào plugin. Với những nhu cầu này, hãy dùng service mesh hoặc policy riêng của plugin.
+</Callout>
+
+Một số điều khác cần biết:
+
+- NetworkPolicy áp dụng cho mọi container của Pod: init container, sidecar và container ứng dụng.
+- Với Pod có `hostNetwork: true`, hành vi chưa được định nghĩa. Phần lớn plugin coi traffic của chúng như traffic của node.
+- Một policy không thể áp dụng cho mọi namespace cùng lúc. Cluster administrator nào cần rule cho toàn cluster thì có thể xem API **ClusterNetworkPolicy** của project Kubernetes Network Policy API. API này thay thế AdminNetworkPolicy và BaselineAdminNetworkPolicy trước đây. Đây là một CRD ở mức alpha (`policy.networking.k8s.io/v1alpha2`), không thuộc bản thân Kubernetes, và chỉ một số network plugin hiện thực nó.
+
+## Thực hành
+
+<Lab title="Default deny, frontend tới backend trên một port, và DNS">
+
+Bạn cần một cluster có network plugin thực thi NetworkPolicy. Chuẩn bị namespace:
+
+```bash
+kubectl create namespace app
+kubectl run backend -n app --image=nginx:1.29 --labels=app=backend --port=80
+kubectl expose pod backend -n app --port=80
+kubectl run frontend -n app --image=busybox:1.36 --labels=app=frontend -- sleep 3600
+kubectl run other -n app --image=busybox:1.36 --labels=app=other -- sleep 3600
+```
+
+Task:
+
+1. Tạo NetworkPolicy `default-deny-all` chặn mọi traffic ingress và egress của mọi Pod trong namespace `app`.
+2. Tạo NetworkPolicy `allow-dns` cho phép mọi Pod trong `app` gửi DNS query (UDP và TCP port 53) tới các Pod CoreDNS.
+3. Tạo các NetworkPolicy sao cho Pod có `app=frontend` kết nối được tới Pod có `app=backend` qua TCP port 80, và không cho phép gì khác.
+4. Chứng minh rằng `frontend` tới được `backend`, `other` thì không, và `frontend` không tới được host bên ngoài cluster.
+
+<Solution>
+
+Apply default deny và policy DNS trong phần "Các mẫu thường dùng", rồi thêm một cặp policy cho luồng cần mở. Luồng này cần egress từ `frontend` và ingress vào `backend`, vì namespace đã chặn cả hai chiều:
+
+```yaml title="frontend-to-backend.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-allow-frontend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-to-backend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: backend
+    ports:
+    - protocol: TCP
+      port: 80
+```
+
+```bash
+kubectl apply -f default-deny-all.yaml -f allow-dns.yaml -f frontend-to-backend.yaml
+kubectl get networkpolicy -n app
+```
+
+Kiểm thử ba luồng:
+
+```bash
+kubectl exec -n app frontend -- wget -qO- --timeout=2 http://backend
+kubectl exec -n app other -- wget -qO- --timeout=2 http://backend
+kubectl exec -n app frontend -- wget -qO- --timeout=2 http://kubernetes.io
+```
+
+Lệnh đầu in ra trang chào mừng của nginx. Lệnh thứ hai kết thúc bằng `download timed out`: DNS vẫn hoạt động với `other`, nhưng không có rule nào cho nó tới `backend`. Lệnh thứ ba cũng timeout, vì `frontend` chỉ được kết nối tới `backend`.
+
+Ở đây port của Service và port của Pod đều là 80. Policy luôn dùng port của **Pod** (`targetPort` của Service), vì packet tới Pod sau khi địa chỉ Service đã được chuyển đổi.
+
+Dọn dẹp bằng `kubectl delete namespace app`.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Khi không có policy, mọi traffic của Pod đều được phép. Policy chỉ có tác dụng với network plugin thực thi chúng.
+- Pod bị isolate ở một chiều ngay khi có policy chọn nó cho chiều đó. Từ đó chỉ traffic nằm trong hợp của các allow rule mới đi qua được, và cả hai đầu của kết nối đều phải cho phép.
+- `from` và `to` dùng `podSelector`, `namespaceSelector`, cả hai trong cùng một phần tử (AND), hoặc `ipBlock`. Các phần tử tách riêng nghĩa là OR.
+- Bắt đầu bằng default deny, cho phép DNS egress, rồi mở từng luồng trên đúng port của nó.
+- NetworkPolicy không có deny rule, không ghi log và không so khớp ở layer 7.

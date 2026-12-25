@@ -1,0 +1,422 @@
+---
+title: Ingress
+description: Route HTTP and HTTPS traffic from outside the cluster to Services with Ingress rules, an Ingress controller, an IngressClass, and TLS.
+---
+
+An Ingress gives HTTP and HTTPS clients outside the cluster one entry point to many Services. It routes each request by host name and URL path, and it can terminate TLS. This lesson covers the Ingress resource, the controller that makes it work, and how to debug both.
+
+## Ingress resource and Ingress controller
+
+<Figure
+  src="/images/kubernetes/official/ingress.svg"
+  alt="A client sends a request to a load balancer managed by an Ingress. Inside the cluster, the Ingress applies a routing rule and sends the request to a Service, which sends it to two Pods."
+  caption="An Ingress sends all its traffic to one Service"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+Two parts work together:
+
+- The **Ingress resource** is an API object. It holds routing rules: which host and path go to which Service.
+- The **Ingress controller** is a program that runs in the cluster, usually a reverse proxy in a Deployment or DaemonSet. It watches Ingress objects and configures the proxy to follow the rules.
+
+Kubernetes does not start an Ingress controller for you. On a cluster with no controller, an Ingress is saved in the API and nothing else happens.
+
+```mermaid How an Ingress controller serves a request
+flowchart LR
+    client["Client"] --> lb["Service of the controller<br/>(LoadBalancer or NodePort)"]
+    lb --> ctrl["Ingress controller Pod<br/>(reverse proxy)"]
+    ctrl --> web["Service web"]
+    ctrl --> api["Service api"]
+    apiserver["kube-apiserver"] -.->|"watch Ingress, Service,<br/>EndpointSlice, Secret"| ctrl
+```
+
+Outside traffic reaches the controller Pods through their own Service of type LoadBalancer or NodePort (see [Services](/learn/kubernetes/services-networking/services)). The proxy then picks a backend Service by the rules and forwards the request to its Pods.
+
+An Ingress handles only HTTP and HTTPS. For other protocols, use a NodePort or LoadBalancer Service, or [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+
+<Callout type="note" title="The Ingress API is frozen">
+The Ingress API is stable (`networking.k8s.io/v1`) and the Kubernetes project has no plans to remove it. It gets no new features. For new work the project recommends [Gateway API](/learn/kubernetes/services-networking/gateway-api). You still need to know Ingress: many clusters use it, and it is part of the CKA and CKAD curriculum.
+</Callout>
+
+## Choose and install an Ingress controller
+
+The Kubernetes project maintains Ingress controllers for AWS and GCE load balancers. All other controllers are third-party projects. The [Ingress controllers](https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/) page lists them, for example Contour, HAProxy Ingress, Kong, NGINX Ingress Controller (from F5), and Traefik. Managed Kubernetes services often install one for you.
+
+<Callout type="warning" title="ingress-nginx is retired">
+Many older tutorials use the community `ingress-nginx` controller and its `nginx.ingress.kubernetes.io/...` annotations. The Kubernetes project retired `ingress-nginx` in March 2026. The repository is read-only, and there are no more releases, bug fixes, or security fixes. Clusters that run it keep working, but do not install it on a new cluster. The project recommends a move to Gateway API or to another Ingress controller. To check a cluster, run `kubectl get pods --all-namespaces --selector app.kubernetes.io/name=ingress-nginx`.
+</Callout>
+
+The examples in this lesson use Traefik as one maintained controller. Other controllers work with the same Ingress manifests. Only the class name changes. Install it with Helm (see [Install and manage releases](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage)):
+
+```bash
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+helm install traefik traefik/traefik --namespace traefik --create-namespace
+```
+
+Check the controller Pod, its Service, and the IngressClass that the chart created:
+
+```bash
+kubectl get pods,svc -n traefik
+kubectl get ingressclass
+```
+
+```text
+NAME      CONTROLLER                      PARAMETERS   AGE
+traefik   traefik.io/ingress-controller   <none>       1m
+```
+
+The chart creates a Service `traefik` of type LoadBalancer with ports 80 and 443. On a cluster with no load balancer implementation, its external IP stays `<pending>`. You can then reach the controller with `kubectl port-forward` or through a NodePort. On [kind](/learn/kubernetes/cluster-setup/kind), the `cloud-provider-kind` tool provides load balancer IPs and, from v0.9.0, its own Ingress support.
+
+## IngressClass
+
+A cluster can run several controllers. An **IngressClass** names one of them, and each Ingress selects a class with `spec.ingressClassName`.
+
+```yaml title="ingressclass.yaml"
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: traefik
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: traefik.io/ingress-controller
+```
+
+- IngressClass is a cluster-scoped resource. `spec.controller` is the name of the controller that handles this class.
+- The annotation `ingressclass.kubernetes.io/is-default-class: "true"` marks the default class. A new Ingress without `ingressClassName` gets this class.
+- If two classes are marked as default, a new Ingress without `ingressClassName` gets the class that was created last. The documentation still says that the API server rejects such an Ingress, so do not depend on either behavior. Keep only one default class.
+- If an Ingress has no class and the cluster has no default class, most controllers ignore it.
+
+The annotation `kubernetes.io/ingress.class` on an Ingress is the old way to select a controller. It is deprecated. Use `ingressClassName`.
+
+## Ingress rules
+
+<Figure
+  src="/images/kubernetes/official/ingress-fan-out.svg"
+  alt="A client reaches an Ingress-managed load balancer at one IP address. The Ingress for host foo.bar.com sends path /foo to Service service1 on port 4200 and path /bar to Service service2 on port 8080. Each Service has two Pods."
+  caption="Simple fanout: one host, two paths, two Services"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+This pattern is called fanout: one IP address and one host name, and the path decides which Service gets the request. The manifest below does the same for two Services named `api` and `web`:
+
+```yaml title="shop-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              number: 8080
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+```
+
+- `host` is optional. A rule without `host` applies to requests for every host name.
+- Every path needs a `pathType`. The API server rejects a path without it.
+- `backend.service` names a Service in the same namespace as the Ingress. Set the port by `number` or by `name`.
+- The proxy does not change the path. A request for `/api/orders` reaches the `api` Pods as `/api/orders`. Path rewrite is not part of the Ingress API.
+
+### Path types
+
+| `pathType` | How it matches | Example for path `/api` |
+| --- | --- | --- |
+| `Exact` | The whole URL path must be equal. Case sensitive. | Matches `/api`. Does not match `/api/` or `/api/v1`. |
+| `Prefix` | Compares path elements split by `/`. Case sensitive. | Matches `/api`, `/api/`, and `/api/v1`. Does not match `/apiv2`. |
+| `ImplementationSpecific` | The controller of the IngressClass decides. | Depends on the controller. |
+
+When several paths match a request, the longest path wins. If two paths are still equal, `Exact` wins over `Prefix`. That is why `/` with `Prefix` works as a catch-all rule.
+
+### Name-based virtual hosting
+
+<Figure
+  src="/images/kubernetes/official/ingress-name-based.svg"
+  alt="A client reaches an Ingress-managed load balancer at one IP address. Requests with host foo.bar.com go to Service service1, and requests with host bar.foo.com go to Service service2. Each Service has two Pods."
+  caption="Name-based virtual hosting: one IP address, several host names"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+Several host names can point to the same IP address. The controller reads the `Host` header of each request and applies the rule for that host:
+
+```yaml title="sites-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sites
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+  - host: docs.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: docs
+            port:
+              number: 80
+```
+
+A host can start with a wildcard, such as `*.example.com`. The wildcard covers exactly one DNS label: it matches `shop.example.com`, but not `a.shop.example.com` and not `example.com`.
+
+### Default backend
+
+`spec.defaultBackend` names the Service for requests that match no rule. An Ingress without `rules` must set it. If you do not set it, the controller decides what to do with unmatched requests. Most controllers answer with `404`.
+
+## TLS
+
+An Ingress can serve HTTPS with a certificate from a Secret of type `kubernetes.io/tls`. The Secret has the keys `tls.crt` and `tls.key` and lives in the namespace of the Ingress. The [Secrets](/learn/kubernetes/configuration/secrets) lesson covers this type.
+
+```bash
+kubectl create secret tls shop-tls --cert=tls.crt --key=tls.key -n demo
+```
+
+```yaml title="shop-tls-ingress.yaml" {8-11}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+```
+
+- TLS ends at the controller. Traffic from the controller to the Pods is plain HTTP.
+- Ingress supports one TLS port, 443.
+- Each name in `tls.hosts` must be equal to a `host` in `rules`, and the certificate must be valid for that name.
+- Other TLS behavior, such as a redirect from HTTP to HTTPS, depends on the controller.
+
+## Create an Ingress with kubectl
+
+`kubectl create ingress` builds an Ingress from rules in the format `host/path=service:port[,tls=secret]`:
+
+```bash
+kubectl create ingress shop -n demo --class=traefik \
+  --rule="shop.example.com/api*=api:8080" \
+  --rule="shop.example.com/*=web:80,tls=shop-tls"
+```
+
+A path that ends with `*` gets `pathType: Prefix`. A path without `*` gets `pathType: Exact`. Add `--dry-run=client -o yaml` to print the manifest and not create the object. Other useful flags are `--default-backend=service:port` and `--annotation key=value`.
+
+Settings that the Ingress API does not have, such as path rewrite, timeouts, or authentication, go into `metadata.annotations`. Each controller has its own annotation names, so read the documentation of your controller. An Ingress that depends on annotations does not move to another controller without changes.
+
+<Callout type="exam">
+Run `kubectl get ingressclass` before you write an Ingress, and use that class name. Generate the manifest with `kubectl create ingress ... --dry-run=client -o yaml`, then edit it. Check `pathType` twice: a task that says "all paths under `/app`" needs `Prefix`, which is `/app*` in the `--rule` flag.
+</Callout>
+
+## Debug an Ingress
+
+Start with the object and its events:
+
+```bash
+kubectl get ingress -n demo
+kubectl describe ingress shop -n demo
+```
+
+```text
+NAME   CLASS     HOSTS              ADDRESS        PORTS     AGE
+shop   traefik   shop.example.com   203.0.113.10   80, 443   2m
+```
+
+`kubectl describe` shows each rule with the backend Service and the Pod IP addresses behind it.
+
+| Symptom | Usual cause | What to check |
+| --- | --- | --- |
+| `ADDRESS` stays empty | No controller handles this Ingress, or the Service of the controller has no external IP | `kubectl get ingressclass`, the controller Pods, the controller Service |
+| `CLASS` shows `<none>` | `ingressClassName` is missing and there is no default class | Set `spec.ingressClassName` |
+| `404` from the controller | Host or path does not match a rule: wrong `Host` header, or `Exact` where you need `Prefix` | `curl -H "Host: shop.example.com" http://ADDRESS/path` |
+| `404` from the application | The request reached the Pod with its full path, and the application does not serve that path | `kubectl port-forward service/api 8080:8080 -n demo` and test the path |
+| `502` or `503` | Wrong Service name or port, or the Service has no ready Pods | `kubectl get endpointslices -n demo -l kubernetes.io/service-name=api` |
+| Wrong certificate | The Secret is missing, has the wrong type, is in another namespace, or `tls.hosts` does not match | `kubectl get secret shop-tls -n demo` |
+
+The log of the controller tells you why it ignored an Ingress or a Secret:
+
+```bash
+kubectl logs -n traefik deployment/traefik
+```
+
+For the layers below the Ingress, follow the checklist in [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+## Practice
+
+<Lab title="Path-based and host-based routing with TLS">
+
+You need a cluster with an Ingress controller. Create three applications in the namespace `shop`. Each one answers every request with the name of its Pod:
+
+```bash
+kubectl create namespace shop
+for app in web api docs; do
+  kubectl create deployment $app -n shop \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n shop --port=80 --target-port=8080
+done
+```
+
+Task:
+
+1. Create a TLS Secret `shop-tls` in the namespace `shop` with a self-signed certificate for `shop.example.com`.
+2. Create an Ingress `shop` in the namespace `shop` that uses the IngressClass of your controller:
+   - `shop.example.com`, all paths under `/api`, goes to Service `api` on port 80.
+   - `shop.example.com`, all other paths, goes to Service `web` on port 80.
+   - `docs.example.com`, all paths, goes to Service `docs` on port 80.
+   - `shop.example.com` is served over HTTPS with the Secret `shop-tls`.
+3. Show with `curl` that each URL reaches the right application.
+
+<Solution>
+
+Create the certificate and the Secret:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+  -keyout tls.key -out tls.crt \
+  -subj "/CN=shop.example.com" \
+  -addext "subjectAltName=DNS:shop.example.com"
+kubectl create secret tls shop-tls -n shop --cert=tls.crt --key=tls.key
+```
+
+Find the class name, then create the Ingress. Replace `traefik` if your class has another name:
+
+```bash
+kubectl get ingressclass
+kubectl create ingress shop -n shop --class=traefik \
+  --rule="shop.example.com/api*=api:80" \
+  --rule="shop.example.com/*=web:80,tls=shop-tls" \
+  --rule="docs.example.com/*=docs:80"
+```
+
+The same Ingress as a manifest:
+
+```yaml title="shop-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+  - host: docs.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: docs
+            port:
+              number: 80
+```
+
+Check the rules and the backends:
+
+```bash
+kubectl get ingress shop -n shop
+kubectl describe ingress shop -n shop
+```
+
+If the Ingress has an address, send requests to it. `--resolve` makes `curl` use that IP address for the host name, and `-k` accepts the self-signed certificate:
+
+```bash
+IP=$(kubectl get ingress shop -n shop -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl -k --resolve shop.example.com:443:$IP https://shop.example.com/
+curl -k --resolve shop.example.com:443:$IP https://shop.example.com/api/orders
+curl --resolve docs.example.com:80:$IP http://docs.example.com/
+```
+
+The three answers are Pod names that start with `web-`, `api-`, and `docs-`.
+
+If the address is empty because the cluster has no load balancer, forward local ports to the Service of the controller in a second terminal:
+
+```bash
+kubectl port-forward -n traefik service/traefik 8080:80 8443:443
+```
+
+Then test through the local ports:
+
+```bash
+curl -k --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/api/orders
+curl --resolve docs.example.com:8080:127.0.0.1 http://docs.example.com:8080/
+```
+
+Clean up with `kubectl delete namespace shop`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- An Ingress is only a set of rules. An Ingress controller must run in the cluster, and the Ingress must select it with `ingressClassName` or through the default IngressClass.
+- Rules match by `host` and `path`. Every path needs a `pathType`: `Exact`, `Prefix`, or `ImplementationSpecific`. The longest matching path wins.
+- TLS uses a `kubernetes.io/tls` Secret in the namespace of the Ingress and ends at the controller.
+- `kubectl create ingress` with `--rule="host/path*=service:port,tls=secret"` writes the manifest for you.
+- The Ingress API is frozen and `ingress-nginx` is retired. Use a maintained controller, and use [Gateway API](/learn/kubernetes/services-networking/gateway-api) for new work.

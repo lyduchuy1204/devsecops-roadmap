@@ -1,0 +1,376 @@
+---
+title: Security Context
+description: Dùng securityContext để đặt user, group, capability và các security profile của kernel cho Pod và container, rồi kiểm tra kết quả từ bên trong container.
+---
+
+Container là một Linux process chạy trên node. Mặc định, nhiều image chạy process đó bằng root, với file system ghi được và một bộ capability của root. **Security context** là phần trong Pod manifest dùng để bỏ đi những gì process không cần.
+
+## Pod level và container level
+
+Có hai field `securityContext`:
+
+- `spec.securityContext` áp dụng cho cả Pod: mọi container, init container và volume.
+- `spec.containers[*].securityContext` áp dụng cho một container.
+
+Một số thiết lập chỉ có ở một level. Khi một thiết lập có ở cả hai level, giá trị của container được ưu tiên.
+
+```mermaid Thiết lập nào của securityContext nằm ở level nào
+flowchart TD
+    pod["Pod level<br/>spec.securityContext"]
+    ctr["Container level<br/>securityContext của từng container"]
+    podonly["Chỉ ở Pod<br/>fsGroup, fsGroupChangePolicy<br/>supplementalGroups, sysctls"]
+    both["Cả hai level, giá trị của container được ưu tiên<br/>runAsUser, runAsGroup, runAsNonRoot<br/>seccompProfile, appArmorProfile, seLinuxOptions"]
+    ctronly["Chỉ ở container<br/>allowPrivilegeEscalation, privileged<br/>readOnlyRootFilesystem, capabilities"]
+    pod --> podonly
+    pod --> both
+    ctr --> both
+    ctr --> ctronly
+```
+
+`kubectl explain` liệt kê đầy đủ field của từng level:
+
+```bash
+kubectl explain pod.spec.securityContext
+kubectl explain pod.spec.containers.securityContext
+```
+
+## User và group
+
+Pod sau đặt danh tính cho mọi process bên trong nó:
+
+```yaml title="user-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: user-demo
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    fsGroup: 2000
+    supplementalGroups: [4000]
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    emptyDir: {}
+```
+
+| Field | Tác dụng |
+| --- | --- |
+| `runAsUser` | UID của process trong container. Nếu không đặt thì image quyết định, và thường là `0` (root). |
+| `runAsGroup` | GID chính của process. Nếu không đặt thì dùng giá trị mặc định của runtime, thường là `0`. |
+| `supplementalGroups` | Các GID bổ sung được gán thêm cho process. |
+| `fsGroup` | Một GID bổ sung được gán cho process. Những volume hỗ trợ quản lý quyền sở hữu sẽ thuộc về GID này, và file mới tạo trong đó cũng mang GID này. |
+| `runAsNonRoot` | Kubelet từ chối start container nếu container sẽ chạy bằng UID 0. |
+
+Kiểm tra kết quả:
+
+```bash
+kubectl apply -f user-demo.yaml
+kubectl exec user-demo -- id
+kubectl exec user-demo -- ls -ld /data
+```
+
+```text
+uid=1000 gid=3000 groups=2000,3000,4000
+drwxrwsrwx    2 root     2000          4096 Dec 25 09:12 /data
+```
+
+### runAsNonRoot
+
+`runAsNonRoot: true` không chọn user. Đây chỉ là một bước kiểm tra. Nếu image chạy bằng root và bạn không đặt `runAsUser`, container sẽ không start. Pod status hiện `CreateContainerConfigError`, còn `kubectl describe pod` cho biết lý do:
+
+```text
+Error: container has runAsNonRoot and image will run as root
+```
+
+Cách sửa là đặt `runAsUser` khác `0`, hoặc dùng image có Dockerfile khai báo `USER` dạng số. Xem bài [Container Image](/learn/kubernetes/workloads/container-images).
+
+### fsGroup và volume
+
+Khi mount một volume, kubelet đổi group sở hữu của nội dung trong volume thành `fsGroup`. Với volume có nhiều file, thao tác này mất nhiều thời gian. `fsGroupChangePolicy` quyết định khi nào kubelet thực hiện thao tác đó:
+
+- `Always` (mặc định): đổi quyền sở hữu và permission ở mỗi lần mount.
+- `OnRootMismatch`: chỉ đổi khi thư mục gốc của volume chưa có owner và permission như mong muốn.
+
+Policy này không có tác dụng với các loại ephemeral volume như `secret`, `configMap` và `emptyDir`.
+
+## Giới hạn những gì container làm được
+
+Các thiết lập sau chỉ có ở container level.
+
+| Field | Tác dụng |
+| --- | --- |
+| `allowPrivilegeEscalation: false` | Process không thể có nhiều đặc quyền hơn process cha. Các chương trình setuid như `su` không còn biến process thành root được nữa. Mặc định là `true`. |
+| `privileged: true` | Container có quyền truy cập node gần như một process root trên host: mọi capability và mọi device. |
+| `readOnlyRootFilesystem: true` | Container không ghi được vào file system của chính nó. Những đường dẫn mà ứng dụng cần ghi phải là volume, ví dụ một `emptyDir`. |
+
+<Callout type="warning" title="Container privileged">
+Một container privileged có thể chiếm quyền điều khiển node. Chỉ các system component như CNI plugin và storage driver mới cần mode này. Với container privileged, `allowPrivilegeEscalation` luôn là `true`, và container luôn chạy mà không có seccomp profile.
+</Callout>
+
+### Linux capability
+
+Linux chia quyền của root thành nhiều đơn vị gọi là capability, ví dụ `NET_BIND_SERVICE` (bind vào port nhỏ hơn 1024), `NET_ADMIN` (thay đổi cấu hình network) và `SYS_TIME` (chỉnh đồng hồ hệ thống). Container runtime cấp cho container một bộ capability mặc định. Trong manifest, bạn viết tên capability không có tiền tố `CAP_`.
+
+Cách làm an toàn là drop toàn bộ rồi chỉ add lại những gì ứng dụng cần:
+
+```yaml title="cap-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cap-demo
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    securityContext:
+      capabilities:
+        drop: ["ALL"]
+        add: ["NET_BIND_SERVICE"]
+```
+
+Kernel hiển thị các tập capability của một process dưới dạng bitmap trong `/proc/<pid>/status`. Process 1 là process chính của container:
+
+```bash
+kubectl apply -f cap-demo.yaml
+kubectl exec cap-demo -- grep Cap /proc/1/status
+```
+
+```text
+CapInh: 0000000000000000
+CapPrm: 0000000000000400
+CapEff: 0000000000000400
+CapBnd: 0000000000000400
+CapAmb: 0000000000000000
+```
+
+`CapEff` là tập capability mà process dùng được ngay lúc này. Ở đây chỉ có bit 10 được bật, tức `NET_BIND_SERVICE`. Nếu không có khối `capabilities`, một container chạy bằng root trên containerd hiện `00000000a80425fb`, tức bộ mặc định. Trên máy có tool `capsh`, lệnh `capsh --decode=00000000a80425fb` in ra tên từng capability.
+
+Process không chạy bằng root có `CapEff` rỗng, trừ khi chính file chương trình được gắn capability. Với container như vậy, hãy xem `CapBnd`, tức bounding set. Đây là giới hạn trên của những capability mà bất kỳ process nào trong container có thể có được. `drop: ["ALL"]` làm tập này rỗng.
+
+## Tính năng bảo mật của kernel
+
+### seccomp
+
+Seccomp lọc các system call mà một process được phép gọi. Bạn đặt `seccompProfile.type` ở Pod level hoặc container level:
+
+- `RuntimeDefault`: profile mặc định của container runtime. Nó chặn những system call mà ứng dụng thông thường không cần.
+- `Localhost`: một file profile nằm trên node, khai báo trong `localhostProfile`. Đường dẫn tính tương đối từ `/var/lib/kubelet/seccomp`.
+- `Unconfined`: không lọc gì.
+
+Khi bạn không đặt gì, container chạy ở chế độ `Unconfined`, trừ khi kubelet của node được cấu hình dùng `RuntimeDefault` cho mọi Pod.
+
+### AppArmor và SELinux
+
+AppArmor và SELinux là các Linux security module. Mỗi node dùng một trong hai, tùy distribution. Cả hai đều giới hạn file và tài nguyên mà một chương trình được dùng, kể cả khi chương trình chạy bằng root.
+
+- **AppArmor**: field `appArmorProfile` đã stable từ Kubernetes v1.31 và có ở cả Pod level lẫn container level. `type` nhận giá trị `RuntimeDefault`, `Localhost` (kèm tên profile trong `localhostProfile`) hoặc `Unconfined`. Profile kiểu `Localhost` phải được load sẵn trên node, nếu không Pod sẽ không start. Annotation cũ `container.apparmor.security.beta.kubernetes.io/...` đã deprecated.
+- **SELinux**: `seLinuxOptions` đặt label cho process (`user`, `role`, `type`, `level`). Container runtime tự gán label, nên bạn chỉ đặt field này khi quản trị viên của node cung cấp cho bạn một label để dùng.
+
+### User namespace
+
+Khi Pod spec có `hostUsers: false`, Pod chạy trong user namespace riêng. UID 0 bên trong container được map sang một UID lớn, không có đặc quyền trên node. Một process thoát được ra khỏi container cũng không có quyền root trên host. Tính năng này stable từ Kubernetes v1.36. Đây là một field của Pod spec, không nằm trong `securityContext`.
+
+```yaml title="userns.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: userns
+spec:
+  hostUsers: false
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f userns.yaml
+kubectl exec userns -- cat /proc/self/uid_map
+```
+
+```text
+         0  833617920      65536
+```
+
+Dòng này có nghĩa là các UID từ 0 đến 65535 trong container ứng với dải UID bắt đầu từ 833617920 trên node. Node phải hỗ trợ tính năng này (Linux kernel và container runtime đủ mới, xem trang [User Namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/)). Pod có `hostUsers: false` không dùng được `hostNetwork`, `hostPID` và `hostIPC`.
+
+## Một Pod đạt standard restricted
+
+Level `restricted` của Pod Security Standards (xem bài [Admission Control](/learn/kubernetes/security/admission-control)) yêu cầu các thiết lập sau: chạy non-root, không cho privilege escalation, drop capability `ALL` và có seccomp profile. Template dưới đây đạt yêu cầu, đồng thời đặt root file system ở chế độ read-only:
+
+```yaml title="restricted-pod.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 3000
+    fsGroup: 2000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: web
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  volumes:
+  - name: tmp
+    emptyDir: {}
+```
+
+Hãy đặt các thiết lập dùng chung ở Pod level để init container và sidecar cũng nhận được chúng. Ba thiết lập chỉ có ở container level phải được lặp lại trong từng container.
+
+## Kiểm tra thiết lập từ bên trong container
+
+| Câu hỏi | Lệnh chạy trong container | Cần xem gì |
+| --- | --- | --- |
+| User và group nào? | `id` | `uid`, `gid`, `groups` |
+| Mỗi process chạy bằng user nào? | `ps` | Cột `USER` |
+| Có những capability nào? | `grep Cap /proc/1/status` | `CapEff` và `CapBnd` |
+| Seccomp có đang bật không? | `grep Seccomp /proc/1/status` | `Seccomp: 2` nghĩa là có filter, `0` nghĩa là không |
+| Process có thể leo thang đặc quyền không? | `grep NoNewPrivs /proc/1/status` | `1` nghĩa là `allowPrivilegeEscalation` bằng `false` |
+| AppArmor profile nào? | `cat /proc/1/attr/current` | Tên profile và mode |
+| Root file system có read-only không? | `touch /test` | `Read-only file system` |
+| Có dùng user namespace không? | `cat /proc/self/uid_map` | Số thứ hai khác `0` |
+
+Chạy từng lệnh bằng `kubectl exec <pod> -- <command>`. Để xem API đã lưu những gì, hãy đọc manifest:
+
+```bash
+kubectl get pod web -o jsonpath='{.spec.securityContext}{"\n"}{.spec.containers[*].securityContext}{"\n"}'
+```
+
+<Callout type="exam">
+`kubectl run` không có flag nào cho `securityContext`. Hãy sinh manifest bằng `kubectl run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > pod.yaml` rồi tự thêm các field. Nhớ đặt field đúng level: `capabilities`, `allowPrivilegeEscalation`, `privileged` và `readOnlyRootFilesystem` nằm dưới container, còn `fsGroup` nằm dưới Pod. Field đặt sai level bị từ chối với lỗi `unknown field`. Muốn đổi các field này trên một Pod đã có, bạn phải xóa Pod rồi tạo lại, hoặc sửa Pod template của Deployment.
+</Callout>
+
+## Thực hành
+
+<Lab title="Siết chặt bảo mật cho một Pod bằng security context">
+
+Tạo Pod tên `secure-app` trong namespace `demo` với image `busybox:1.36` và lệnh `sleep 3600`. Kết quả cuối cùng phải thỏa các điều kiện sau:
+
+- Process chạy bằng user `1000` và group `3000`.
+- Root file system là read-only.
+- Thư mục `/data` ghi được. Đây là một volume `emptyDir`.
+- Mọi capability đều bị drop, và không cho phép privilege escalation.
+
+Chứng minh từng điều kiện bằng một lệnh.
+
+<Solution>
+
+Sinh manifest ban đầu, rồi thêm các khối `securityContext` và volume:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > secure-app.yaml
+```
+
+```yaml title="secure-app.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secure-app
+  namespace: demo
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+  containers:
+  - name: secure-app
+    image: busybox:1.36
+    args: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    emptyDir: {}
+```
+
+```bash
+kubectl apply -f secure-app.yaml
+kubectl -n demo get pod secure-app
+```
+
+Kiểm tra user và group:
+
+```bash
+kubectl -n demo exec secure-app -- id
+```
+
+```text
+uid=1000 gid=3000 groups=3000
+```
+
+Kiểm tra file system. Lệnh đầu thất bại, lệnh thứ hai chạy được:
+
+```bash
+kubectl -n demo exec secure-app -- touch /test
+kubectl -n demo exec secure-app -- sh -c 'echo ok > /data/test && cat /data/test'
+```
+
+```text
+touch: /test: Read-only file system
+command terminated with exit code 1
+ok
+```
+
+Kiểm tra capability. Mọi tập đều rỗng:
+
+```bash
+kubectl -n demo exec secure-app -- grep Cap /proc/1/status
+```
+
+```text
+CapInh: 0000000000000000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 0000000000000000
+CapAmb: 0000000000000000
+```
+
+Kiểm tra privilege escalation. Flag `NoNewPrivs` của kernel bằng `1` khi `allowPrivilegeEscalation` là `false`:
+
+```bash
+kubectl -n demo exec secure-app -- grep NoNewPrivs /proc/1/status
+```
+
+```text
+NoNewPrivs: 1
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- `spec.securityContext` đặt giá trị mặc định cho cả Pod. `securityContext` của một container ghi đè các giá trị đó cho riêng container ấy.
+- `runAsUser`, `runAsGroup` và `runAsNonRoot` quyết định danh tính của process. `fsGroup` quyết định group sở hữu của volume và chỉ có ở Pod level.
+- `allowPrivilegeEscalation`, `privileged`, `readOnlyRootFilesystem` và `capabilities` chỉ có ở container level. Hãy drop capability `ALL` rồi chỉ add lại những gì ứng dụng cần.
+- `seccompProfile`, `appArmorProfile` và `seLinuxOptions` dùng các tính năng của kernel trên node. `hostUsers: false` map root trong container sang một user không có đặc quyền trên node.
+- Kiểm tra kết quả từ bên trong: `id`, `grep Cap /proc/1/status` và thử ghi vào root file system.

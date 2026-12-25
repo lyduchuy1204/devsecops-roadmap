@@ -1,0 +1,367 @@
+---
+title: DNS và CoreDNS
+description: Nắm DNS name của Service và Pod, cách một Pod phân giải tên, cách cấu hình CoreDNS, và cách tìm rồi sửa lỗi DNS.
+---
+
+Client trong cluster tìm Service bằng tên chứ không bằng IP address. CoreDNS là DNS server của cluster. Nó tạo DNS record cho Service và Pod, còn kubelet cấu hình để mọi Pod gửi DNS query tới CoreDNS.
+
+## DNS name của Service và Pod
+
+Mỗi Service có một DNS name theo dạng sau:
+
+```text
+<service>.<namespace>.svc.<cluster-domain>
+```
+
+Cluster domain là `cluster.local`, trừ khi cluster được tạo với một domain khác. Service `web` trong namespace `demo` có tên `web.demo.svc.cluster.local`.
+
+| Object | Tên ví dụ | Câu trả lời của DNS |
+| --- | --- | --- |
+| Service có ClusterIP | `web.demo.svc.cluster.local` | Record `A` hoặc `AAAA` chứa ClusterIP |
+| Headless Service | `web-headless.demo.svc.cluster.local` | Các record `A` hoặc `AAAA` chứa IP address của những Pod đã ready |
+| Named port của Service | `_http._tcp.web.demo.svc.cluster.local` | Record `SRV` chứa số port và tên của Service |
+| Service ExternalName | `billing-db.demo.svc.cluster.local` | Record `CNAME` chứa host name bên ngoài |
+| Pod | `10-244-1-5.demo.pod.cluster.local` | Record `A` chứa Pod IP. Dấu chấm trong IP được đổi thành dấu gạch ngang. |
+| Pod đứng sau headless Service | `db-0.db.demo.svc.cluster.local` | Record `A` hoặc `AAAA` chứa IP address của riêng Pod này |
+
+Dòng cuối là loại tên bạn có khi dùng StatefulSet. Mỗi Pod có tên `<pod-name>.<service-name>.<namespace>.svc.cluster.local`, trong đó Service là headless Service được khai báo trong `serviceName`. Xem bài [StatefulSet](/learn/kubernetes/workloads/statefulsets). Pod khác cũng có record như vậy khi bạn đặt `hostname` và `subdomain` trong Pod spec, đồng thời có một headless Service trùng tên với subdomain.
+
+Bạn hiếm khi gõ tên đầy đủ. Một Pod có thể dùng ba dạng tên:
+
+| Tên | Dùng được từ đâu |
+| --- | --- |
+| `web` | Các Pod cùng namespace với Service |
+| `web.demo` | Pod ở namespace bất kỳ |
+| `web.demo.svc.cluster.local` | Pod ở namespace bất kỳ |
+
+## Pod phân giải tên như thế nào
+
+Kubelet ghi file `/etc/resolv.conf` vào mọi Pod. Đây là file của một Pod trong namespace `demo`:
+
+```text
+nameserver 10.96.0.10
+search demo.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+```
+
+- `nameserver` là ClusterIP của DNS Service `kube-dns`.
+- `search` liệt kê các domain mà resolver ghép vào sau một tên ngắn, theo đúng thứ tự này. Namespace của Pod đứng đầu. Vì vậy `web` thành `web.demo.svc.cluster.local`, còn `web.demo` thành `web.demo.svc.cluster.local` nhờ mục thứ hai.
+- `ndots:5` nghĩa là: tên có ít hơn năm dấu chấm sẽ được thử ghép với từng search domain trước, sau cùng mới thử nguyên tên.
+
+Do `ndots:5`, khi tra `www.example.com`, resolver thử trước ba tên không tồn tại, ví dụ `www.example.com.demo.svc.cluster.local`. Một dấu chấm ở cuối (`www.example.com.`) đánh dấu tên đã đầy đủ và bỏ qua search list.
+
+```mermaid Đường đi của một DNS query từ Pod
+flowchart LR
+    app["Ứng dụng trong Pod<br/>tra tên web.demo"] --> resolv["/etc/resolv.conf<br/>nameserver 10.96.0.10"]
+    resolv --> svc["Service kube-dns<br/>10.96.0.10, port 53"]
+    svc --> coredns["CoreDNS Pod"]
+    coredns -- "tên thuộc cluster.local" --> k8s["Plugin kubernetes<br/>trả lời từ Service<br/>và EndpointSlice"]
+    coredns -- "mọi tên khác" --> up["Plugin forward<br/>hỏi DNS server<br/>upstream"]
+```
+
+## dnsPolicy và dnsConfig
+
+Field `dnsPolicy` của Pod quyết định kubelet ghi gì vào `/etc/resolv.conf`.
+
+| `dnsPolicy` | Kết quả |
+| --- | --- |
+| `ClusterFirst` | Pod dùng DNS của cluster. Tên nằm ngoài cluster domain được chuyển tiếp tới server upstream. Đây là giá trị mặc định. |
+| `Default` | Pod nhận cấu hình DNS của node. Pod không phân giải được tên Service. |
+| `ClusterFirstWithHostNet` | Dùng cho Pod có `hostNetwork: true` cần tên Service. Với `ClusterFirst`, Pod như vậy quay về hành vi của `Default`. |
+| `None` | Kubelet bỏ qua cấu hình của cluster. Bạn khai báo mọi thứ trong `dnsConfig`. |
+
+Cái tên `Default` dễ gây nhầm lẫn: nó không phải giá trị mặc định.
+
+`dnsConfig` bổ sung name server, search domain và option. Với `dnsPolicy: None`, field này phải có ít nhất một name server. Với các policy khác, giá trị của nó được gộp vào cấu hình do kubelet sinh ra.
+
+```yaml title="custom-dns-pod.yaml" {7-16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: custom-dns
+  namespace: demo
+spec:
+  dnsPolicy: None
+  dnsConfig:
+    nameservers:
+      - 192.0.2.1
+    searches:
+      - demo.svc.cluster.local
+      - corp.example
+    options:
+      - name: ndots
+        value: "2"
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "3600"]
+```
+
+Một Pod có tối đa 3 name server và 32 search domain.
+
+## CoreDNS trong cluster
+
+Kubeadm cài CoreDNS dưới dạng addon trong namespace `kube-system`.
+
+| Object | Tên | Vai trò |
+| --- | --- | --- |
+| Deployment | `coredns` | Chạy các CoreDNS Pod. Các Pod này mang label `k8s-app=kube-dns`. |
+| Service | `kube-dns` | ClusterIP mà các Pod dùng làm name server, trên port 53/UDP và 53/TCP |
+| ConfigMap | `coredns` | Chứa file cấu hình, gọi là Corefile |
+| ServiceAccount và ClusterRole | `coredns` và `system:coredns` | Cho phép CoreDNS list và watch Service, EndpointSlice, Pod và namespace |
+
+Service và label giữ tên `kube-dns` của DNS addon cũ, nhờ vậy các tool có sẵn vẫn chạy được.
+
+Kubelet biết địa chỉ của DNS Service từ cấu hình của chính nó chứ không hỏi API. Hai field `clusterDNS` và `clusterDomain` trong `/var/lib/kubelet/config.yaml` phải khớp với ClusterIP của `kube-dns` và với cluster domain.
+
+```bash
+kubectl -n kube-system get deployment coredns
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+kubectl -n kube-system get service kube-dns
+sudo grep -A 2 clusterDNS /var/lib/kubelet/config.yaml
+```
+
+```text
+clusterDNS:
+- 10.96.0.10
+clusterDomain: cluster.local
+```
+
+## Corefile
+
+Đọc cấu hình bằng `kubectl -n kube-system get configmap coredns -o yaml`. Corefile mặc định trông như dưới đây. Cluster của bạn có thể có thêm vài option.
+
+```text title="Corefile"
+.:53 {
+    errors
+    health {
+        lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        pods insecure
+        fallthrough in-addr.arpa ip6.arpa
+        ttl 30
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+```
+
+Block `.:53` xử lý mọi tên trên port 53. Mỗi dòng bên trong là một plugin.
+
+| Plugin | Nhiệm vụ |
+| --- | --- |
+| `errors` | Ghi lỗi vào log của Pod. |
+| `health` | Cung cấp health endpoint cho liveness probe trên port 8080. |
+| `ready` | Cung cấp endpoint cho readiness probe trên port 8181. |
+| `kubernetes` | Trả lời các tên thuộc `cluster.local` và các reverse lookup dựa trên Service và Pod của cluster. |
+| `prometheus` | Cung cấp metric trên port 9153. |
+| `forward` | Gửi mọi tên khác tới các name server trong `/etc/resolv.conf` của CoreDNS Pod. Với kubeadm, file này lấy từ node. |
+| `cache` | Giữ câu trả lời tối đa 30 giây. |
+| `loop` | Dừng CoreDNS khi phát hiện vòng lặp chuyển tiếp. |
+| `reload` | Nạp Corefile đã thay đổi mà không cần restart. Hãy chờ khoảng hai phút sau khi sửa ConfigMap. |
+| `loadbalance` | Đổi thứ tự các địa chỉ trong mỗi câu trả lời. |
+
+### Đổi server upstream hoặc thêm stub domain
+
+Có hai thay đổi thường gặp. Để gửi mọi tên bên ngoài tới một DNS server, hãy thay `/etc/resolv.conf` trong dòng `forward` bằng địa chỉ của server đó. Để gửi một domain tới DNS server riêng của nó (stub domain), hãy thêm một block thứ hai.
+
+```text title="Corefile with an upstream server and a stub domain" {13,19-23}
+.:53 {
+    errors
+    health {
+        lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        pods insecure
+        fallthrough in-addr.arpa ip6.arpa
+        ttl 30
+    }
+    prometheus :9153
+    forward . 172.16.0.1
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+corp.example:53 {
+    errors
+    cache 30
+    forward . 10.150.0.1
+}
+```
+
+Sửa ConfigMap, rồi chờ plugin `reload` hoặc restart Deployment:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
+```
+
+<Callout type="warning" title="Corefile hỏng làm mọi việc phân giải tên ngừng lại">
+CoreDNS không start được khi Corefile có lỗi cú pháp. Lúc đó không Pod nào trong cluster phân giải được tên. Hãy lưu một bản sao trước khi sửa: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. Sau `kubeadm upgrade apply`, hãy kiểm tra xem những thay đổi của bạn với CoreDNS có còn hay không.
+</Callout>
+
+## Kiểm tra DNS từ một Pod
+
+Tạo một Pod thử nghiệm và tra một tên. Các ví dụ DNS chính thức dùng tag `busybox:1.28` cho `nslookup`, và bài này cũng vậy.
+
+```bash
+kubectl run dnstest --image=busybox:1.28 --restart=Never --command -- sleep 3600
+kubectl exec dnstest -- nslookup kubernetes.default
+kubectl exec dnstest -- cat /etc/resolv.conf
+```
+
+```text
+Server:    10.96.0.10
+Address 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local
+
+Name:      kubernetes.default
+Address 1: 10.96.0.1 kubernetes.default.svc.cluster.local
+```
+
+Nếu cần `dig`, hãy dùng Pod `dnsutils` trong tài liệu Kubernetes. `dig` không dùng search list trừ khi bạn thêm `+search`.
+
+```bash
+kubectl apply -f https://k8s.io/examples/admin/dns/dnsutils.yaml
+kubectl exec dnsutils -- dig +short web.demo.svc.cluster.local
+kubectl exec dnsutils -- dig +short SRV _http._tcp.web.demo.svc.cluster.local
+kubectl exec dnsutils -- dig +search +short web.demo
+```
+
+## Checklist troubleshooting
+
+Kiểm tra lần lượt từ Pod tới CoreDNS.
+
+1. **Có phải lỗi DNS không?** Gọi Service bằng ClusterIP. Nếu gọi được bằng IP address mà không gọi được bằng tên thì vấn đề nằm ở DNS.
+2. **Tên có đúng không?** Tên ngắn chỉ dùng được trong namespace của Service. Hãy thử tên đầy đủ.
+3. **`/etc/resolv.conf` trong Pod có đúng không?** Name server phải là ClusterIP của `kube-dns`. Nếu không đúng, hãy kiểm tra `dnsPolicy` của Pod và `clusterDNS` của kubelet.
+4. **Các CoreDNS Pod có chạy và đã ready chưa?** `Pending` là dấu hiệu lỗi ở network plugin hoặc ở scheduling. `CrashLoopBackOff` là dấu hiệu Corefile có lỗi hoặc có vòng lặp chuyển tiếp.
+5. **Log nói gì?** Tìm lỗi của Corefile và lỗi về quyền truy cập API.
+6. **Service `kube-dns` có endpoint không?** Nếu không, hãy so selector của Service với label của các CoreDNS Pod.
+7. **Có phải chỉ tên bên ngoài bị lỗi?** Kiểm tra dòng `forward` và các DNS server của node.
+8. **Traffic tới port 53 có bị chặn không?** NetworkPolicy có egress rule phải cho phép cả UDP lẫn TCP trên port 53. Xem bài [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
+
+```bash
+kubectl exec dnstest -- cat /etc/resolv.conf
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-dns
+kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
+kubectl -n kube-system describe configmap coredns
+```
+
+Để thấy từng query trong log, hãy thêm plugin `log` thành một dòng mới trong Corefile.
+
+Một nguyên nhân đã biết của vòng lặp chuyển tiếp: trên các bản phân phối dùng `systemd-resolved`, file `/etc/resolv.conf` của node trỏ tới một stub resolver cục bộ. CoreDNS khi đó chuyển query về chính nó, và plugin `loop` dừng CoreDNS lại. Kubelet phải dùng file thật là `/run/systemd/resolve/resolv.conf`. Kubeadm tự phát hiện `systemd-resolved` và cấu hình việc này cho bạn.
+
+<Callout type="exam">
+Với các task DNS trong CKA, hãy nhớ các tên: Deployment `coredns`, Service `kube-dns`, ConfigMap `coredns`, label `k8s-app=kube-dns`, tất cả nằm trong `kube-system`. Task thường yêu cầu ghi kết quả tra tên vào một file. Hãy chạy `kubectl exec <pod> -- nslookup <name> > /path/file` từ đúng namespace, rồi đọc lại file trước khi làm task tiếp theo.
+</Callout>
+
+## Thực hành
+
+<Lab title="Phân giải tên giữa các namespace và sửa CoreDNS">
+
+Dùng một cluster để luyện tập. Phần hai làm hỏng DNS của cả cluster.
+
+Chuẩn bị bài lab:
+
+```bash
+kubectl create namespace team-a
+kubectl create namespace team-b
+kubectl create deployment api -n team-a --image=nginx:1.29 --port=80
+kubectl expose deployment api -n team-a --port=80
+kubectl run client -n team-b --image=busybox:1.28 --restart=Never --command -- sleep 3600
+```
+
+**Phần 1.** Từ Pod `client`, tra các tên `api`, `api.team-a` và `api.team-a.svc.cluster.local`. Giải thích lần tra nào thành công. Ghi output của lần tra cuối vào `/tmp/api-dns.txt`.
+
+**Phần 2.** Chạy hai lệnh dưới đây. Chúng đưa một lỗi vào cấu hình của CoreDNS. Sau đó tìm hiểu vì sao `client` không phân giải được `api.team-a`, rồi sửa lỗi.
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl replace -f -
+kubectl -n kube-system rollout restart deployment coredns
+```
+
+<Solution>
+
+**Phần 1.** Chạy ba lần tra:
+
+```bash
+kubectl exec -n team-b client -- nslookup api
+kubectl exec -n team-b client -- nslookup api.team-a
+kubectl exec -n team-b client -- nslookup api.team-a.svc.cluster.local
+```
+
+Lần tra đầu thất bại. Search list của `client` bắt đầu bằng `team-b.svc.cluster.local`, và namespace `team-b` không có Service `api`. Lần tra thứ hai và thứ ba trả về ClusterIP của Service:
+
+```text
+Server:    10.96.0.10
+Address 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local
+
+Name:      api.team-a
+Address 1: 10.104.33.7 api.team-a.svc.cluster.local
+```
+
+Ghi kết quả vào file:
+
+```bash
+kubectl exec -n team-b client -- nslookup api.team-a.svc.cluster.local > /tmp/api-dns.txt
+cat /tmp/api-dns.txt
+```
+
+**Phần 2.** Sau hai lệnh trên, lần tra thất bại. Làm theo checklist:
+
+```bash
+kubectl exec -n team-b client -- nslookup api.team-a
+kubectl exec -n team-b client -- cat /etc/resolv.conf
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20
+```
+
+File `/etc/resolv.conf` đúng, các CoreDNS Pod đang chạy và Service có endpoint. Vậy hãy xem cấu hình:
+
+```bash
+kubectl -n kube-system describe configmap coredns
+```
+
+Dòng `kubernetes` khai báo zone `cluster.locl`. CoreDNS không còn trả lời các tên thuộc `cluster.local` từ dữ liệu của cluster. Nó chuyển các tên này tới server upstream, và server đó không biết chúng. Lưu một bản sao, rồi sửa `cluster.locl` lại thành `cluster.local` trong editor:
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml > /tmp/coredns-broken.yaml
+kubectl -n kube-system edit configmap coredns
+```
+
+Restart CoreDNS và thử lại:
+
+```bash
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
+kubectl exec -n team-b client -- nslookup api.team-a
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace team-a team-b
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Service có DNS name `<service>.<namespace>.svc.cluster.local`. Tên ngắn dùng được nhờ search list trong `/etc/resolv.conf` của Pod.
+- Headless Service trả về Pod IP, named port có record `SRV`, và các Pod của StatefulSet có tên riêng.
+- `dnsPolicy` mặc định là `ClusterFirst`. Pod có `hostNetwork: true` cần `ClusterFirstWithHostNet` để phân giải tên Service.
+- CoreDNS chạy dưới dạng Deployment `coredns` phía sau Service `kube-dns`. Corefile nằm trong ConfigMap `coredns`. Plugin `kubernetes` trả lời tên trong cluster, còn `forward` gửi các tên khác lên upstream.
+- Khi debug, hãy kiểm tra `/etc/resolv.conf` trong Pod, các CoreDNS Pod và log của chúng, endpoint của `kube-dns`, sau đó mới tới Corefile.

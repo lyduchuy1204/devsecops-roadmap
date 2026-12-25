@@ -1,0 +1,318 @@
+---
+title: StorageClasses and Dynamic Provisioning
+description: Let the cluster create volumes on demand. Write a StorageClass, set the default class, choose a binding mode, expand a claim, and learn snapshots.
+---
+
+With static provisioning, an administrator creates every PersistentVolume by hand before anyone needs it. **Dynamic provisioning** turns this around: a user creates a PersistentVolumeClaim, and the cluster creates the volume and the PV for it. A **StorageClass** tells the cluster which provisioner to call and with which settings.
+
+## The StorageClass object
+
+```yaml title="storageclass-fast.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+A StorageClass is cluster-scoped. Its name is what users write in `storageClassName`.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `provisioner` | The driver that creates volumes, for example a CSI driver name. Required. | none |
+| `parameters` | Settings for the provisioner, such as disk type or file system. Each driver has its own keys. | empty |
+| `reclaimPolicy` | Reclaim policy of the PVs that this class creates: `Delete` or `Retain`. | `Delete` |
+| `volumeBindingMode` | When to bind and provision: `Immediate` or `WaitForFirstConsumer`. | `Immediate` |
+| `allowVolumeExpansion` | Whether claims of this class can grow. | false |
+| `mountOptions` | Mount options for the new PVs. They are not validated. A wrong option makes the mount fail. | empty |
+| `allowedTopologies` | Limits where volumes can be created, for example to some zones. | no limit |
+
+You cannot change `provisioner`, `parameters`, `reclaimPolicy`, or `volumeBindingMode` after you create the class. To change them, delete the class and create it again. PVs that already exist keep their settings.
+
+The provisioner `kubernetes.io/no-provisioner` means that the class creates nothing. Administrators use it for `local` PVs, which they create by hand but still want to bind late.
+
+## How dynamic provisioning works
+
+Most provisioners today are CSI drivers. A CSI driver has a controller part and a node part. The controller part runs with sidecar containers that watch the Kubernetes API. One of them, **external-provisioner**, creates volumes. The lesson [Extension interfaces](/learn/kubernetes/extending-kubernetes/extension-interfaces) explains the CSI pieces.
+
+```mermaid Dynamic provisioning with WaitForFirstConsumer
+sequenceDiagram
+    actor User
+    participant API as kube-apiserver
+    participant SCH as kube-scheduler
+    participant PROV as external-provisioner
+    participant CSI as CSI driver (controller)
+    participant KUBELET as kubelet (node)
+
+    User->>API: Create PVC data (class fast)
+    Note over API: PVC is Pending, waiting for first consumer
+    User->>API: Create Pod that uses data
+    SCH->>API: Pick a node, write it on the PVC
+    PROV->>API: Watch: PVC for my driver with a node
+    PROV->>CSI: CreateVolume (size, parameters, topology)
+    CSI-->>PROV: Volume ID
+    PROV->>API: Create PV, PV controller binds PVC
+    SCH->>API: Bind Pod to the node
+    KUBELET->>CSI: Stage and publish the volume (node plugin)
+    KUBELET->>API: Pod is Running
+```
+
+<Steps>
+
+### The claim names a class
+
+The PVC sets `storageClassName: fast`, or it has no class and gets the default class.
+
+### The cluster waits or acts
+
+With `Immediate`, provisioning starts when the claim is created. With `WaitForFirstConsumer`, it waits until a Pod that uses the claim is scheduled. The scheduler writes the chosen node on the claim.
+
+### The provisioner creates the volume
+
+external-provisioner sees a claim for its driver and calls the driver. It then creates a PV with the size, access modes, reclaim policy, and mount options from the claim and the class. The PV controller binds the PV to the claim.
+
+### The kubelet mounts it
+
+The kubelet on the node asks the node part of the driver to mount the volume into the Pod.
+
+</Steps>
+
+The created PV has a name like `pvc-<uid of the claim>`. With the default policy `Delete`, deleting the claim deletes the PV and the real volume.
+
+## Volume binding mode
+
+`Immediate` creates the volume before the scheduler knows where the Pod will run. If the storage is only reachable from some nodes or one zone, the volume can end up where the Pod cannot run. The Pod then stays `Pending`.
+
+`WaitForFirstConsumer` delays binding and provisioning until a Pod uses the claim. The scheduler first picks a node that fits all the rules of the Pod, such as resources, node selectors, affinity, and taints. Then the volume is created where that node can reach it. Use this mode for local storage and for zonal disks.
+
+While a claim waits, `kubectl describe pvc` shows a normal event, not an error:
+
+```text
+Normal  WaitForFirstConsumer  persistentvolume-controller  waiting for first consumer to be created before binding
+```
+
+<Callout type="warning" title="Do not use nodeName with WaitForFirstConsumer">
+`spec.nodeName` skips the scheduler. Nobody picks a node for the claim, so the claim and the Pod stay `Pending`. To put the Pod on one node, use a `nodeSelector` with the label `kubernetes.io/hostname`.
+</Callout>
+
+`allowedTopologies` limits volumes to some topology values. With `WaitForFirstConsumer` you rarely need it, because the volume follows the Pod.
+
+```yaml
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: topology.kubernetes.io/zone
+        values:
+          - zone-a
+          - zone-b
+```
+
+## The default StorageClass
+
+A claim without `storageClassName` gets the default class. The default is the class with this annotation:
+
+```yaml
+metadata:
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+```
+
+The `DefaultStorageClass` admission plugin of the API server writes the class name into new claims. It is on by default. If no default exists when the claim is created, the claim keeps an empty field. When a default appears later, the control plane sets it on such claims. A claim with `storageClassName: ""` never gets a default.
+
+`kubectl get storageclass` marks the default with `(default)`. To change it, remove the mark from the old class and add it to the new one:
+
+```bash
+kubectl get storageclass
+kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+```
+
+If two classes are marked as default, new claims get the one created last. Keep only one default.
+
+## Local clusters
+
+Learning clusters ship with a default class, so a claim works without any setup:
+
+| Cluster | Default class | Provisioner | Binding mode |
+| --- | --- | --- | --- |
+| kind | `standard` | `rancher.io/local-path` (local-path-provisioner) | `WaitForFirstConsumer` |
+| minikube | `standard` | `k8s.io/minikube-hostpath` | `Immediate` |
+
+Both create a directory on a node for each claim. local-path-provisioner does not enforce the requested size, and neither provisioner can expand a claim. The minikube provisioner is not a CSI driver.
+
+For CSI features on minikube, enable the CSI hostpath driver. It adds the class `csi-hostpath-sc` with the provisioner `hostpath.csi.k8s.io`, and it supports expansion, snapshots, and multi-node clusters:
+
+```bash
+minikube addons enable volumesnapshots
+minikube addons enable csi-hostpath-driver
+kubectl get storageclass
+```
+
+## Expand a claim
+
+To grow a claim, raise `spec.resources.requests.storage`. This works when:
+
+- the class has `allowVolumeExpansion: true`. You can set this field on an existing class.
+- the claim is `Bound` and came from dynamic provisioning.
+- the driver supports expansion.
+
+```bash
+kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+kubectl get pvc data -n demo -w
+```
+
+The CSI resizer grows the volume. If the file system must grow too, the kubelet does it while a Pod uses the claim, and the condition `FileSystemResizePending` shows the wait. When `CAPACITY` shows the new size, the expansion is done. A claim can never shrink. The API rejects a smaller size with `field can not be less than status.capacity`. Do not edit the size of the PV directly, because Kubernetes then skips the real resize.
+
+## Snapshots
+
+A **VolumeSnapshot** is a copy of a claim at one point in time. It follows the same pattern as storage:
+
+| Storage | Snapshots |
+| --- | --- |
+| StorageClass | VolumeSnapshotClass (`driver`, `deletionPolicy`, `parameters`) |
+| PersistentVolumeClaim | VolumeSnapshot (request from a user) |
+| PersistentVolume | VolumeSnapshotContent (the real snapshot) |
+
+These kinds are CRDs in the group `snapshot.storage.k8s.io`, not part of the core API. The cluster needs the CRDs, the snapshot controller, and a CSI driver with the `external-snapshotter` sidecar (container name `csi-snapshotter`). The Kubernetes distribution installs them, not the core of Kubernetes.
+
+```yaml title="snapshot.yaml"
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: data-snap
+  namespace: demo
+spec:
+  volumeSnapshotClassName: csi-hostpath-snapclass
+  source:
+    persistentVolumeClaimName: data
+```
+
+To restore, create a new claim with the snapshot as `dataSource`:
+
+```yaml title="restore.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-restore
+  namespace: demo
+spec:
+  storageClassName: csi-hostpath-sc
+  dataSource:
+    name: data-snap
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+## VolumeAttributesClass
+
+A StorageClass is fixed at creation. A **VolumeAttributesClass** (`storage.k8s.io/v1`, GA since v1.34) describes settings that can change later, such as IOPS or throughput. A claim names one in `volumeAttributesClassName`, and you can change that name on a bound claim. The CSI driver must implement the `ModifyVolume` call. This is why `kubectl get pvc` shows a `VOLUMEATTRIBUTESCLASS` column, usually `<unset>`.
+
+## Practice
+
+<Lab title="Create a default StorageClass and expand a claim">
+
+Use a cluster with a CSI driver that supports expansion. On minikube, enable the `csi-hostpath-driver` addon, shown above. The driver name there is `hostpath.csi.k8s.io`.
+
+1. Create a StorageClass `fast` with this driver, reclaim policy `Delete`, binding mode `WaitForFirstConsumer`, and volume expansion allowed.
+2. Make `fast` the only default StorageClass.
+3. In the namespace `demo`, create a PVC `data` of 1Gi (`ReadWriteOnce`) **without** `storageClassName`. Check that it gets the class `fast` and stays `Pending`.
+4. Create a Pod `app` (`nginx:1.29`) that mounts the claim at `/usr/share/nginx/html`. Check that the claim becomes `Bound`.
+5. Expand the claim to 2Gi.
+
+<Solution>
+
+Create the class and change the default:
+
+```bash
+kubectl apply -f storageclass-fast.yaml
+kubectl get storageclass
+kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl get storageclass
+```
+
+`storageclass-fast.yaml` is the manifest at the top of this lesson. Run the first `patch` for every class that shows `(default)`. At the end, only `fast` shows `(default)`.
+
+Create the claim without a class:
+
+```yaml title="pvc.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f pvc.yaml
+kubectl get pvc data -n demo -o jsonpath='{.spec.storageClassName}{"\n"}'
+kubectl describe pvc data -n demo
+```
+
+The class is `fast`. The claim is `Pending` with the event `WaitForFirstConsumer`. Now create the Pod:
+
+```yaml title="app.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+  namespace: demo
+spec:
+  containers:
+    - name: app
+      image: nginx:1.29
+      volumeMounts:
+        - name: data
+          mountPath: /usr/share/nginx/html
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data
+```
+
+```bash
+kubectl apply -f app.yaml
+kubectl get pvc,pv -n demo
+```
+
+After the Pod is scheduled, the claim is `Bound` to a new PV named `pvc-...`.
+
+Expand the claim and watch the capacity:
+
+```bash
+kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+kubectl get pvc data -n demo -w
+kubectl describe pvc data -n demo
+```
+
+`CAPACITY` changes to `2Gi`. The events of the claim show the resize steps.
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+`kubectl create` has no generator for StorageClass. Copy the YAML from the page "Storage Classes" in the documentation. Remember the exact annotation `storageclass.kubernetes.io/is-default-class`, the value must be the string `"true"`. A claim in `Pending` with the event `WaitForFirstConsumer` is not broken: it binds when a Pod uses it.
+</Callout>
+
+## Summary
+
+- A StorageClass names a provisioner and its settings. A claim that names the class gets a new PV on demand.
+- `WaitForFirstConsumer` creates the volume after the scheduler picks a node. Use it for local and zonal storage, and never combine it with `nodeName`.
+- The default class has the annotation `storageclass.kubernetes.io/is-default-class: "true"`. Keep only one.
+- Claims can grow, never shrink, when the class has `allowVolumeExpansion: true` and the driver supports it.
+- Snapshots use CRDs and a snapshot controller from the distribution. VolumeAttributesClass changes volume settings after creation.

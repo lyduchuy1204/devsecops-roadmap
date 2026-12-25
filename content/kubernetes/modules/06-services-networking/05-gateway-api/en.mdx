@@ -1,0 +1,464 @@
+---
+title: Gateway API
+description: Route traffic into the cluster with GatewayClass, Gateway, and HTTPRoute, split traffic by weight, attach routes across namespaces, and read status conditions.
+---
+
+Gateway API is the successor of [Ingress](/learn/kubernetes/services-networking/ingress). It is a set of APIs for service networking: routing by host, path, and header, traffic splitting, redirects, TLS, and protocols beyond HTTP. The API is split by role, so the team that runs the load balancer and the teams that own the applications each manage their own objects.
+
+## Why Gateway API
+
+Ingress has one object for everything and puts most features into annotations that differ between controllers. Gateway API fixes this with four design ideas:
+
+- **Role oriented.** An infrastructure provider defines GatewayClasses, a cluster operator runs Gateways, and application developers write Routes.
+- **Portable.** The API is the same for every implementation. A conformance test suite checks each implementation.
+- **Expressive.** Header matching, weighted traffic splitting, redirects, and rewrites are fields in the API, not annotations.
+- **Extensible.** Implementations can link their own resources at defined points, for example a custom filter.
+
+Gateway API is not built into the Kubernetes API server. It is a set of CustomResourceDefinitions (CRDs) from the Kubernetes SIG Network project, and a controller from an implementation does the work.
+
+## Resource model
+
+<Figure
+  src="/images/kubernetes/official/gateway-kind-relationships.svg"
+  alt="Three stacked boxes connected by arrows: a GatewayClass at the top, a Gateway in the middle that refers to the GatewayClass, and an HTTPRoute at the bottom that refers to the Gateway."
+  caption="GatewayClass, Gateway, and HTTPRoute"
+  source="Kubernetes documentation: Gateway API"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
+/>
+
+Read the diagram from top to bottom. Each object refers to the one above it:
+
+| Kind | Scope | Owner | What it defines |
+| --- | --- | --- | --- |
+| `GatewayClass` | Cluster | Infrastructure provider | A kind of gateway and the controller that implements it (`spec.controllerName`). |
+| `Gateway` | Namespace | Cluster operator | One instance of traffic handling infrastructure, such as a cloud load balancer or an in-cluster proxy, with its listeners (port, protocol, host name, TLS). |
+| `HTTPRoute` | Namespace | Application developer | Rules that match HTTP requests and send them to backends, usually Services. |
+| `GRPCRoute` | Namespace | Application developer | The same for gRPC: match by gRPC service and method. |
+| `ReferenceGrant` | Namespace | Owner of the target namespace | Permission for objects in another namespace to refer to objects in this namespace. |
+
+Gateway API v1.7 also has `TLSRoute` (route by SNI), `TCPRoute` and `UDPRoute` (layer 4 routing), `BackendTLSPolicy` (TLS from the gateway to the backend), and `ListenerSet` (listeners defined outside the Gateway). They are all in the standard channel with version `v1`, but implementations support them less widely than HTTPRoute.
+
+<Figure
+  src="/images/kubernetes/official/gateway-request-flow.svg"
+  alt="A client sends an HTTP request to a Gateway. The Gateway uses an HTTPRoute to pick a Service, and the Service sends the request to its Pods."
+  caption="Request flow through a Gateway and an HTTPRoute"
+  source="Kubernetes documentation: Gateway API"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
+/>
+
+For a Gateway that runs as a reverse proxy, a request goes like this:
+
+1. The client resolves the host name in DNS and gets the IP address of the Gateway.
+2. The proxy receives the request and uses the `Host` header to find the listener and the HTTPRoutes attached to it.
+3. The proxy checks the path, header, and query parameter matches of the route.
+4. Filters of the route can change the request, for example add a header or rewrite the path.
+5. The proxy forwards the request to one or more backends.
+
+## Install the CRDs and an implementation
+
+Two things must exist before a Gateway does anything: the Gateway API CRDs and a controller.
+
+The CRDs come in two release channels. The **standard** channel has the resources that are GA or beta. The **experimental** channel has everything in standard plus experimental resources and fields. Install the standard channel of v1.7.1:
+
+```bash
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
+kubectl get crd | grep gateway.networking.k8s.io
+```
+
+Then install an implementation. The [implementations page](https://gateway-api.sigs.k8s.io/implementations/) lists conformant ones, for example Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric, and Traefik, and many cloud providers offer their own. Follow the install guide of the one you pick. Many Helm charts install the CRDs themselves, so check this first and do not install two different versions. As one example, Envoy Gateway installs with a Helm chart from an OCI registry, and its chart includes the CRDs:
+
+```bash
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+```
+
+An implementation either creates a GatewayClass or documents the one you create. A GatewayClass only names the controller:
+
+```yaml title="gatewayclass.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+```
+
+```bash
+kubectl get gatewayclass
+```
+
+```text
+NAME   CONTROLLER                                      ACCEPTED   AGE
+eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
+```
+
+`ACCEPTED` is `True` when a controller has taken the class. In the rest of this lesson, replace `eg` with the class of your cluster.
+
+## Gateway
+
+A Gateway has one or more listeners. Each listener has a name, a port, a protocol, and optionally a host name and TLS settings:
+
+```yaml title="gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gw
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: example-com-tls
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
+```
+
+- `gatewayClassName` picks the controller.
+- The `https` listener ends TLS with the certificate in the Secret `example-com-tls` (type `kubernetes.io/tls`, in the namespace of the Gateway). `mode: Terminate` is the default. `Passthrough` sends the encrypted stream to the backend and needs a TLSRoute.
+- The address is not set, so the controller assigns one. It appears in `status.addresses`.
+- `allowedRoutes.namespaces.from` controls which namespaces can attach routes: `Same` (the default), `All`, or `Selector` with a label selector on namespaces.
+
+## HTTPRoute
+
+An HTTPRoute attaches to a Gateway with `parentRefs` and lists rules. Each rule has `matches`, optional `filters`, and `backendRefs`:
+
+```yaml title="store-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: store
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    namespace: infra
+    sectionName: https
+  hostnames:
+  - "store.example.com"
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+      headers:
+      - name: x-version
+        value: "2"
+    backendRefs:
+    - name: api-v2
+      port: 8080
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api-v1
+      port: 8080
+  - backendRefs:
+    - name: web
+      port: 80
+```
+
+How to read it:
+
+- `parentRefs` names the Gateway. `namespace` is needed because the Gateway is in another namespace, and `sectionName` picks one listener. Without `sectionName`, the route tries to attach to every listener of the Gateway.
+- `hostnames` must overlap with the `hostname` of the listener. `store.example.com` matches `*.example.com`.
+- Conditions inside one match are combined with AND: the first rule needs the path prefix `/api` and the header `x-version: 2`. Several entries in `matches` are combined with OR.
+- Path types are `PathPrefix`, `Exact`, and `RegularExpression` (implementation specific). A rule with no `matches` matches the prefix `/`, so the last rule is the catch-all rule.
+- Header matches use `Exact` unless you set `type: RegularExpression`.
+- When several rules match, the most specific one wins: an `Exact` path, then the longest prefix, then the most header matches. A request that matches no rule gets `404`.
+- `backendRefs` points to Services in the same namespace by default. Kind `Service` is the default.
+
+### Traffic splitting
+
+Several `backendRefs` in one rule share the traffic by `weight`. Each backend gets `weight / sum of weights`. The default weight is 1. A weight of 0 sends no traffic.
+
+```yaml title="canary-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    namespace: infra
+  hostnames:
+  - "shop.example.com"
+  rules:
+  - backendRefs:
+    - name: web-v1
+      port: 80
+      weight: 90
+    - name: web-v2
+      port: 80
+      weight: 10
+```
+
+This gives a real 90/10 canary, independent of the number of Pods behind each Service. The [deployment strategies](/learn/kubernetes/workloads/deployment-strategies) lesson compares it with canaries based on replica counts.
+
+### Redirects and rewrites
+
+Filters change a request or answer it directly. `RequestHeaderModifier` and `RequestRedirect` are core features that every implementation supports. `URLRewrite`, `ResponseHeaderModifier`, and `RequestMirror` are extended features, so check that your implementation supports them. One rule cannot use `RequestRedirect` and `URLRewrite` together.
+
+```yaml title="filters-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: infra
+spec:
+  parentRefs:
+  - name: web-gw
+    sectionName: http
+  hostnames:
+  - "shop.example.com"
+  rules:
+  - filters:
+    - type: RequestRedirect
+      requestRedirect:
+        scheme: https
+        statusCode: 301
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: legacy
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    namespace: infra
+    sectionName: https
+  hostnames:
+  - "shop.example.com"
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /old
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /new
+    backendRefs:
+    - name: web-v1
+      port: 80
+```
+
+The first route answers every HTTP request for `shop.example.com` with a `301` to the HTTPS address. The second route sends `/old/page` to the backend as `/new/page`. Ingress needs controller annotations for both.
+
+## Attach routes across namespaces
+
+Attachment needs agreement from both sides. The route owner asks with `parentRefs`. The Gateway owner allows it with `allowedRoutes`.
+
+```mermaid A route in another namespace attaches to a shared Gateway
+flowchart LR
+    gc["GatewayClass eg"] --> gw["Gateway web-gw<br/>namespace infra"]
+    shop["HTTPRoute web<br/>namespace shop<br/>label gateway-access=true"] -->|"parentRefs: infra/web-gw"| gw
+    other["HTTPRoute test<br/>namespace dev<br/>no label"] -.->|"rejected: NotAllowedByListeners"| gw
+    shop --> svc["Service web-v1, web-v2<br/>namespace shop"]
+```
+
+To attach routes to `web-gw`, a namespace needs the label from the selector. This is also true for `infra`, the namespace of the Gateway itself, because the redirect route lives there:
+
+```bash
+kubectl label namespace shop gateway-access=true
+kubectl label namespace infra gateway-access=true
+```
+
+A reference from a route to a **backend** in another namespace, or from a Gateway to a **Secret** in another namespace, needs a ReferenceGrant in the target namespace. This one lets HTTPRoutes in `shop` use Services in `payments`:
+
+```yaml title="referencegrant.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: allow-shop-routes
+  namespace: payments
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: shop
+  to:
+  - group: ""
+    kind: Service
+```
+
+## Status and debugging
+
+Controllers write conditions into the status of each object. Read them first:
+
+```bash
+kubectl get gateway -n infra
+kubectl describe gateway web-gw -n infra
+kubectl get httproute store -n shop -o yaml
+```
+
+```text
+NAME     CLASS   ADDRESS        PROGRAMMED   AGE
+web-gw   eg      203.0.113.20   True         5m
+```
+
+| Object | Condition | Meaning when not `True` | Common reasons |
+| --- | --- | --- | --- |
+| GatewayClass | `Accepted` | `Unknown`: no controller took the class. `False`: the controller rejected it | `Pending` when `controllerName` is wrong or the controller does not run, `InvalidParameters` |
+| Gateway | `Accepted` | The configuration is not valid | `ListenersNotValid`, `InvalidParameters` |
+| Gateway | `Programmed` | The data plane is not ready or has no address | `AddressNotAssigned`, `NoResources` |
+| Listener | `ResolvedRefs` | A certificate Secret cannot be used | `InvalidCertificateRef`, `RefNotPermitted` |
+| HTTPRoute | `Accepted` | The route is not attached to the parent | `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent` |
+| HTTPRoute | `ResolvedRefs` | A backend reference cannot be used | `BackendNotFound`, `RefNotPermitted`, `InvalidKind` |
+
+Route conditions are in `status.parents[]`, one entry per parent Gateway. The status of each listener in the Gateway also shows `attachedRoutes`, the number of routes attached to it. Requests for an invalid backend get `500`, and requests that match no attached rule get `404`.
+
+<Callout type="exam">
+The CKA allows the Gateway API documentation at gateway-api.sigs.k8s.io. Learn where the HTTPRoute examples are, so you can copy one and edit it. A typical task gives you an existing Gateway: run `kubectl get gateway -A` and `kubectl describe gateway`, note the namespace, the listener names, and `allowedRoutes`, then write the HTTPRoute and check that its `Accepted` and `ResolvedRefs` conditions are `True`.
+</Callout>
+
+## Migrate from Ingress
+
+Gateway API has no Ingress kind, so you convert each Ingress once:
+
+| Ingress | Gateway API |
+| --- | --- |
+| IngressClass, `ingressClassName` | GatewayClass, and `parentRefs` to a Gateway |
+| Implicit ports 80 and 443 of the controller | Explicit listeners on the Gateway |
+| `spec.tls` with `secretName` | Listener with `tls.mode: Terminate` and `certificateRefs` |
+| `rules[].host` | `hostnames` on the HTTPRoute |
+| `pathType: Prefix` / `Exact` | `path.type: PathPrefix` / `Exact` |
+| `backend.service` | `backendRefs` |
+| `defaultBackend` | A rule with no `matches` (prefix `/`) |
+| Controller annotations for redirect, rewrite, header match, canary | Filters, header matches, and `weight` in the HTTPRoute |
+
+The [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) tool from Kubernetes SIG Network reads Ingress objects from the cluster or from files and prints Gateway API objects. It also translates annotations of some providers. Test every result before you use it:
+
+```bash
+ingress2gateway print --providers=ingress-nginx
+```
+
+## Practice
+
+<Lab title="Expose a Service through an existing Gateway with a weighted canary">
+
+You need the Gateway API CRDs, an implementation, and its GatewayClass. Prepare the lab. Replace `eg` with your GatewayClass:
+
+```bash
+kubectl create namespace infra
+kubectl create namespace shop
+for v in v1 v2; do
+  kubectl create deployment web-$v -n shop \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment web-$v -n shop --port=80 --target-port=8080
+done
+kubectl apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gw
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
+EOF
+```
+
+Task:
+
+1. Create an HTTPRoute `web` in the namespace `shop` that attaches to the listener `http` of the Gateway `infra/web-gw`.
+2. Requests for host `shop.example.com` go 80% to Service `web-v1` and 20% to Service `web-v2`, both on port 80.
+3. The route must show `Accepted=True` and `ResolvedRefs=True`.
+
+<Solution>
+
+The listener accepts routes only from namespaces with the label `gateway-access=true`. Add the label first, or the route gets `NotAllowedByListeners`:
+
+```bash
+kubectl label namespace shop gateway-access=true
+```
+
+```yaml title="web-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    namespace: infra
+    sectionName: http
+  hostnames:
+  - "shop.example.com"
+  rules:
+  - backendRefs:
+    - name: web-v1
+      port: 80
+      weight: 80
+    - name: web-v2
+      port: 80
+      weight: 20
+```
+
+```bash
+kubectl apply -f web-route.yaml
+kubectl get httproute web -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted
+ResolvedRefs=True ResolvedRefs
+```
+
+Send 100 requests and count the answers. If the Gateway has no external address, use `kubectl port-forward` to the Service that your implementation created for the Gateway, as its documentation shows:
+
+```bash
+GW=$(kubectl get gateway web-gw -n infra -o jsonpath='{.status.addresses[0].value}')
+for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
+```
+
+About 80 answers come from `web-v1` Pods and about 20 from `web-v2` Pods.
+
+Clean up with `kubectl delete namespace shop infra`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Gateway API splits routing into GatewayClass (controller), Gateway (listeners and address), and Routes (rules), owned by different roles.
+- It is a set of CRDs. Install the standard channel and an implementation, or let the implementation install the CRDs.
+- HTTPRoute matches by host, path, header, query parameter, and method, splits traffic with `weight`, and changes requests with filters.
+- Cross-namespace attachment needs `allowedRoutes` on the listener. Cross-namespace backend and Secret references need a ReferenceGrant.
+- Debug with the conditions `Accepted`, `Programmed`, and `ResolvedRefs`, and convert old Ingress objects with the mapping table or ingress2gateway.

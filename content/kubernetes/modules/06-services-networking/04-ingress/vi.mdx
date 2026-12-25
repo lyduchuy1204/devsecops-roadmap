@@ -1,0 +1,422 @@
+---
+title: Ingress
+description: Đưa traffic HTTP và HTTPS từ ngoài cluster tới các Service bằng Ingress rule, Ingress controller, IngressClass và TLS.
+---
+
+Ingress cho các client HTTP và HTTPS ở ngoài cluster một điểm vào chung để tới nhiều Service. Nó định tuyến từng request theo host name và URL path, và có thể terminate TLS. Bài này nói về Ingress resource, controller làm cho nó hoạt động và cách debug cả hai.
+
+## Ingress resource và Ingress controller
+
+<Figure
+  src="/images/kubernetes/official/ingress.svg"
+  alt="Một client gửi request tới load balancer do Ingress quản lý. Bên trong cluster, Ingress áp dụng một routing rule rồi chuyển request tới một Service, Service chuyển tiếp tới hai Pod."
+  caption="Một Ingress chuyển toàn bộ traffic tới một Service"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+Có hai phần làm việc cùng nhau:
+
+- **Ingress resource** là một API object. Nó chứa các routing rule, tức là host và path nào đi tới Service nào.
+- **Ingress controller** là một chương trình chạy trong cluster, thường là một reverse proxy nằm trong Deployment hoặc DaemonSet. Nó watch các Ingress object và cấu hình proxy theo đúng các rule đó.
+
+Kubernetes không tự chạy Ingress controller cho bạn. Trên cluster không có controller, Ingress chỉ được lưu vào API và không có gì khác xảy ra.
+
+```mermaid Ingress controller phục vụ một request như thế nào
+flowchart LR
+    client["Client"] --> lb["Service của controller<br/>(LoadBalancer hoặc NodePort)"]
+    lb --> ctrl["Ingress controller Pod<br/>(reverse proxy)"]
+    ctrl --> web["Service web"]
+    ctrl --> api["Service api"]
+    apiserver["kube-apiserver"] -.->|"watch Ingress, Service,<br/>EndpointSlice, Secret"| ctrl
+```
+
+Traffic từ bên ngoài tới các Pod của controller thông qua một Service riêng thuộc type LoadBalancer hoặc NodePort (xem bài [Service](/learn/kubernetes/services-networking/services)). Sau đó proxy dựa vào rule để chọn Service backend và chuyển request tới các Pod của Service đó.
+
+Ingress chỉ xử lý HTTP và HTTPS. Với protocol khác, hãy dùng Service type NodePort hoặc LoadBalancer, hoặc dùng [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+
+<Callout type="note" title="Ingress API đã bị đóng băng">
+Ingress API đã stable (`networking.k8s.io/v1`) và Kubernetes project không có kế hoạch gỡ bỏ nó. API này không nhận thêm tính năng mới. Với hệ thống mới, project khuyến nghị dùng [Gateway API](/learn/kubernetes/services-networking/gateway-api). Bạn vẫn cần nắm Ingress vì nhiều cluster đang dùng nó, và nó nằm trong curriculum của cả CKA lẫn CKAD.
+</Callout>
+
+## Chọn và cài Ingress controller
+
+Kubernetes project tự duy trì Ingress controller cho load balancer của AWS và GCE. Mọi controller khác đều là project của bên thứ ba. Trang [Ingress controllers](https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/) liệt kê chúng, ví dụ Contour, HAProxy Ingress, Kong, NGINX Ingress Controller (của F5) và Traefik. Các dịch vụ managed Kubernetes thường cài sẵn một controller cho bạn.
+
+<Callout type="warning" title="ingress-nginx đã ngừng phát triển">
+Nhiều tutorial cũ dùng controller cộng đồng `ingress-nginx` cùng các annotation `nginx.ingress.kubernetes.io/...`. Kubernetes project đã ngừng phát triển `ingress-nginx` vào tháng 3 năm 2026. Repository chỉ còn ở chế độ read-only, không có thêm bản phát hành, bản sửa lỗi hay bản vá bảo mật nào. Cluster đang chạy nó vẫn hoạt động, nhưng bạn đừng cài nó lên cluster mới. Project khuyến nghị chuyển sang Gateway API hoặc sang một Ingress controller khác. Để kiểm tra một cluster, hãy chạy `kubectl get pods --all-namespaces --selector app.kubernetes.io/name=ingress-nginx`.
+</Callout>
+
+Các ví dụ trong bài dùng Traefik, một controller đang được duy trì. Những controller khác cũng chạy được với chính các Ingress manifest này. Chỉ có tên class thay đổi. Cài Traefik bằng Helm (xem bài [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage)):
+
+```bash
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+helm install traefik traefik/traefik --namespace traefik --create-namespace
+```
+
+Kiểm tra Pod của controller, Service của nó và IngressClass mà chart đã tạo:
+
+```bash
+kubectl get pods,svc -n traefik
+kubectl get ingressclass
+```
+
+```text
+NAME      CONTROLLER                      PARAMETERS   AGE
+traefik   traefik.io/ingress-controller   <none>       1m
+```
+
+Chart tạo một Service tên `traefik` thuộc type LoadBalancer với port 80 và 443. Trên cluster không có load balancer implementation nào, external IP của Service này vẫn ở `<pending>`. Khi đó bạn truy cập controller bằng `kubectl port-forward` hoặc qua một NodePort. Trên [kind](/learn/kubernetes/cluster-setup/kind), tool `cloud-provider-kind` cấp IP cho load balancer, và từ v0.9.0 nó còn tự hỗ trợ Ingress.
+
+## IngressClass
+
+Một cluster có thể chạy nhiều controller. Mỗi **IngressClass** chỉ định một controller trong số đó, và từng Ingress chọn class bằng `spec.ingressClassName`.
+
+```yaml title="ingressclass.yaml"
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: traefik
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: traefik.io/ingress-controller
+```
+
+- IngressClass là resource thuộc phạm vi cluster. `spec.controller` là tên của controller xử lý class này.
+- Annotation `ingressclass.kubernetes.io/is-default-class: "true"` đánh dấu class mặc định. Ingress mới không có `ingressClassName` sẽ nhận class này.
+- Nếu có hai class cùng được đánh dấu mặc định, Ingress mới không có `ingressClassName` sẽ nhận class được tạo sau cùng. Tài liệu chính thức vẫn ghi rằng API server từ chối Ingress đó, vì vậy bạn đừng dựa vào cách xử lý nào trong hai cách này. Hãy chỉ giữ một class mặc định.
+- Nếu Ingress không có class và cluster không có class mặc định, phần lớn controller sẽ bỏ qua Ingress đó.
+
+Annotation `kubernetes.io/ingress.class` đặt trên Ingress là cách cũ để chọn controller. Cách này đã deprecated. Hãy dùng `ingressClassName`.
+
+## Ingress rule
+
+<Figure
+  src="/images/kubernetes/official/ingress-fan-out.svg"
+  alt="Một client kết nối tới load balancer do Ingress quản lý qua một IP address. Ingress cho host foo.bar.com chuyển path /foo tới Service service1 ở port 4200 và path /bar tới Service service2 ở port 8080. Mỗi Service có hai Pod."
+  caption="Simple fanout: một host, hai path, hai Service"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+Mẫu này gọi là fanout: chỉ có một IP address và một host name, còn path quyết định Service nào nhận request. Manifest dưới đây làm đúng việc đó cho hai Service tên `api` và `web`:
+
+```yaml title="shop-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              number: 8080
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+```
+
+- `host` là tùy chọn. Rule không có `host` áp dụng cho request tới mọi host name.
+- Path nào cũng cần `pathType`. API server từ chối path thiếu field này.
+- `backend.service` chỉ tới một Service nằm cùng namespace với Ingress. Bạn khai báo port bằng `number` hoặc bằng `name`.
+- Proxy không sửa path. Request tới `/api/orders` khi đến các Pod `api` vẫn giữ nguyên path `/api/orders`. Ingress API không có tính năng rewrite path.
+
+### Các path type
+
+| `pathType` | Cách so khớp | Ví dụ với path `/api` |
+| --- | --- | --- |
+| `Exact` | Toàn bộ URL path phải giống hệt. Có phân biệt hoa thường. | Khớp `/api`. Không khớp `/api/` và `/api/v1`. |
+| `Prefix` | So từng phần của path, các phần ngăn cách bằng `/`. Có phân biệt hoa thường. | Khớp `/api`, `/api/` và `/api/v1`. Không khớp `/apiv2`. |
+| `ImplementationSpecific` | Controller của IngressClass quyết định. | Tùy controller. |
+
+Khi nhiều path cùng khớp một request, path dài nhất thắng. Nếu hai path vẫn ngang nhau thì `Exact` thắng `Prefix`. Vì vậy path `/` với `Prefix` đóng vai trò rule hứng mọi request còn lại.
+
+### Name-based virtual hosting
+
+<Figure
+  src="/images/kubernetes/official/ingress-name-based.svg"
+  alt="Một client kết nối tới load balancer do Ingress quản lý qua một IP address. Request có host foo.bar.com đi tới Service service1, request có host bar.foo.com đi tới Service service2. Mỗi Service có hai Pod."
+  caption="Name-based virtual hosting: một IP address, nhiều host name"
+  source="Kubernetes documentation: Ingress"
+  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/ingress/"
+/>
+
+Nhiều host name có thể cùng trỏ về một IP address. Controller đọc header `Host` của từng request rồi áp dụng rule dành cho host đó:
+
+```yaml title="sites-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sites
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+  - host: docs.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: docs
+            port:
+              number: 80
+```
+
+Host có thể bắt đầu bằng wildcard, ví dụ `*.example.com`. Wildcard thay cho đúng một DNS label: nó khớp `shop.example.com`, nhưng không khớp `a.shop.example.com` và cũng không khớp `example.com`.
+
+### Default backend
+
+`spec.defaultBackend` chỉ ra Service nhận những request không khớp rule nào. Ingress không có `rules` bắt buộc phải khai báo field này. Nếu bạn không khai báo, controller tự quyết định cách xử lý request không khớp. Phần lớn controller trả về `404`.
+
+## TLS
+
+Ingress có thể phục vụ HTTPS bằng certificate lấy từ một Secret thuộc type `kubernetes.io/tls`. Secret này có hai key `tls.crt` và `tls.key`, và nằm cùng namespace với Ingress. Bài [Secret](/learn/kubernetes/configuration/secrets) giải thích type này.
+
+```bash
+kubectl create secret tls shop-tls --cert=tls.crt --key=tls.key -n demo
+```
+
+```yaml title="shop-tls-ingress.yaml" {8-11}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: demo
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+```
+
+- TLS kết thúc tại controller. Traffic từ controller tới các Pod là HTTP thường.
+- Ingress chỉ hỗ trợ một TLS port là 443.
+- Mỗi tên trong `tls.hosts` phải trùng với một `host` trong `rules`, và certificate phải hợp lệ cho tên đó.
+- Các hành vi TLS khác, ví dụ redirect từ HTTP sang HTTPS, phụ thuộc vào controller.
+
+## Tạo Ingress bằng kubectl
+
+`kubectl create ingress` dựng một Ingress từ các rule viết theo dạng `host/path=service:port[,tls=secret]`:
+
+```bash
+kubectl create ingress shop -n demo --class=traefik \
+  --rule="shop.example.com/api*=api:8080" \
+  --rule="shop.example.com/*=web:80,tls=shop-tls"
+```
+
+Path kết thúc bằng `*` nhận `pathType: Prefix`. Path không có `*` nhận `pathType: Exact`. Thêm `--dry-run=client -o yaml` để in manifest ra mà không tạo object. Hai flag hữu ích khác là `--default-backend=service:port` và `--annotation key=value`.
+
+Những thiết lập mà Ingress API không có, ví dụ rewrite path, timeout hay authentication, được đặt trong `metadata.annotations`. Mỗi controller có bộ tên annotation riêng, vì vậy bạn cần đọc tài liệu của controller đang dùng. Ingress phụ thuộc vào annotation thì không chuyển sang controller khác được nếu không sửa.
+
+<Callout type="exam">
+Hãy chạy `kubectl get ingressclass` trước khi viết Ingress và dùng đúng tên class đó. Sinh manifest bằng `kubectl create ingress ... --dry-run=client -o yaml` rồi mới chỉnh sửa. Kiểm tra `pathType` hai lần: task ghi "mọi path bên dưới `/app`" thì cần `Prefix`, tức là viết `/app*` trong flag `--rule`.
+</Callout>
+
+## Debug một Ingress
+
+Bắt đầu từ object và các event của nó:
+
+```bash
+kubectl get ingress -n demo
+kubectl describe ingress shop -n demo
+```
+
+```text
+NAME   CLASS     HOSTS              ADDRESS        PORTS     AGE
+shop   traefik   shop.example.com   203.0.113.10   80, 443   2m
+```
+
+`kubectl describe` hiển thị từng rule cùng Service backend và IP address của các Pod đứng sau Service đó.
+
+| Triệu chứng | Nguyên nhân thường gặp | Cần kiểm tra |
+| --- | --- | --- |
+| `ADDRESS` vẫn rỗng | Không controller nào xử lý Ingress này, hoặc Service của controller chưa có external IP | `kubectl get ingressclass`, các Pod của controller, Service của controller |
+| `CLASS` hiện `<none>` | Thiếu `ingressClassName` và cluster không có class mặc định | Khai báo `spec.ingressClassName` |
+| `404` do controller trả về | Host hoặc path không khớp rule nào: sai header `Host`, hoặc dùng `Exact` ở chỗ cần `Prefix` | `curl -H "Host: shop.example.com" http://ADDRESS/path` |
+| `404` do ứng dụng trả về | Request tới Pod với nguyên path, và ứng dụng không phục vụ path đó | `kubectl port-forward service/api 8080:8080 -n demo` rồi thử path |
+| `502` hoặc `503` | Sai tên hoặc port của Service, hoặc Service không có Pod nào đã ready | `kubectl get endpointslices -n demo -l kubernetes.io/service-name=api` |
+| Sai certificate | Secret không tồn tại, sai type, nằm ở namespace khác, hoặc `tls.hosts` không khớp | `kubectl get secret shop-tls -n demo` |
+
+Log của controller cho biết vì sao nó bỏ qua một Ingress hoặc một Secret:
+
+```bash
+kubectl logs -n traefik deployment/traefik
+```
+
+Với các tầng bên dưới Ingress, hãy đi theo checklist trong bài [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+## Thực hành
+
+<Lab title="Routing theo path và theo host, có TLS">
+
+Bạn cần một cluster đã có Ingress controller. Hãy tạo ba ứng dụng trong namespace `shop`. Mỗi ứng dụng trả lời mọi request bằng tên Pod của nó:
+
+```bash
+kubectl create namespace shop
+for app in web api docs; do
+  kubectl create deployment $app -n shop \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n shop --port=80 --target-port=8080
+done
+```
+
+Task:
+
+1. Tạo TLS Secret `shop-tls` trong namespace `shop` với một self-signed certificate cho `shop.example.com`.
+2. Tạo Ingress `shop` trong namespace `shop`, dùng IngressClass của controller bạn đang có:
+   - `shop.example.com`, mọi path bên dưới `/api`, đi tới Service `api` ở port 80.
+   - `shop.example.com`, mọi path còn lại, đi tới Service `web` ở port 80.
+   - `docs.example.com`, mọi path, đi tới Service `docs` ở port 80.
+   - `shop.example.com` được phục vụ qua HTTPS bằng Secret `shop-tls`.
+3. Dùng `curl` để chứng minh mỗi URL tới đúng ứng dụng.
+
+<Solution>
+
+Tạo certificate và Secret:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+  -keyout tls.key -out tls.crt \
+  -subj "/CN=shop.example.com" \
+  -addext "subjectAltName=DNS:shop.example.com"
+kubectl create secret tls shop-tls -n shop --cert=tls.crt --key=tls.key
+```
+
+Tìm tên class rồi tạo Ingress. Thay `traefik` nếu class của bạn có tên khác:
+
+```bash
+kubectl get ingressclass
+kubectl create ingress shop -n shop --class=traefik \
+  --rule="shop.example.com/api*=api:80" \
+  --rule="shop.example.com/*=web:80,tls=shop-tls" \
+  --rule="docs.example.com/*=docs:80"
+```
+
+Cùng Ingress đó viết dưới dạng manifest:
+
+```yaml title="shop-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+  - host: docs.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: docs
+            port:
+              number: 80
+```
+
+Kiểm tra các rule và backend:
+
+```bash
+kubectl get ingress shop -n shop
+kubectl describe ingress shop -n shop
+```
+
+Nếu Ingress đã có address, hãy gửi request tới address đó. `--resolve` buộc `curl` dùng IP address này cho host name, còn `-k` chấp nhận self-signed certificate:
+
+```bash
+IP=$(kubectl get ingress shop -n shop -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl -k --resolve shop.example.com:443:$IP https://shop.example.com/
+curl -k --resolve shop.example.com:443:$IP https://shop.example.com/api/orders
+curl --resolve docs.example.com:80:$IP http://docs.example.com/
+```
+
+Ba câu trả lời là ba tên Pod bắt đầu bằng `web-`, `api-` và `docs-`.
+
+Nếu address rỗng vì cluster không có load balancer, hãy mở terminal thứ hai và forward port local tới Service của controller:
+
+```bash
+kubectl port-forward -n traefik service/traefik 8080:80 8443:443
+```
+
+Sau đó thử qua các port local:
+
+```bash
+curl -k --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/api/orders
+curl --resolve docs.example.com:8080:127.0.0.1 http://docs.example.com:8080/
+```
+
+Dọn dẹp bằng `kubectl delete namespace shop`.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Ingress chỉ là một tập rule. Cluster phải có Ingress controller đang chạy, và Ingress phải chọn controller đó bằng `ingressClassName` hoặc thông qua IngressClass mặc định.
+- Rule so khớp theo `host` và `path`. Path nào cũng cần `pathType`: `Exact`, `Prefix` hoặc `ImplementationSpecific`. Path khớp dài nhất thắng.
+- TLS kết thúc tại controller và dùng một Secret type `kubernetes.io/tls` nằm cùng namespace với Ingress.
+- `kubectl create ingress` với `--rule="host/path*=service:port,tls=secret"` viết manifest giúp bạn.
+- Ingress API đã bị đóng băng và `ingress-nginx` đã ngừng phát triển. Hãy dùng một controller đang được duy trì, và dùng [Gateway API](/learn/kubernetes/services-networking/gateway-api) cho hệ thống mới.

@@ -1,0 +1,307 @@
+---
+title: RBAC
+description: Cấp cho user, group và ServiceAccount đúng những quyền cần thiết bằng Role, ClusterRole và binding, rồi kiểm tra kết quả bằng kubectl auth can-i.
+---
+
+Sau bước [Authentication](/learn/kubernetes/security/authentication), API server biết ai gửi request. Authorization quyết định danh tính đó có được thực hiện hành động hay không. Role-based access control (RBAC) là authorizer mà gần như mọi cluster đều dùng. Bạn mô tả quyền trong các role, rồi cấp role cho các subject bằng binding.
+
+## RBAC hoạt động như thế nào
+
+RBAC có bốn kind trong API group `rbac.authorization.k8s.io/v1`:
+
+| Kind | Phạm vi | Nhiệm vụ |
+| --- | --- | --- |
+| `Role` | Một namespace | Danh sách các hành động được phép trên resource trong namespace đó |
+| `ClusterRole` | Cluster | Danh sách các hành động được phép, không gắn với namespace nào |
+| `RoleBinding` | Một namespace | Cấp một Role hoặc một ClusterRole cho các subject, bên trong namespace đó |
+| `ClusterRoleBinding` | Cluster | Cấp một ClusterRole cho các subject, trên toàn cluster |
+
+```mermaid Binding nối subject với role, còn role liệt kê các hành động được phép
+flowchart LR
+    user["User jane"] --> rb["RoleBinding read-pods<br/>(namespace demo)"]
+    group["Group dev"] --> rb
+    sa["ServiceAccount app<br/>(namespace demo)"] --> rb
+    rb --> role["Role pod-reader<br/>(namespace demo)"]
+    role --> rules["Rule: get, list, watch<br/>trên pods và pods/log"]
+    rules --> res["Các Pod trong namespace demo"]
+```
+
+Ba nguyên tắc sau giải thích phần lớn cách RBAC hoạt động:
+
+- **Mặc định mọi thứ đều bị từ chối.** Một request chỉ được phép khi có rule cho phép nó.
+- **Quyền được cộng dồn.** Không có rule deny. Quyền của một subject là tổng của mọi role được bind cho nó.
+- **Role đứng một mình không có tác dụng.** Role chỉ có hiệu lực khi một binding cấp nó cho một subject.
+
+## Role và ClusterRole
+
+Role chứa một danh sách rule. Mỗi rule nêu API group, resource và verb.
+
+```yaml title="role-pod-reader.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: demo
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["app-config"]
+  verbs: ["get", "update"]
+```
+
+| Field | Ý nghĩa |
+| --- | --- |
+| `apiGroups` | API group của resource. `""` là core group (Pod, Service, ConfigMap, Secret). Deployment nằm trong `apps`. |
+| `resources` | Tên resource ở dạng số nhiều, đúng như `kubectl api-resources` in ra. Subresource được viết với dấu gạch chéo: `pods/log`, `pods/exec`, `deployments/scale`. |
+| `verbs` | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection`. |
+| `resourceNames` | Tùy chọn. Giới hạn rule trong các object có tên này. |
+| `nonResourceURLs` | Các path không phải resource, ví dụ `/healthz`. Chỉ có tác dụng trong ClusterRole được bind bằng ClusterRoleBinding. |
+
+Quyền đọc Pod không bao gồm log của Pod. `kubectl logs` cần `get` trên subresource `pods/log`, còn `kubectl exec` cần `create` trên `pods/exec`.
+
+ClusterRole có các rule giống như vậy nhưng không thuộc namespace nào. Hãy dùng ClusterRole cho ba trường hợp: resource ở phạm vi cluster (như Node và PersistentVolume), non-resource URL, và bộ quyền mà bạn muốn dùng lại ở nhiều namespace.
+
+```yaml title="clusterrole-node-reader.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-reader
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch"]
+- nonResourceURLs: ["/healthz", "/healthz/*"]
+  verbs: ["get"]
+```
+
+## RoleBinding và ClusterRoleBinding
+
+Một binding có hai phần là `subjects` (ai) và `roleRef` (role nào).
+
+```yaml title="rolebinding-read-pods.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read-pods
+  namespace: demo
+subjects:
+- kind: User
+  name: jane
+  apiGroup: rbac.authorization.k8s.io
+- kind: Group
+  name: dev
+  apiGroup: rbac.authorization.k8s.io
+- kind: ServiceAccount
+  name: app
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pod-reader
+```
+
+Có ba loại subject. Tên của `User` và `Group` là các chuỗi mà bước authentication tạo ra. Chúng phân biệt chữ hoa chữ thường, và RBAC không kiểm tra chúng có tồn tại hay không. Subject loại `ServiceAccount` cần có `namespace`.
+
+Phạm vi của quyền phụ thuộc vào binding, không chỉ vào role:
+
+| Role | Binding | Quyền có hiệu lực ở đâu |
+| --- | --- | --- |
+| Role | RoleBinding | Namespace của Role và RoleBinding |
+| ClusterRole | RoleBinding | Chỉ namespace của RoleBinding |
+| ClusterRole | ClusterRoleBinding | Mọi namespace và các resource ở phạm vi cluster |
+
+Dòng thứ hai là cách phổ biến để dùng lại quyền. Bạn định nghĩa ClusterRole một lần, rồi bind nó bằng một RoleBinding trong từng namespace cần quyền đó. ClusterRoleBinding chỉ tham chiếu được ClusterRole.
+
+Bạn không thể sửa `roleRef` của một binding. Muốn binding trỏ tới role khác, hãy xóa binding rồi tạo lại. Còn `subjects` thì sửa được bất cứ lúc nào.
+
+## Lệnh imperative
+
+`kubectl` tạo được cả bốn kind mà không cần YAML. Thêm `--dry-run=client -o yaml` để lấy manifest.
+
+```bash
+# Role và RoleBinding trong namespace demo
+kubectl create role pod-reader --verb=get,list,watch --resource=pods,pods/log -n demo
+kubectl create rolebinding read-pods --role=pod-reader --user=jane --group=dev --serviceaccount=demo:app -n demo
+
+# ClusterRole và ClusterRoleBinding
+kubectl create clusterrole node-reader --verb=get,list,watch --resource=nodes
+kubectl create clusterrolebinding read-nodes --clusterrole=node-reader --group=dev
+
+# Một ClusterRole chỉ được bind trong một namespace
+kubectl create rolebinding jane-edit --clusterrole=edit --user=jane -n demo
+```
+
+Với resource nằm ngoài core group, hãy thêm group vào sau tên: `--resource=deployments.apps`. Flag `--resource-name` đặt giá trị cho `resourceNames`. Giá trị của `--serviceaccount` có dạng `<namespace>:<name>`.
+
+Xem kết quả:
+
+```bash
+kubectl describe role pod-reader -n demo
+kubectl get rolebindings -n demo -o wide
+kubectl get clusterrolebindings -o wide
+```
+
+## ClusterRole mặc định và aggregation
+
+Cluster nào cũng có sẵn các ClusterRole dành cho con người. Hãy dùng lại chúng trước khi tự viết role riêng.
+
+| ClusterRole | Cho phép làm gì |
+| --- | --- |
+| `cluster-admin` | Mọi hành động trên mọi resource. Khi đi với ClusterRoleBinding, nó cho toàn quyền kiểm soát cluster. |
+| `admin` | Quyền đọc và ghi với hầu hết resource trong một namespace, và tạo được Role cùng RoleBinding ở đó. Không có quyền ghi với ResourceQuota và với chính namespace. |
+| `edit` | Quyền đọc và ghi với hầu hết resource trong một namespace, kể cả Secret. Không đọc và không sửa được Role, RoleBinding. |
+| `view` | Quyền đọc với hầu hết resource trong một namespace. Không đọc được Secret, Role và RoleBinding. |
+
+`admin`, `edit` và `view` được thiết kế để dùng với RoleBinding trong một namespace. Những tên bắt đầu bằng `system:` thuộc về các component của Kubernetes. Đừng sửa chúng.
+
+Ba role này là **aggregated ClusterRole**. Một controller ghép rule của chúng từ mọi ClusterRole mang label tương ứng. Đây là cách bạn thêm một custom resource vào các role đó. ClusterRole dưới đây cho mọi subject có `view` đọc được resource `backups` trong bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds):
+
+```yaml title="clusterrole-backups-view.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: backups-view
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+- apiGroups: ["demo.example.com"]
+  resources: ["backups"]
+  verbs: ["get", "list", "watch"]
+```
+
+Label cho hai role còn lại là `rbac.authorization.k8s.io/aggregate-to-edit` và `rbac.authorization.k8s.io/aggregate-to-admin`.
+
+## Kiểm tra quyền
+
+`kubectl auth can-i` hỏi API server xem một hành động có được phép hay không. Với `--as`, bạn kiểm tra cho một danh tính khác. Bạn cần có quyền impersonate, và quản trị viên cluster có quyền này.
+
+```bash
+# Quyền của chính bạn
+kubectl auth can-i create deployments -n demo
+
+# Một user, và một user kèm group
+kubectl auth can-i list pods -n demo --as=jane
+kubectl auth can-i list nodes --as=sam --as-group=dev
+
+# Một ServiceAccount: system:serviceaccount:<namespace>:<name>
+kubectl auth can-i list pods -n demo --as=system:serviceaccount:demo:app
+
+# Một subresource
+kubectl auth can-i get pods --subresource=log -n demo --as=jane
+
+# Mọi thứ một danh tính được làm trong một namespace
+kubectl auth can-i --list -n demo --as=jane
+```
+
+Câu trả lời là `yes` hoặc `no`. Dạng `--list` in ra một bảng (ở đây đã rút gọn):
+
+```text
+Resources                                       Non-Resource URLs   Resource Names   Verbs
+selfsubjectreviews.authentication.k8s.io        []                  []               [create]
+selfsubjectaccessreviews.authorization.k8s.io   []                  []               [create]
+pods                                            []                  []               [get list watch]
+pods/log                                        []                  []               [get list watch]
+configmaps                                      []                  [app-config]     [get update]
+```
+
+<Callout type="exam">
+Hãy tạo các object RBAC bằng lệnh imperative và kiểm tra từng task bằng `kubectl auth can-i ... --as`. Các lỗi thường gặp gồm thiếu namespace ở Role hoặc RoleBinding, viết `--serviceaccount` mà không có namespace, viết resource ở dạng số ít hoặc sai API group, và dùng Role trong khi task cần một resource ở phạm vi cluster.
+</Callout>
+
+## Những chi tiết dễ gây lỗi
+
+- **`list` và `watch` trả về toàn bộ object.** Một subject có quyền `list` Secret đọc được giá trị của mọi Secret, kể cả khi không có `get`.
+- **`resourceNames` có giới hạn.** Nó không giới hạn được `create` với object cấp cao nhất, và cũng không giới hạn được `deletecollection`. Với `list` và `watch`, client phải chọn object theo tên.
+- **Quyền tạo Pod là một quyền mạnh.** Một Pod có thể mount bất kỳ Secret nào và dùng bất kỳ ServiceAccount nào trong namespace của nó. Ai tạo được workload thì dùng được quyền của các ServiceAccount đó.
+- **Phạm vi của wildcard lớn dần theo thời gian.** `resources: ["*"]` và `verbs: ["*"]` bao gồm cả những resource được thêm vào sau này.
+
+RBAC cũng ngăn user tự cấp thêm quyền cho mình:
+
+- Bạn chỉ tạo hoặc sửa được một role khi bạn đã có mọi quyền trong role đó, hoặc khi bạn có verb `escalate` trên `roles` hoặc `clusterroles`.
+- Bạn chỉ tạo hoặc sửa được một binding khi bạn đã có mọi quyền của role mà nó tham chiếu, hoặc khi bạn có verb `bind` trên role đó.
+
+<Callout type="warning" title="Hạn chế dùng cluster-admin">
+Một ClusterRoleBinding tới `cluster-admin` cho toàn quyền kiểm soát cluster. Đừng bind nó cho ServiceAccount của một ứng dụng hoặc cho một group rộng như `system:authenticated`. Thành viên của group `system:masters` có toàn quyền mà không qua bước kiểm tra RBAC nào, vì vậy đừng bao giờ đưa group này vào certificate của user.
+</Callout>
+
+## Các authorizer khác
+
+RBAC là một trong số các authorization mode. API server đọc chúng từ flag `--authorization-mode`. Cluster dựng bằng kubeadm dùng Node authorizer và RBAC:
+
+```bash
+sudo grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --authorization-mode=Node,RBAC
+```
+
+- **Node** là authorizer riêng cho kubelet. Kubelet authenticate với tên `system:node:<nodeName>` thuộc group `system:nodes`, và chỉ được đọc những object mà các Pod trên node của nó cần.
+- **Webhook** gửi từng quyết định tới một HTTP service bên ngoài.
+- `AlwaysAllow` và `AlwaysDeny` dùng để test. `ABAC` dùng các policy kết hợp nhiều thuộc tính của request.
+
+API server hỏi các authorizer theo thứ tự. Mỗi authorizer có thể cho phép request, từ chối request, hoặc không có ý kiến. Câu trả lời rõ ràng đầu tiên sẽ được dùng. Nếu không có authorizer nào cho phép request, API server trả về `403`.
+
+Thay cho flag trên, bạn có thể truyền một file bằng `--authorization-config`. Cấu hình này gọi là structured authorization configuration (kind `AuthorizationConfiguration`, stable từ Kubernetes v1.32) và có thể khai báo nhiều webhook, mỗi webhook có thiết lập riêng. File này thay thế flag `--authorization-mode`, và bạn không dùng được cả hai cùng lúc.
+
+## Thực hành
+
+<Lab title="Quyền chỉ đọc Pod cho một ServiceAccount">
+
+Một tool monitoring chạy bằng ServiceAccount `monitor` trong namespace `demo`. Khi hoàn thành:
+
+- ServiceAccount `monitor` tồn tại trong `demo`.
+- Role `pod-viewer` trong `demo` cho phép `get`, `list` và `watch` với Pod và log của Pod.
+- RoleBinding `monitor-pod-viewer` cấp Role này cho ServiceAccount.
+- ServiceAccount không xóa được Pod và không đọc được Pod ở namespace khác.
+- Group `dev` list được Node thông qua ClusterRole `node-viewer` và ClusterRoleBinding `dev-node-viewer`.
+
+<Solution>
+
+Tạo namespace, ServiceAccount, Role và RoleBinding:
+
+```bash
+kubectl create namespace demo
+kubectl create serviceaccount monitor -n demo
+kubectl create role pod-viewer --verb=get,list,watch --resource=pods,pods/log -n demo
+kubectl create rolebinding monitor-pod-viewer --role=pod-viewer --serviceaccount=demo:monitor -n demo
+```
+
+Node là resource ở phạm vi cluster, nên phần thứ hai cần ClusterRole và ClusterRoleBinding:
+
+```bash
+kubectl create clusterrole node-viewer --verb=get,list,watch --resource=nodes
+kubectl create clusterrolebinding dev-node-viewer --clusterrole=node-viewer --group=dev
+```
+
+Kiểm tra bằng `kubectl auth can-i`. Comment cho biết câu trả lời mong đợi:
+
+```bash
+kubectl auth can-i list pods -n demo --as=system:serviceaccount:demo:monitor                   # yes
+kubectl auth can-i get pods --subresource=log -n demo --as=system:serviceaccount:demo:monitor  # yes
+kubectl auth can-i delete pods -n demo --as=system:serviceaccount:demo:monitor                 # no
+kubectl auth can-i list pods -n default --as=system:serviceaccount:demo:monitor                # no
+kubectl auth can-i list nodes --as=sam --as-group=dev                                          # yes
+```
+
+Nếu có câu trả lời sai, hãy đọc lại các object. Kiểm tra namespace, subject và `roleRef`:
+
+```bash
+kubectl describe role pod-viewer -n demo
+kubectl describe rolebinding monitor-pod-viewer -n demo
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Role hoặc ClusterRole liệt kê các hành động được phép. RoleBinding hoặc ClusterRoleBinding cấp role cho user, group và ServiceAccount.
+- RoleBinding cấp quyền trong namespace của chính nó, kể cả khi nó tham chiếu một ClusterRole. ClusterRoleBinding cấp quyền trên toàn cluster.
+- Quyền được cộng dồn và không có rule deny. Hãy bắt đầu từ trạng thái không có quyền nào, rồi thêm bộ rule tối thiểu.
+- Các ClusterRole mặc định `view`, `edit`, `admin` và `cluster-admin` đáp ứng phần lớn nhu cầu cấp quyền cho con người. Bạn ghép rule tự viết vào chúng qua các aggregation label.
+- Kiểm tra bằng `kubectl auth can-i <verb> <resource> --as=<identity>`. Danh tính của một ServiceAccount là `system:serviceaccount:<namespace>:<name>`.

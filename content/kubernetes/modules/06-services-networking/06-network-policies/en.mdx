@@ -1,0 +1,339 @@
+---
+title: Network Policies
+description: Control which Pods may talk to each other with NetworkPolicy isolation, ingress and egress rules, selectors, default deny, and DNS egress.
+---
+
+By default every Pod in a cluster can reach every other Pod, in every namespace. A NetworkPolicy limits this. It selects Pods and lists the connections that are allowed to and from them at layer 3 and 4: IP addresses, protocols, and ports. This lesson covers the isolation model, the fields of the policy, the patterns you use most, and how to test them.
+
+## Network policies need a plugin that enforces them
+
+The API server stores NetworkPolicy objects, but it does not filter any packet. The network plugin does. If the plugin does not support NetworkPolicy, a policy is saved and has no effect, with no error.
+
+- Calico, Cilium, Antrea, and kube-router enforce NetworkPolicy. See [the networking model](/learn/kubernetes/services-networking/networking-model) for the role of the CNI plugin.
+- Flannel alone does not enforce policies.
+- kind enforces NetworkPolicy since v0.24.0 with its default network plugin.
+- The default plugin of minikube does not. Start minikube with `--cni calico` to practice.
+
+## The isolation model
+
+Each Pod has two directions: ingress (incoming connections) and egress (outgoing connections). Each direction is either non-isolated or isolated.
+
+- A Pod is **non-isolated** for a direction when no policy selects it for that direction. All connections are allowed.
+- A Pod becomes **isolated** for ingress when at least one policy selects it and has `Ingress` in `policyTypes`. The same is true for egress with `Egress`.
+- In an isolated direction, only the connections that some policy allows can pass. Everything else is dropped.
+- Policies are **additive**. The allowed set is the union of all policies that select the Pod. There are no deny rules and no order, so policies cannot conflict.
+- A connection between two Pods needs both sides: the egress side of the source Pod and the ingress side of the target Pod must allow it.
+- Reply packets of an allowed connection are always allowed. You do not write rules for the return traffic.
+- Traffic from the node where the Pod runs is always allowed into the Pod, so kubelet probes keep working.
+
+```mermaid Allowed and blocked flows in the namespace app
+flowchart LR
+    frontend["Pod frontend<br/>app=frontend"] -->|"allowed: TCP 80"| backend["Pod backend<br/>app=backend"]
+    other["Pod other<br/>app=other"] -.->|"blocked"| backend
+    frontend -->|"allowed: UDP and TCP 53"| dns["CoreDNS<br/>namespace kube-system"]
+    frontend -.->|"blocked"| internet["Internet"]
+```
+
+The diagram shows the result of the lab at the end of this lesson: a default deny policy plus three allow rules.
+
+## The NetworkPolicy manifest
+
+```yaml title="backend-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - to:
+    - ipBlock:
+        cidr: 10.20.0.0/16
+        except:
+        - 10.20.5.0/24
+    ports:
+    - protocol: TCP
+      port: 5432
+```
+
+Field by field:
+
+- `metadata.namespace`: a NetworkPolicy is namespaced. It only selects Pods in its own namespace.
+- `podSelector`: the Pods this policy applies to. An empty selector `{}` selects every Pod in the namespace.
+- `policyTypes`: the directions this policy isolates. If you leave it out, `Ingress` is always set, and `Egress` is set only when the policy has `egress` rules. Write it explicitly to avoid surprises.
+- `ingress`: a list of rules. A rule allows traffic that matches its `from` **and** its `ports`. A rule without `from` allows every source. A rule without `ports` allows every port.
+- `egress`: the same with `to` and `ports`.
+
+This policy isolates the `backend` Pods in both directions. It allows TCP 8080 in from `frontend` Pods in the same namespace and from every Pod in the namespace `monitoring`. It allows TCP 5432 out to `10.20.0.0/16`, except `10.20.5.0/24`. All other traffic of these Pods is dropped, DNS too.
+
+## Selectors in from and to
+
+| Selector | What it selects |
+| --- | --- |
+| `podSelector` | Pods with these labels in the namespace of the policy |
+| `namespaceSelector` | All Pods in the namespaces with these labels |
+| `namespaceSelector` and `podSelector` in one entry | Pods with these labels in the namespaces with these labels |
+| `ipBlock` | An IP range in CIDR notation, with optional `except` ranges |
+
+Every namespace has the label `kubernetes.io/metadata.name` with its own name as the value. The control plane sets it, and you cannot change it. Use it to select one namespace by name, as in the example above.
+
+`ipBlock` is meant for addresses outside the cluster. Pod IP addresses change, so select Pods by label. Source NAT on the way into the cluster can also hide the real client address.
+
+### The AND versus OR trap
+
+One dash in YAML changes the meaning. This rule has **one** entry with two selectors. It allows Pods with `role=client` that run in namespaces with `team=web`:
+
+```yaml title="one-entry-and.yaml"
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          team: web
+      podSelector:
+        matchLabels:
+          role: client
+```
+
+This rule has **two** entries. It allows every Pod in namespaces with `team=web`, **or** Pods with `role=client` in the namespace of the policy:
+
+```yaml title="two-entries-or.yaml"
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          team: web
+    - podSelector:
+        matchLabels:
+          role: client
+```
+
+The second form allows much more. Run `kubectl describe networkpolicy` to see how Kubernetes reads your policy.
+
+### Ports and port ranges
+
+A port entry has `protocol` (`TCP`, `UDP`, or `SCTP`, default `TCP`) and `port`, a number or a named container port. Add `endPort` to allow a range: `port: 32000` with `endPort: 32768` allows all ports from 32000 to 32768. `endPort` must be greater than or equal to `port`, and both must be numbers.
+
+## Common patterns
+
+A good baseline is: deny everything in a namespace, then allow each flow that the application needs.
+
+Default deny for both directions. The empty `podSelector` selects every Pod, and there are no rules, so nothing is allowed:
+
+```yaml title="default-deny-all.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+```
+
+Use `policyTypes: [Ingress]` only to deny incoming traffic and keep outgoing traffic open.
+
+A default deny for egress also blocks DNS, so Pods cannot resolve Service names. Allow DNS to CoreDNS for every Pod in the namespace:
+
+```yaml title="allow-dns.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+```
+
+CoreDNS Pods have the label `k8s-app=kube-dns` in kubeadm, kind, and minikube clusters. Check the labels in your cluster with `kubectl get pods -n kube-system --show-labels`. The [DNS lesson](/learn/kubernetes/services-networking/dns-and-coredns) explains the DNS path.
+
+Allow all traffic from one namespace, for example from an Ingress controller or a monitoring system:
+
+```yaml title="allow-from-monitoring.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-monitoring
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+```
+
+To allow all ingress to selected Pods, use one empty rule: `ingress: [{}]`. With it, no other policy can block incoming traffic to those Pods.
+
+<Callout type="exam">
+There is no `kubectl create networkpolicy` command. Copy an example from the Network Policies page on kubernetes.io and edit it. Before you write it, list the labels you need: `kubectl get pods -n app --show-labels` and `kubectl get ns --show-labels`. In tasks that ask you to read existing policies, look for the dash that turns an AND into an OR.
+</Callout>
+
+## Test a policy
+
+Run a temporary client Pod with the labels you want to test, and send a request with a short timeout:
+
+```bash
+kubectl run client -n app --rm -it --restart=Never --image=busybox:1.36 \
+  --labels=app=frontend -- wget -qO- --timeout=2 http://backend
+```
+
+A blocked connection ends with `wget: download timed out`. If you get `bad address 'backend'`, the request did not even start: DNS is blocked. Change `--labels` to test the same request as another Pod.
+
+Useful commands:
+
+```bash
+kubectl get networkpolicy -n app
+kubectl describe networkpolicy backend -n app
+kubectl get pods -n app -l app=backend
+```
+
+The last command checks that the `podSelector` of the policy really selects Pods. A selector with a typo selects nothing, and then the policy does nothing.
+
+A new policy is not applied at once. The plugin needs some time, and the Kubernetes API does not show when the policy is active. Wait a few seconds before you test.
+
+## Limits of NetworkPolicy
+
+<Callout type="warning" title="What NetworkPolicy cannot do">
+NetworkPolicy has no deny rules, no logging of allowed or dropped connections, and no layer 7 rules such as HTTP paths or TLS. It cannot select a Service by name, cannot select nodes by name, and cannot block traffic from the Pod's own node or from localhost. It only guarantees filtering for TCP, UDP, and SCTP. ICMP behavior depends on the plugin. Use a service mesh or plugin-specific policies for these needs.
+</Callout>
+
+Other things to know:
+
+- NetworkPolicy applies to all containers of the Pod: init containers, sidecars, and app containers.
+- For Pods with `hostNetwork: true` the behavior is not defined. Most plugins treat their traffic like traffic of the node.
+- A policy cannot apply to all namespaces at once. Cluster administrators who need cluster-wide rules can look at the **ClusterNetworkPolicy** API from the Kubernetes Network Policy API project. It replaces the earlier AdminNetworkPolicy and BaselineAdminNetworkPolicy. It is an alpha CRD (`policy.networking.k8s.io/v1alpha2`), it is not part of Kubernetes itself, and only some network plugins implement it.
+
+## Practice
+
+<Lab title="Default deny, frontend to backend on one port, and DNS">
+
+You need a cluster with a network plugin that enforces NetworkPolicy. Prepare the namespace:
+
+```bash
+kubectl create namespace app
+kubectl run backend -n app --image=nginx:1.29 --labels=app=backend --port=80
+kubectl expose pod backend -n app --port=80
+kubectl run frontend -n app --image=busybox:1.36 --labels=app=frontend -- sleep 3600
+kubectl run other -n app --image=busybox:1.36 --labels=app=other -- sleep 3600
+```
+
+Task:
+
+1. Create a NetworkPolicy `default-deny-all` that blocks all ingress and egress traffic for every Pod in the namespace `app`.
+2. Create a NetworkPolicy `allow-dns` that lets every Pod in `app` send DNS queries (UDP and TCP port 53) to the CoreDNS Pods.
+3. Create NetworkPolicies so that Pods with `app=frontend` can connect to Pods with `app=backend` on TCP port 80, and nothing else.
+4. Show that `frontend` reaches `backend`, `other` does not, and `frontend` cannot reach a host outside the cluster.
+
+<Solution>
+
+Apply the default deny and the DNS policy from the patterns section, then a pair of policies for the flow. The flow needs egress from `frontend` and ingress to `backend`, because the namespace denies both directions:
+
+```yaml title="frontend-to-backend.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-allow-frontend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-to-backend
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: backend
+    ports:
+    - protocol: TCP
+      port: 80
+```
+
+```bash
+kubectl apply -f default-deny-all.yaml -f allow-dns.yaml -f frontend-to-backend.yaml
+kubectl get networkpolicy -n app
+```
+
+Test the three flows:
+
+```bash
+kubectl exec -n app frontend -- wget -qO- --timeout=2 http://backend
+kubectl exec -n app other -- wget -qO- --timeout=2 http://backend
+kubectl exec -n app frontend -- wget -qO- --timeout=2 http://kubernetes.io
+```
+
+The first command prints the nginx welcome page. The second ends with `download timed out`: DNS works for `other`, but no rule allows it to reach `backend`. The third also times out, because `frontend` may only connect to `backend`.
+
+The Service port and the Pod port are both 80 here. A policy always uses the **Pod** port (the `targetPort` of the Service), because the packet reaches the Pod after the Service address is translated.
+
+Clean up with `kubectl delete namespace app`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Without policies, all Pod traffic is allowed. Policies work only with a network plugin that enforces them.
+- A Pod is isolated in a direction once any policy selects it for that direction. Then only the union of the allow rules passes, and both ends of a connection must allow it.
+- `from` and `to` use `podSelector`, `namespaceSelector`, both in one entry (AND), or `ipBlock`. Separate entries mean OR.
+- Start with a default deny, allow DNS egress, then allow each flow on its port.
+- NetworkPolicy has no deny rules, no logging, and no layer 7 matching.

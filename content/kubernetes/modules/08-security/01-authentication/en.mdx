@@ -1,0 +1,308 @@
+---
+title: Authentication
+description: How the API server finds out who sends a request, which authentication methods it accepts, and how to create a user with a client certificate.
+---
+
+Every request to the Kubernetes API passes three checks: authentication, authorization, and admission control. Authentication answers one question: who sends this request? This lesson shows the methods the API server accepts and how to create a user with a client certificate.
+
+## The request path
+
+<Figure
+  src="/images/kubernetes/official/access-control-overview.svg"
+  alt="A human user and a Pod with a service account send requests to the API server. Each request passes authentication, then authorization, then admission control, before the object is stored."
+  caption="Request handling in the API server: authentication, authorization, admission control"
+  source="Kubernetes documentation: Controlling Access to the Kubernetes API"
+  sourceUrl="https://kubernetes.io/docs/concepts/security/controlling-access/"
+/>
+
+Read the diagram from left to right:
+
+1. **Authentication** checks the credential in the request and finds the username and the groups. If no authenticator accepts the request, the API server answers with HTTP `401`.
+2. **Authorization** checks if this user may do this action on this resource. If not, the answer is HTTP `403`. [RBAC](/learn/kubernetes/security/rbac) is the usual authorizer.
+3. **Admission control** can change or reject requests that create, change, or delete objects. See [Admission control](/learn/kubernetes/security/admission-control).
+
+After these steps the API server validates the object and writes it to etcd.
+
+The status code tells you where to look. `401 Unauthorized` means the API server does not know who you are: check the certificate or the token. `403 Forbidden` means it knows you, but you do not have the permission: check the Roles and bindings.
+
+## Users and ServiceAccounts
+
+Kubernetes has two kinds of identity.
+
+| | Normal user | ServiceAccount |
+| --- | --- | --- |
+| Used by | People and tools outside the cluster | Pods and automation |
+| Stored in the API | No. There is no `User` object | Yes, a namespaced `ServiceAccount` object |
+| Created with | A certificate or an identity provider outside the cluster | `kubectl create serviceaccount` |
+| Username | Read from the credential, for example `jane` | `system:serviceaccount:<namespace>:<name>` |
+
+There is no `kubectl create user` command. A normal user exists only as a name inside a credential that the API server trusts. The API server reads the username and the groups from the credential on every request, and adds the group `system:authenticated`. Groups matter because you can give permissions to a group instead of to each user.
+
+[Service accounts](/learn/kubernetes/security/service-accounts) covers the second kind of identity.
+
+## Authentication methods
+
+The API server can use several methods at the same time. The first authenticator that accepts the request sets the identity. A cluster usually has ServiceAccount tokens for Pods and at least one other method for people.
+
+| Method | Credential | Typical use |
+| --- | --- | --- |
+| X.509 client certificate | Certificate signed by a CA that the API server trusts | Administrators, control plane components, kubelets |
+| ServiceAccount token | JWT signed by the API server | Pods |
+| OIDC (JWT authenticator) | ID token from an external identity provider | People, with single sign-on |
+| Bootstrap token | Token stored as a Secret in `kube-system` | Nodes that join with `kubeadm join` |
+| Authenticating proxy | Request headers such as `X-Remote-User` | A trusted proxy in front of the API server |
+
+Two more methods exist: a static token file (`--token-auth-file`) and webhook token authentication, where the API server asks an external service to check a token.
+
+### X.509 client certificates
+
+The `kube-apiserver` flag `--client-ca-file` names a CA certificate. The API server accepts every client certificate that this CA signed. It reads the identity from the certificate subject:
+
+- The common name (`CN`) is the username.
+- Each organization (`O`) is a group.
+
+A certificate with the subject `CN=jane, O=dev, O=qa` belongs to the user `jane` in the groups `dev` and `qa`.
+
+kubeadm uses this method for its own files. The certificate in `/etc/kubernetes/admin.conf` has the subject `O=kubeadm:cluster-admins, CN=kubernetes-admin`. You can read the subject of the certificate in your kubeconfig:
+
+```bash
+kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d | openssl x509 -noout -subject -enddate
+```
+
+<Callout type="warning" title="Certificates cannot be revoked">
+Kubernetes does not support certificate revocation. A client certificate works until it expires. Ask for a short lifetime, and delete the RoleBindings of a user who must lose access. Do not put users in the group `system:masters`: it has full access and skips RBAC.
+</Callout>
+
+### Tokens
+
+A client sends a token in the header `Authorization: Bearer <token>`. Three methods use tokens:
+
+- **ServiceAccount tokens.** The API server signs them and checks its own signature. The username is `system:serviceaccount:<namespace>:<name>`, and the groups are `system:serviceaccounts` and `system:serviceaccounts:<namespace>`.
+- **Bootstrap tokens.** `kubeadm join` uses them. The user is `system:bootstrap:<token-id>` in the group `system:bootstrappers`. kubeadm gives this group only the permissions that a joining node needs. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+- **OIDC tokens.** The user logs in at an identity provider and gets an ID token. The API server checks the signature with the public keys of the provider and reads the username and the groups from the token claims. `kubectl` usually gets the token from a credential plugin, a helper program that the `users` entry of the kubeconfig names.
+
+You configure OIDC with the `--oidc-*` flags or with a file passed to `--authentication-config`. The file is called structured authentication configuration and is stable since Kubernetes v1.34. It supports several providers, and the API server reloads it when it changes. You cannot use the file and the `--oidc-*` flags together.
+
+```yaml title="authentication-config.yaml"
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+- issuer:
+    url: https://idp.example.com
+    audiences:
+    - kubernetes
+  claimMappings:
+    username:
+      claim: email
+      prefix: "oidc:"
+```
+
+### Authenticating proxy
+
+With the `--requestheader-*` flags, the API server trusts a proxy that proves its own identity with a client certificate. The proxy authenticates the user and sends the result in headers, for example `X-Remote-User` and `X-Remote-Group`. kubeadm sets these flags with the front-proxy CA.
+
+### Anonymous requests
+
+A request that no authenticator accepts and no authenticator rejects becomes an anonymous request. It gets the username `system:anonymous` and the group `system:unauthenticated`. Anonymous access is on by default when the authorization mode is not `AlwaysAllow`. The default RBAC rules give this group read access only to a few public endpoints, such as the health checks and `/version`.
+
+An error that names `system:anonymous` means your client sent no credential at all. You can turn anonymous access off with `--anonymous-auth=false`, or limit it to chosen paths with the `anonymous` field of the `AuthenticationConfiguration` file.
+
+## Create a user with a client certificate
+
+The CertificateSigningRequest (CSR) API lets you get a client certificate without access to the CA private key. The user creates a key, an administrator approves the request, and the signer in `kube-controller-manager` signs the certificate with the cluster CA.
+
+```mermaid Issuing a client certificate with the CertificateSigningRequest API
+sequenceDiagram
+    actor User as User alex
+    actor Admin as Cluster admin
+    participant API as kube-apiserver
+    participant KCM as kube-controller-manager
+
+    User->>User: Create private key and CSR file
+    User->>Admin: Send alex.csr, keep alex.key
+    Admin->>API: Create CertificateSigningRequest object
+    Admin->>API: kubectl certificate approve alex
+    KCM->>API: Sign with the cluster CA, write status.certificate
+    Admin->>User: Send alex.crt
+    User->>API: Requests with the client certificate
+```
+
+The steps below create the user `alex` in the group `dev`.
+
+<Steps>
+
+### Create a private key and a certificate request
+
+```bash
+openssl genrsa -out alex.key 3072
+openssl req -new -key alex.key -out alex.csr -subj "/CN=alex/O=dev"
+```
+
+The private key stays with the user. The file `alex.csr` holds the public key and the subject.
+
+### Create the CertificateSigningRequest object
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: alex
+spec:
+  request: $(base64 < alex.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400  # one day
+  usages:
+  - client auth
+EOF
+```
+
+- `request` is the content of `alex.csr` in base64 on one line.
+- `signerName: kubernetes.io/kube-apiserver-client` asks for a certificate that the API server accepts from clients. This signer never approves a request by itself.
+- `usages` must contain `client auth`.
+- `expirationSeconds` is optional, and the smallest value is 600. Without it, the signer uses its own default, which is one year in `kube-controller-manager`.
+
+### Approve the request
+
+```bash
+kubectl get csr alex
+kubectl certificate approve alex
+```
+
+```text
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+alex   8s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+certificatesigningrequest.certificates.k8s.io/alex approved
+```
+
+`kubectl certificate deny alex` rejects a request.
+
+### Save the signed certificate
+
+```bash
+kubectl get csr alex -o jsonpath='{.status.certificate}' | base64 -d > alex.crt
+openssl x509 -in alex.crt -noout -subject -enddate
+```
+
+### Add the user and a context to the kubeconfig
+
+```bash
+kubectl config set-credentials alex --client-key=alex.key --client-certificate=alex.crt --embed-certs=true
+kubectl config set-context alex --cluster=kubernetes --user=alex --namespace=dev
+```
+
+Replace `kubernetes` with the cluster name that `kubectl config get-clusters` prints. [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) explains these commands.
+
+</Steps>
+
+## Check your identity and your permissions
+
+`kubectl auth whoami` asks the API server who you are after authentication:
+
+```bash
+kubectl --context alex auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    alex
+Groups      [dev system:authenticated]
+```
+
+`kubectl auth can-i` asks the authorizer if an action is allowed. It prints `yes` or `no`:
+
+```bash
+kubectl --context alex auth can-i list pods
+kubectl auth can-i list pods --namespace dev --as alex --as-group dev
+```
+
+The second command runs as the administrator and impersonates `alex`. The flag `--as` sets only the username, so add `--as-group` when the permission comes from a group.
+
+A new user has an identity but no permissions:
+
+```text
+Error from server (Forbidden): pods is forbidden: User "alex" cannot list resource "pods" in API group "" in the namespace "dev"
+```
+
+This `403` shows that authentication works. The next lesson, [RBAC](/learn/kubernetes/security/rbac), gives the user permissions.
+
+<Callout type="exam">
+For a task that asks for a new user, open the kubernetes.io task page "Issue a Certificate for a Kubernetes API Client Using A CertificateSigningRequest" and copy the manifest. The usual mistakes are a `request` value with line breaks, a wrong `signerName`, and a missing `kubectl certificate approve`. Check the result with `kubectl auth whoami` and `kubectl auth can-i`.
+</Callout>
+
+## Practice
+
+<Lab title="Create the user jane with a client certificate and a context">
+
+A new developer needs access to the cluster. At the end:
+
+- A private key `jane.key` and a signed certificate `jane.crt` exist for the user `jane` in the group `developers`.
+- The certificate comes from a CertificateSigningRequest object named `jane` and is valid for 7 days.
+- The kubeconfig has a user `jane` and a context `jane-dev` that uses the namespace `dev`.
+- `jane` can read Pods in the namespace `dev`, and cannot read Secrets there.
+
+<Solution>
+
+Create the key, the certificate request, and the CSR object. 7 days are 604800 seconds:
+
+```bash
+openssl genrsa -out jane.key 3072
+openssl req -new -key jane.key -out jane.csr -subj "/CN=jane/O=developers"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: $(base64 < jane.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 604800
+  usages:
+  - client auth
+EOF
+```
+
+Approve the request and save the certificate:
+
+```bash
+kubectl certificate approve jane
+kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d > jane.crt
+```
+
+Add the user and the context. The first command reads the cluster name of the current context:
+
+```bash
+CLUSTER=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+kubectl config set-credentials jane --client-key=jane.key --client-certificate=jane.crt --embed-certs=true
+kubectl config set-context jane-dev --cluster="$CLUSTER" --user=jane --namespace=dev
+```
+
+Give `jane` read access in `dev` with the default ClusterRole `view`, which does not include Secrets:
+
+```bash
+kubectl create namespace dev
+kubectl create rolebinding jane-view --clusterrole=view --user=jane --namespace=dev
+```
+
+Check the result:
+
+```bash
+kubectl --context jane-dev auth whoami
+kubectl --context jane-dev get pods
+kubectl --context jane-dev auth can-i get secrets
+```
+
+`auth whoami` shows the username `jane` and the group `developers`. `get pods` works and prints `No resources found in dev namespace.` when the namespace is empty. The last command prints `no`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Each API request passes authentication, authorization, and admission control. `401` is an authentication problem, `403` is an authorization problem.
+- Kubernetes has no `User` object. A user is the name in a trusted credential: `CN` is the username and `O` is a group in a client certificate.
+- The API server accepts client certificates, ServiceAccount tokens, OIDC tokens, bootstrap tokens, and headers from a trusted proxy. Requests without a credential become `system:anonymous`.
+- To create a user: key and CSR with `openssl`, a CertificateSigningRequest with the signer `kubernetes.io/kube-apiserver-client`, `kubectl certificate approve`, then `kubectl config set-credentials` and `set-context`.
+- `kubectl auth whoami` shows your identity, and `kubectl auth can-i` shows what you may do.
