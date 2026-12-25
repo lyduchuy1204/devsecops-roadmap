@@ -102,6 +102,11 @@ const badFiles = [
     'track "aws" is available but content/aws does not exist',
   ],
   [
+    "a track in the roadmap without a cover image",
+    (site) => site.remove("public/images/courses/demo.svg"),
+    'track "demo" needs a cover image: public/images/courses/demo.svg',
+  ],
+  [
     "a competency without lessons",
     (site) => site.editJson(EXAM, ({ domains }) => delete domains[0].competencies[0].lessons),
     'no lesson covers "Know the start"',
