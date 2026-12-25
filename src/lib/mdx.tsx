@@ -9,7 +9,6 @@ import remarkGfm from "remark-gfm"
 import { getMdxComponents } from "@/components/mdx"
 import type { LessonDiagrams } from "@/lib/diagram/load"
 import type { Locale } from "@/lib/i18n"
-import { remarkMermaid } from "@/lib/remark-mermaid"
 
 const prettyCodeOptions: PrettyCodeOptions = {
   theme: { light: "github-light", dark: "github-dark-dimmed" },
@@ -22,7 +21,7 @@ export async function renderMdx(source: string, locale: Locale, diagrams: Lesson
 
   const { default: Content } = await evaluate(source, {
     ...runtime,
-    remarkPlugins: [remarkGfm, remarkMermaid],
+    remarkPlugins: [remarkGfm],
     rehypePlugins: [rehypeSlug, [rehypePrettyCode, prettyCodeOptions]],
   })
 

@@ -6,7 +6,6 @@ import { Callout, type CalloutType } from "@/components/mdx/Callout"
 import { Pre } from "@/components/mdx/CodeBlock"
 import { Diagram } from "@/components/mdx/Diagram"
 import { Figure } from "@/components/mdx/Figure"
-import { Mermaid } from "@/components/mdx/Mermaid"
 import { Tab, Tabs } from "@/components/mdx/Tabs"
 import type { LessonDiagrams } from "@/lib/diagram/load"
 import { getDictionary } from "@/lib/dictionary"
@@ -25,8 +24,6 @@ type FigureProps = Omit<ComponentProps<typeof Figure>, "sourceLabel" | "zoomLabe
 type DiagramProps = {
   name: string
 }
-
-type MermaidProps = Pick<ComponentProps<typeof Mermaid>, "chart" | "caption">
 
 type BlockProps = {
   title?: string
@@ -120,17 +117,6 @@ export function getMdxComponents(locale: Locale, diagrams: LessonDiagrams) {
 
     Diagram({ name }: DiagramProps) {
       return <Diagram diagram={diagrams[name]} locale={locale} zoomLabels={zoomLabels} />
-    },
-
-    Mermaid(props: MermaidProps) {
-      return (
-        <Mermaid
-          {...props}
-          loadingLabel={labels.diagramLoading}
-          errorLabel={labels.diagramError}
-          zoomLabels={zoomLabels}
-        />
-      )
     },
 
     Steps({ children }: { children: ReactNode }) {
