@@ -22,6 +22,14 @@ Typical workloads are databases (PostgreSQL, MySQL), etcd, Kafka, and ZooKeeper.
 | DNS name for one Pod | No | Yes, through a headless Service |
 | Create and scale | All Pods at the same time | One Pod at a time, in order |
 
+Three storage words appear many times in this lesson:
+
+- A **PersistentVolume** (PV) is a piece of storage outside the Pod, so the data stays when the Pod is deleted.
+- A **PersistentVolumeClaim** (PVC) is a request for a PV: how much space, and how it is mounted. A Pod mounts a PVC like a volume. The access mode `ReadWriteOnce` means that only one node at a time can mount the volume.
+- A **StorageClass** tells the cluster how to create a PV for a new PVC. This is called dynamic provisioning. `kubectl get storageclass` shows which class is the default.
+
+The module Storage explains them in [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims) and [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+
 ## How it works
 
 <Diagram name="stable-identity" />
@@ -30,11 +38,15 @@ The identity of a StatefulSet Pod has three parts:
 
 - **Ordinal index**. With N replicas, the Pods get the numbers 0 to N-1. The Pod name is `<statefulset name>-<ordinal>`. The controller also adds the labels `apps.kubernetes.io/pod-index` and `statefulset.kubernetes.io/pod-name` to each Pod.
 - **Network identity**. The hostname of the Pod is the Pod name. A headless Service gives each Pod its own DNS record.
-- **Storage**. For each entry in `volumeClaimTemplates`, the controller creates one PersistentVolumeClaim (PVC) for each Pod. The PVC name is `<template name>-<pod name>`.
+- **Storage**. For each entry in `volumeClaimTemplates`, the controller creates one PVC for each Pod. The PVC name is `<template name>-<pod name>`.
 
 When `web-1` is deleted, the controller creates a new Pod with the same name `web-1`. The new Pod mounts the same PVC `www-web-1`, so it sees the same data.
 
-A failed node is different. The Pod on it stays in `Terminating`, and the controller does not create a new `web-1`, because two Pods with the same identity could damage the data. The new Pod comes when the node is back, when you delete the Node object, or when you delete the Pod with `--grace-period=0 --force`. Force the deletion only when you are sure that the old node is off. See [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
+A failed node is different. The Pod on it stays in `Terminating`, and the controller does not create a new `web-1`, because two Pods with the same identity could damage the data. The new Pod comes in one of these cases:
+
+- The node is back.
+- You delete the Node object.
+- You delete the Pod with `--grace-period=0 --force`. Do this only when you are sure that the old node is off. See [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
 
 ## Manifest
 
@@ -96,7 +108,7 @@ The important fields:
 - `serviceName` is the name of the headless Service that gives the Pods their DNS names.
 - `selector` must match the labels in `template.metadata.labels`, as in a Deployment.
 - `volumeClaimTemplates` is a list of PVC templates. The `name` of a template (`www`) is the volume name that you use in `volumeMounts`. Do not add a `volumes` entry for it.
-- The template has no `storageClassName`, so the PVCs use the default StorageClass. The cluster must provision the volumes dynamically, or an administrator must create matching PersistentVolumes first. See [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims) and [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+- The template has no `storageClassName`, so the PVCs use the default StorageClass. Without a default StorageClass, an administrator must create matching PersistentVolumes first.
 
 Create the objects and watch the Pods start:
 
@@ -129,7 +141,7 @@ persistentvolumeclaim/www-web-2
 ```
 
 <Callout type="exam">
-`kubectl create` has no generator for a StatefulSet. Copy the example from the StatefulSet page of the Kubernetes documentation, or generate a Deployment with `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` and change it: set `kind: StatefulSet`, add `serviceName`, remove `strategy`. Always check that the headless Service exists and that its name is the same as `serviceName`.
+`kubectl create` has no generator for a StatefulSet. Copy the example from the StatefulSet page of the Kubernetes documentation, or generate a Deployment with `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` and change it: set `kind: StatefulSet`, add `serviceName`, remove `strategy`. Always check that the headless Service exists and that its name is the same as `serviceName`. The fastest way to create it is `kubectl create service clusterip web --clusterip=None --tcp=80`. This Service has the selector `app=web`.
 </Callout>
 
 ## Stable DNS names
@@ -147,8 +159,6 @@ Test a name from a temporary Pod:
 ```bash
 kubectl run dns-test --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-0.web.default.svc.cluster.local
 ```
-
-kubectl also prints messages about the terminal session, and the output can appear two times. You can ignore this.
 
 A lookup of the Service name `web.default.svc.cluster.local` returns the IP addresses of all ready Pods. The IP address of a Pod changes when the Pod is created again, but its DNS name does not. Clients must use the names, not the IP addresses. The lesson [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) explains these records.
 
@@ -254,7 +264,7 @@ A StatefulSet gives stable names, storage, and order. It knows nothing about the
 
 <Lab title="Run a 3-replica StatefulSet and check that data survives">
 
-The cluster needs a default StorageClass. kind and minikube have one. Work in the namespace `demo`.
+The cluster needs a default StorageClass. Check it with `kubectl get storageclass`. kind and minikube have one. Work in the namespace `demo`.
 
 1. Create a headless Service `web` and a StatefulSet `web` with 3 replicas of `nginx:1.30`. Each Pod has its own 1Gi volume mounted at `/usr/share/nginx/html`.
 2. In each Pod, write the hostname of the Pod to `/usr/share/nginx/html/index.html`.
