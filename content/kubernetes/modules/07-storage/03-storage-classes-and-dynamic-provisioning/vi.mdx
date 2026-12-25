@@ -12,13 +12,13 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: fast
-provisioner: hostpath.csi.k8s.io
+provisioner: rancher.io/local-path
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 ```
 
-StorageClass là object ở phạm vi cluster. Tên của nó là giá trị người dùng ghi vào `storageClassName`.
+StorageClass là object ở phạm vi cluster. Tên của nó là giá trị người dùng ghi vào `storageClassName`. Class này dùng provisioner của cluster kind. Lệnh `kubectl get storageclass` cho biết provisioner của cluster bạn.
 
 | Field | Ý nghĩa | Mặc định |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Kubelet trên node yêu cầu phần node của driver mount volume vào Pod.
 
 </Steps>
 
-PV được tạo ra có tên dạng `pvc-<uid of the claim>`. Với policy mặc định `Delete`, xóa claim sẽ xóa cả PV lẫn volume thật.
+PV được tạo ra có tên dạng `pvc-<uid của claim>`. Với policy mặc định `Delete`, xóa claim sẽ xóa cả PV lẫn volume thật.
 
 ## Volume binding mode
 
@@ -105,8 +105,8 @@ Admission plugin `DefaultStorageClass` của API server ghi tên class vào các
 
 ```bash
 kubectl get storageclass
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
-kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
 ```
 
 Nếu có hai class cùng được đánh dấu default, claim mới nhận class được tạo sau cùng. Chỉ nên giữ một default class.
@@ -147,7 +147,64 @@ kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"
 kubectl get pvc data -n demo -w
 ```
 
-CSI resizer mở rộng volume. Nếu file system cũng cần mở rộng, kubelet làm việc đó trong lúc có Pod dùng claim, và condition `FileSystemResizePending` cho thấy quá trình đang chờ. Khi `CAPACITY` hiện kích thước mới thì việc mở rộng đã xong. Claim không bao giờ thu nhỏ được. API từ chối kích thước nhỏ hơn với lỗi `field can not be less than status.capacity`. Đừng sửa trực tiếp kích thước trên PV, vì khi đó Kubernetes bỏ qua bước resize thật.
+Việc mở rộng gồm hai bước. Driver mở rộng volume, sau đó kubelet mở rộng file system trong lúc có Pod dùng claim. Khi bước thứ hai còn chờ, claim có condition `FileSystemResizePending`.
+
+- Khi `CAPACITY` hiện kích thước mới, việc mở rộng đã xong.
+- Claim không bao giờ thu nhỏ được. API server từ chối kích thước nhỏ hơn với lỗi `field can not be less than status.capacity`.
+- Đừng sửa kích thước trên PV. Khi đó Kubernetes bỏ qua bước resize thật.
+
+### Copy dữ liệu sang một claim lớn hơn
+
+Nếu class hoặc driver không hỗ trợ mở rộng, hãy tạo một claim lớn hơn rồi copy các file. Manifest sau tạo claim mới và một Pod mount cả hai claim:
+
+```yaml title="copy.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-v2
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: copy
+  namespace: demo
+spec:
+  restartPolicy: Never
+  containers:
+    - name: copy
+      image: busybox:1.36
+      command: ["sh", "-c", "cp -a /old/. /new/"]
+      volumeMounts:
+        - name: old
+          mountPath: /old
+        - name: new
+          mountPath: /new
+  volumes:
+    - name: old
+      persistentVolumeClaim:
+        claimName: data
+    - name: new
+      persistentVolumeClaim:
+        claimName: data-v2
+```
+
+- Claim mới không có `storageClassName` nên được gán default class. Hãy thêm field này nếu bạn cần class khác.
+- `cp -a` giữ nguyên owner và permission. Dấu chấm trong `/old/.` nghĩa là nội dung của thư mục, gồm cả file ẩn.
+- Với `restartPolicy: Never`, Pod kết thúc sau khi copy xong.
+
+Toàn bộ việc chuyển dữ liệu gồm bốn bước, và lab bên dưới thực hiện các bước này:
+
+1. Scale Deployment về 0 để không file nào thay đổi trong lúc copy. Lệnh `kubectl wait --for=delete pod -l app=web` chờ tới khi các Pod của nó biến mất.
+2. Tạo claim và Pod, rồi chờ tới khi Pod ở trạng thái `Completed`.
+3. Đổi `claimName` trong Pod template của Deployment rồi scale lên lại.
+4. Kiểm tra các file trước khi xóa claim cũ. Với reclaim policy `Delete`, volume cũ biến mất cùng claim của nó.
 
 ## Snapshot
 
@@ -196,19 +253,20 @@ spec:
 
 ## VolumeAttributesClass
 
-StorageClass cố định từ lúc tạo. **VolumeAttributesClass** (`storage.k8s.io/v1`, GA từ v1.34) mô tả các thiết lập có thể đổi về sau, như IOPS hoặc throughput. Claim nêu tên một class như vậy trong `volumeAttributesClassName`, và bạn đổi được tên này trên claim đã bound. CSI driver phải hiện thực lời gọi `ModifyVolume`. Đó là lý do `kubectl get pvc` có cột `VOLUMEATTRIBUTESCLASS`, thường hiện `<unset>`.
+StorageClass cố định từ lúc tạo. **VolumeAttributesClass** (`storage.k8s.io/v1`, stable từ v1.34) mô tả các thiết lập có thể đổi về sau, như IOPS hoặc throughput. Claim nêu tên một class như vậy trong `volumeAttributesClassName`, và bạn đổi được tên này trên claim đã bound. CSI driver phải hiện thực lời gọi `ModifyVolume`. Đó là lý do `kubectl get pvc` có cột `VOLUMEATTRIBUTESCLASS`, thường hiện `<unset>`.
 
 ## Thực hành
 
 <Lab title="Tạo default StorageClass và mở rộng claim">
 
-Hãy dùng một cluster có CSI driver hỗ trợ mở rộng volume. Trên minikube, hãy bật addon `csi-hostpath-driver` như ở trên. Tên driver ở đó là `hostpath.csi.k8s.io`.
+Manifest `storageclass-fast.yaml` ở đầu bài dùng được ngay trên cluster kind. Trên minikube, hãy bật addon `csi-hostpath-driver` như ở trên và ghi `provisioner: hostpath.csi.k8s.io`.
 
-1. Tạo StorageClass `fast` dùng driver này, reclaim policy `Delete`, binding mode `WaitForFirstConsumer` và cho phép mở rộng volume.
+1. Tạo StorageClass `fast` dùng provisioner của cluster bạn, reclaim policy `Delete`, binding mode `WaitForFirstConsumer` và cho phép mở rộng volume.
 2. Đặt `fast` làm default StorageClass duy nhất.
 3. Trong namespace `demo`, tạo PVC `data` 1Gi (`ReadWriteOnce`) **không có** `storageClassName`. Kiểm tra rằng claim được gán class `fast` và vẫn ở `Pending`.
-4. Tạo Pod `app` (`nginx:1.29`) mount claim tại `/usr/share/nginx/html`. Kiểm tra rằng claim chuyển sang `Bound`.
-5. Mở rộng claim lên 2Gi.
+4. Tạo Deployment `web` (`nginx:1.29`, một replica) mount claim tại `/usr/share/nginx/html`. Kiểm tra rằng claim chuyển sang `Bound`, rồi ghi một file `index.html` vào volume.
+5. Tăng claim lên 2Gi. Trên minikube, `CAPACITY` chuyển thành 2Gi. Trên kind, nó vẫn là 1Gi vì provisioner không mở rộng được volume. Hãy tìm event cho biết điều đó.
+6. Tạo claim `data-v2` 2Gi, copy mọi file của `data` sang đó, và để Deployment `web` dùng claim mới.
 
 <Solution>
 
@@ -217,12 +275,12 @@ Tạo class và đổi default:
 ```bash
 kubectl apply -f storageclass-fast.yaml
 kubectl get storageclass
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
-kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
 kubectl get storageclass
 ```
 
-`storageclass-fast.yaml` là manifest ở đầu bài. Hãy chạy lệnh `patch` đầu tiên cho mọi class đang hiện `(default)`. Cuối cùng chỉ còn `fast` hiện `(default)`.
+Hãy chạy lệnh `annotate` đầu tiên cho mọi class đang hiện `(default)`. Cuối cùng chỉ còn `fast` hiện `(default)`.
 
 Tạo claim không có class:
 
@@ -247,36 +305,46 @@ kubectl get pvc data -n demo -o jsonpath='{.spec.storageClassName}{"\n"}'
 kubectl describe pvc data -n demo
 ```
 
-Class là `fast`. Claim đang `Pending` với event `WaitForFirstConsumer`. Bây giờ hãy tạo Pod:
+Class là `fast`. Claim đang `Pending` với event `WaitForFirstConsumer`. Bây giờ hãy tạo Deployment:
 
-```yaml title="app.yaml"
-apiVersion: v1
-kind: Pod
+```yaml title="web.yaml"
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: app
+  name: web
   namespace: demo
 spec:
-  containers:
-    - name: app
-      image: nginx:1.29
-      volumeMounts:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.29
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      volumes:
         - name: data
-          mountPath: /usr/share/nginx/html
-  volumes:
-    - name: data
-      persistentVolumeClaim:
-        claimName: data
+          persistentVolumeClaim:
+            claimName: data
 ```
 
 ```bash
-kubectl apply -f app.yaml
-kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
+kubectl apply -f web.yaml
+kubectl rollout status deployment web -n demo --timeout=120s
+kubectl exec -n demo deployment/web -- sh -c 'echo hello > /usr/share/nginx/html/index.html'
 kubectl get pvc,pv -n demo
 ```
 
 Sau khi Pod được schedule, claim chuyển sang `Bound` với một PV mới tên `pvc-...`.
 
-Mở rộng claim và theo dõi capacity. Khi `CAPACITY` hiện `2Gi`, nhấn `Ctrl+C` để dừng theo dõi:
+Mở rộng claim và theo dõi capacity. Nhấn `Ctrl+C` để dừng theo dõi khi `CAPACITY` hiện `2Gi`, hoặc sau vài giây nếu bạn dùng kind:
 
 ```bash
 kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
@@ -284,14 +352,41 @@ kubectl get pvc data -n demo -w
 kubectl describe pvc data -n demo
 ```
 
-Các event của claim cho thấy từng bước resize. Bạn cũng có thể thấy warning `VolumeResizeFailed` với nội dung `the object has been modified`. Hai component sửa claim cùng lúc, và resizer đã thử lại. Khi `CAPACITY` hiện `2Gi` thì việc resize đã thành công.
+Trên kind, mức xin đã là 2Gi nhưng không có thành phần nào mở rộng volume. Claim giữ event sau:
+
+```text
+Normal  ExternalExpanding  volume_expand  waiting for an external controller to expand this PVC
+```
+
+Trên minikube, các event của claim cho thấy từng bước resize. Bạn cũng có thể thấy warning `VolumeResizeFailed` với nội dung `the object has been modified`. Hai component sửa claim cùng lúc, và resizer đã thử lại. Khi `CAPACITY` hiện `2Gi` thì việc resize đã thành công.
+
+Bây giờ hãy chuyển các file sang một claim lớn hơn. `copy.yaml` là manifest trong phần copy dữ liệu ở trên:
+
+```bash
+kubectl scale deployment web -n demo --replicas=0
+kubectl wait -n demo --for=delete pod -l app=web --timeout=60s
+kubectl apply -f copy.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Succeeded pod/copy --timeout=120s
+```
+
+Đổi claim trong Deployment, start lại Deployment rồi đọc file:
+
+```bash
+kubectl patch deployment web -n demo -p '{"spec":{"template":{"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-v2"}}]}}}}'
+kubectl scale deployment web -n demo --replicas=1
+kubectl rollout status deployment web -n demo
+kubectl exec -n demo deployment/web -- cat /usr/share/nginx/html/index.html
+kubectl get pvc -n demo
+```
+
+Lệnh `exec` cuối in ra `hello`, lần này từ claim `data-v2`.
 
 Dọn dẹp và đặt lại class cũ làm default:
 
 ```bash
 kubectl delete namespace demo
 kubectl delete storageclass fast
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=true --overwrite
 ```
 
 </Solution>
@@ -307,5 +402,5 @@ kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclas
 - StorageClass nêu tên provisioner và các thiết lập của nó. Claim nêu tên class sẽ nhận một PV mới khi cần.
 - `WaitForFirstConsumer` tạo volume sau khi scheduler chọn node. Hãy dùng nó cho local storage và storage gắn với một zone, và đừng bao giờ kết hợp nó với `nodeName`.
 - Default class mang annotation `storageclass.kubernetes.io/is-default-class: "true"`. Chỉ nên giữ một default class.
-- Claim mở rộng được khi class có `allowVolumeExpansion: true` và driver hỗ trợ, nhưng không bao giờ thu nhỏ được.
+- Claim mở rộng được khi class có `allowVolumeExpansion: true` và driver hỗ trợ, nhưng không bao giờ thu nhỏ được. Nếu không mở rộng được, hãy copy các file sang một claim lớn hơn bằng một Pod mount cả hai claim.
 - Snapshot dùng CRD và snapshot controller do bản phân phối cung cấp. VolumeAttributesClass đổi thiết lập của volume sau khi tạo.
