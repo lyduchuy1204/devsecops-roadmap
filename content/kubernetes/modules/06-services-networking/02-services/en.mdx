@@ -1,0 +1,429 @@
+---
+title: Services
+description: Give a group of Pods one stable IP address and name, choose the right Service type, and see how kube-proxy sends traffic to the Pods.
+---
+
+Pods are replaced all the time, and each new Pod gets a new IP address. A Service gives a group of Pods one stable IP address and one DNS name. It spreads traffic across the Pods that are ready, so clients do not need to know which Pods exist.
+
+## How a Service finds its Pods
+
+<Figure
+  src="/images/kubernetes/official/basics-labels.svg"
+  alt="A Service with the selector app=A and the IP address 1.1.1.1. Arrows go from the Service to four Pods that have the label app: A: three Pods of a Deployment and one single Pod. A fifth Pod with the label app: B gets no arrow."
+  caption="A Service selects Pods by label"
+  source="Kubernetes documentation: Using a Service to Expose Your App"
+  sourceUrl="https://kubernetes.io/docs/tutorials/kubernetes-basics/expose/expose-intro/"
+/>
+
+Read the diagram from the Service in the middle:
+
+- The Service has a **selector**, here `app=A`. Every Pod in the same namespace that has this label is a backend of the Service. It does not matter which Deployment created the Pod.
+- The Pod with the label `app: B` does not match, so it gets no traffic.
+- The Service keeps its IP address (`1.1.1.1` in the diagram) while the Pods behind it change.
+
+## A Service manifest
+
+```yaml title="web.yaml" {29-36}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.29
+          ports:
+            - name: http
+              containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: demo
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: http
+```
+
+- `type` is `ClusterIP` when you leave it out.
+- `selector` is a list of labels. A Pod must have all of them.
+- `port` is the port of the Service. Clients connect to it.
+- `targetPort` is the port of the container. It is a number or the name of a container port, here `http`. When you leave it out, it has the same value as `port`.
+- `protocol` is `TCP` when you leave it out. `UDP` and `SCTP` are also possible.
+
+A Service can list several ports. Then every port needs a `name`.
+
+The three port fields are easy to mix up:
+
+```mermaid The port fields of a Service
+flowchart LR
+    ext["Client outside<br/>the cluster"] -- "node IP and nodePort<br/>192.168.1.11:30080" --> node["Any node"]
+    cli["Client Pod"] -- "ClusterIP and port<br/>10.96.12.34:8080" --> svc["Service web"]
+    node --> svc
+    svc -- "Pod IP and targetPort<br/>10.244.1.5:80" --> p1["Pod web (1)"]
+    svc --> p2["Pod web (2)"]
+```
+
+| Field | Where it is open | Who uses it |
+| --- | --- | --- |
+| `port` | On the ClusterIP of the Service | Clients inside the cluster |
+| `targetPort` | On each Pod | The Service, to reach the container |
+| `nodePort` | On every node (types `NodePort` and `LoadBalancer` only) | Clients outside the cluster |
+
+## Selectors and EndpointSlices
+
+A controller in the control plane watches the Pods that match the selector. It writes their IP addresses into **EndpointSlice** objects (API `discovery.k8s.io/v1`). `kube-proxy` and CoreDNS read these objects, not the Pods.
+
+```bash
+kubectl get endpointslices -n demo -l kubernetes.io/service-name=web
+```
+
+```text
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
+web-7x2kq   IPv4          80      10.244.1.5,10.244.2.7,10.244.2.8   1m
+```
+
+Three facts help you when a Service does not work:
+
+- When the `ENDPOINTS` column shows no addresses, no Pod matches the selector.
+- Only Pods that are ready receive traffic. A Pod that fails its readiness probe stays in the list but is marked as not ready. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks).
+- The older Endpoints API (`kubectl get endpoints`) is deprecated since Kubernetes v1.33. It still works and prints a warning. Use EndpointSlices.
+
+## Service types
+
+| Type | What you get | Use it for |
+| --- | --- | --- |
+| `ClusterIP` (default) | A virtual IP address from the Service CIDR, reachable only inside the cluster | Traffic between workloads in the cluster |
+| `NodePort` | A ClusterIP, and the same port on every node, from the range 30000-32767 | Simple access from outside, tests, your own load balancer in front |
+| `LoadBalancer` | A NodePort, and an external load balancer with its own address | Public access on a cloud provider |
+| `ExternalName` | A DNS `CNAME` record that points to `externalName`. No proxying, no selector. | A cluster-internal name for an external host |
+
+The first three types build on each other: a `LoadBalancer` Service is also a `NodePort` Service, and a `NodePort` Service is also a `ClusterIP` Service.
+
+### NodePort
+
+```yaml title="web-nodeport.yaml" {7,14}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-nodeport
+  namespace: demo
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30080
+```
+
+Leave `nodePort` out and the control plane picks a free port from the range. The range is set by the `kube-apiserver` flag `--service-node-port-range`. Every node accepts traffic on this port, also nodes that run no Pod of the Service.
+
+### LoadBalancer
+
+With `type: LoadBalancer`, the cloud provider creates a load balancer and writes its address to `.status.loadBalancer` of the Service. Kubernetes has no load balancer of its own. On a cluster with no load balancer implementation, the `EXTERNAL-IP` column stays `<pending>`, and the Service still works as a NodePort Service.
+
+### Headless and ExternalName
+
+```yaml title="special-services.yaml" {7,20-21}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-headless
+  namespace: demo
+spec:
+  clusterIP: None
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-db
+  namespace: demo
+spec:
+  type: ExternalName
+  externalName: db.example.com
+```
+
+A **headless** Service has `clusterIP: None`. It gets no virtual IP and `kube-proxy` ignores it. DNS returns the IP addresses of the ready Pods, and the client picks one. StatefulSets use a headless Service to give each Pod its own DNS name. See [StatefulSets](/learn/kubernetes/workloads/statefulsets) and [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns).
+
+An **ExternalName** Service works only through DNS. A lookup of `billing-db.demo.svc.cluster.local` returns a `CNAME` record for `db.example.com`. HTTP and TLS clients can have problems, because the host name they use differs from the name the server expects.
+
+## Create Services with kubectl
+
+`kubectl expose` copies the selector from an existing object:
+
+```bash
+kubectl expose deployment web -n demo --name=web --port=8080 --target-port=80
+kubectl expose deployment web -n demo --name=web-nodeport --type=NodePort --port=8080 --target-port=80
+kubectl expose pod db -n demo --port=5432
+```
+
+`kubectl create service` is the other way. It creates a Service without looking at any workload:
+
+```bash
+kubectl create service clusterip web --tcp=8080:80 -n demo
+kubectl create service nodeport web-nodeport --tcp=8080:80 --node-port=30080 -n demo
+kubectl create service externalname billing-db --external-name db.example.com -n demo
+```
+
+<Callout type="warning" title="The selector of kubectl create service">
+`kubectl create service` always sets the selector to `app=<name of the Service>`. The Service `web-nodeport` in the example above selects Pods with the label `app=web-nodeport`, so it has no endpoints. Change the selector with `kubectl set selector service web-nodeport app=web -n demo`, or use `kubectl expose`.
+</Callout>
+
+`kubectl expose` has no flag for the node port. To choose it, add `--dry-run=client -o yaml`, write the output to a file, add `nodePort`, and apply the file.
+
+Check the result and test it from a temporary Pod:
+
+```bash
+kubectl get service,endpointslices -n demo -o wide
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web:8080
+```
+
+## How the virtual IP works
+
+<Figure
+  src="/images/kubernetes/official/services-iptables-overview.svg"
+  alt="kube-proxy on a node watches the API server and configures the IP address for the Service on that node. A client Pod on the node sends traffic to the IP address for the Service, and the traffic goes to one of three backend Pods with the label app=MyApp and port 9376."
+  caption="Virtual IP mechanism for Services, using iptables mode"
+  source="Kubernetes documentation: Virtual IPs and Service Proxies"
+  sourceUrl="https://kubernetes.io/docs/reference/networking/virtual-ips/"
+/>
+
+A ClusterIP is not the address of any machine or interface. `kube-proxy` makes it work:
+
+1. `kube-proxy` runs on every node and watches Services and EndpointSlices through the API server.
+2. For each Service it writes packet rules into the Linux kernel of its node.
+3. When a client Pod sends a packet to the ClusterIP and port, the rules pick one backend and rewrite the destination to that Pod IP and `targetPort`.
+
+The kernel forwards the packets. `kube-proxy` only keeps the rules up to date. Because the ClusterIP is virtual, test a Service with a request to its port, not with `ping`.
+
+`kube-proxy` has several modes. This is the state in Kubernetes v1.38:
+
+| Mode | State | Notes |
+| --- | --- | --- |
+| `iptables` | Default on Linux | Picks a backend at random. |
+| `nftables` | Stable since v1.33 | Needs Linux kernel 5.13 or later. It applies changes faster than `iptables` mode in large clusters. A future release will make it the default. |
+| `ipvs` | Deprecated since v1.35 | Disabled by default from v1.40, removed in v1.43. Use `nftables` in its place. |
+| `kernelspace` | Windows nodes only | The only mode on Windows. |
+
+Find the mode of a kubeadm cluster in the `kube-proxy` ConfigMap. An empty value means the default. On a node you can also ask `kube-proxy` itself:
+
+```bash
+kubectl -n kube-system get configmap kube-proxy -o yaml | grep "mode:"
+curl http://localhost:10249/proxyMode
+```
+
+Some network plugins, for example Cilium, can replace `kube-proxy` with their own Service implementation.
+
+## Traffic options
+
+| Field | Values | Effect |
+| --- | --- | --- |
+| `sessionAffinity` | `None` (default), `ClientIP` | `ClientIP` sends all connections from one client IP address to the same Pod. The timeout is 10800 seconds (3 hours) by default. |
+| `externalTrafficPolicy` | `Cluster` (default), `Local` | For traffic from outside. With `Cluster`, a node can forward to a Pod on another node and replaces the client IP with its own. With `Local`, a node sends traffic only to Pods on itself and keeps the client IP. A node with no local Pod drops the traffic. |
+| `internalTrafficPolicy` | `Cluster` (default), `Local` | For traffic from inside the cluster. `Local` uses only Pods on the same node as the client. |
+
+## Services without selectors
+
+A Service with no selector gets no EndpointSlices from the control plane. You create them yourself. This gives an external system, such as a database on a VM, a normal Service name and IP address in the cluster. The example also shows a Service with two ports.
+
+```yaml title="external-db.yaml" {20-22}
+apiVersion: v1
+kind: Service
+metadata:
+  name: external-db
+  namespace: demo
+spec:
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+    - name: metrics
+      port: 9187
+      targetPort: 9187
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: external-db-1
+  namespace: demo
+  labels:
+    kubernetes.io/service-name: external-db
+    endpointslice.kubernetes.io/managed-by: cluster-admins
+addressType: IPv4
+ports:
+  - name: postgres
+    protocol: TCP
+    port: 5432
+  - name: metrics
+    protocol: TCP
+    port: 9187
+endpoints:
+  - addresses:
+      - "192.168.50.10"
+```
+
+The label `kubernetes.io/service-name` links the EndpointSlice to the Service. The port names in both objects must match. An endpoint address cannot be a loopback address, a link-local address, or the ClusterIP of another Service.
+
+<Callout type="exam">
+In CKA and CKAD, `kubectl expose` is the fastest way to create a Service, because it copies the selector and you cannot mistype it. After every Service task, run `kubectl get endpointslices -l kubernetes.io/service-name=<name>`. An empty list means the selector or the Pods are wrong. Then send one request from a temporary Pod.
+</Callout>
+
+## Practice
+
+<Lab title="Expose a Deployment three ways and fix a selector mismatch">
+
+1. Create the namespace `svc-lab` and a Deployment `web` with 3 replicas of `nginx:1.29`.
+2. Create a ClusterIP Service `web` that listens on port 8080 and sends traffic to port 80 of the Pods.
+3. Create a NodePort Service `web-np` on port 80 that uses node port 30080.
+4. Create a headless Service `web-headless` on port 80.
+5. Apply the manifest below. The Service `web-broken` does not answer. Find the reason and fix the Service. Do not change the Deployment.
+
+```yaml title="web-broken.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-broken
+  namespace: svc-lab
+spec:
+  selector:
+    app: webb
+  ports:
+    - port: 80
+      targetPort: 80
+```
+
+<Solution>
+
+Create the Deployment and the ClusterIP Service:
+
+```bash
+kubectl create namespace svc-lab
+kubectl create deployment web -n svc-lab --image=nginx:1.29 --replicas=3 --port=80
+kubectl expose deployment web -n svc-lab --name=web --port=8080 --target-port=80
+```
+
+For the NodePort Service, generate the manifest:
+
+```bash
+kubectl expose deployment web -n svc-lab --name=web-np --type=NodePort --port=80 --dry-run=client -o yaml > web-np.yaml
+```
+
+Edit the file: add `nodePort: 30080` to the port and remove the fields you do not need. Then apply it.
+
+```yaml title="web-np.yaml" {15}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-np
+  namespace: svc-lab
+  labels:
+    app: web
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30080
+      protocol: TCP
+```
+
+```bash
+kubectl apply -f web-np.yaml
+```
+
+Create the headless Service:
+
+```bash
+kubectl expose deployment web -n svc-lab --name=web-headless --cluster-ip=None --port=80
+```
+
+Check the three Services. Each one has three endpoints:
+
+```bash
+kubectl get service,endpointslices -n svc-lab
+```
+
+Test them from a temporary Pod. The headless name returns three Pod IP addresses:
+
+```bash
+kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- sh
+```
+
+```bash
+wget -qO- -T 5 http://web:8080 | head -n 4
+nslookup web-headless.svc-lab.svc.cluster.local
+exit
+```
+
+Test the node port from a machine that can reach a node. Get a node address from `kubectl get nodes -o wide`:
+
+```bash
+curl http://192.168.1.11:30080
+```
+
+Now the broken Service. Apply it and look at its endpoints:
+
+```bash
+kubectl apply -f web-broken.yaml
+kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
+kubectl describe service web-broken -n svc-lab
+```
+
+The Service has no endpoints. Compare its selector with the labels of the Pods:
+
+```bash
+kubectl get service web-broken -n svc-lab -o wide
+kubectl get pods -n svc-lab --show-labels
+```
+
+The selector is `app=webb`, but the Pods have the label `app=web`. Fix the selector and check again:
+
+```bash
+kubectl set selector service web-broken app=web -n svc-lab
+kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
+```
+
+Clean up:
+
+```bash
+kubectl delete namespace svc-lab
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A Service gives the Pods that match its selector one stable virtual IP address and DNS name. The control plane lists the Pod addresses in EndpointSlices.
+- `port` is the Service port, `targetPort` is the container port, `nodePort` is the port on every node (30000-32767).
+- `ClusterIP` is internal, `NodePort` opens a port on every node, `LoadBalancer` adds an external load balancer, `ExternalName` is a DNS alias, and `clusterIP: None` makes a headless Service.
+- `kube-proxy` writes kernel rules that send traffic for the ClusterIP to a ready Pod. In v1.38 the default mode is `iptables`, `nftables` is stable, and `ipvs` is deprecated.
+- When a Service does not answer, check its EndpointSlices first. The [troubleshooting lesson](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking) has the full method.
