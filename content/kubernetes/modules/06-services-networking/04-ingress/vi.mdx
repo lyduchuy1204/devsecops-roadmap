@@ -3,7 +3,7 @@ title: Ingress
 description: Đưa traffic HTTP và HTTPS từ ngoài cluster tới các Service bằng Ingress rule, Ingress controller, IngressClass và TLS.
 ---
 
-Ingress cho các client HTTP và HTTPS ở ngoài cluster một điểm vào chung để tới nhiều Service. Nó định tuyến từng request theo host name và URL path, và có thể terminate TLS. Bài này nói về Ingress resource, controller làm cho nó hoạt động và cách debug cả hai.
+Ingress cho các client HTTP và HTTPS ở ngoài cluster một điểm vào chung để tới nhiều Service. Nó định tuyến từng request theo host name và URL path. Nó cũng có thể terminate TLS, tức là giải mã HTTPS ngay tại điểm vào này. Bài này nói về Ingress resource, controller làm cho nó hoạt động và cách debug cả hai.
 
 ## Ingress resource và Ingress controller
 
@@ -40,7 +40,17 @@ Kubernetes project tự duy trì Ingress controller cho load balancer của AWS 
 Nhiều tutorial cũ dùng controller cộng đồng `ingress-nginx` cùng các annotation `nginx.ingress.kubernetes.io/...`. Kubernetes project đã ngừng phát triển `ingress-nginx` vào tháng 3 năm 2026. Repository chỉ còn ở chế độ read-only, không có thêm bản phát hành, bản sửa lỗi hay bản vá bảo mật nào. Cluster đang chạy nó vẫn hoạt động, nhưng bạn đừng cài nó lên cluster mới. Project khuyến nghị chuyển sang Gateway API hoặc sang một Ingress controller khác. Để kiểm tra một cluster, hãy chạy `kubectl get pods --all-namespaces --selector app.kubernetes.io/name=ingress-nginx`.
 </Callout>
 
-Các ví dụ trong bài dùng Traefik, một controller đang được duy trì. Những controller khác cũng chạy được với chính các Ingress manifest này. Chỉ có tên class thay đổi. Cài Traefik bằng Helm (xem bài [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage)):
+Các ví dụ trong bài dùng Traefik, một controller đang được duy trì. Những controller khác cũng chạy được với chính các Ingress manifest này. Chỉ có tên class thay đổi.
+
+Bạn cài Traefik bằng **Helm**, một tool cài những gói manifest làm sẵn cho Kubernetes. Một gói như vậy gọi là *chart*. Nếu `helm version` in ra `command not found`, hãy cài tool này trước. Script dưới đây dùng cho Linux, macOS và WSL. Bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts) có các cách cài khác:
+
+```bash
+curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
+chmod 700 get_helm.sh
+./get_helm.sh
+```
+
+Sau đó cài Traefik. Lệnh đầu thêm repository chứa chart của Traefik. Trong lệnh cuối, chữ `traefik` đứng ngay sau `install` là tên bạn đặt cho bản cài, còn `traefik/traefik` là repository và chart:
 
 ```bash
 helm repo add traefik https://traefik.github.io/charts
@@ -273,6 +283,14 @@ shop   traefik   shop.example.com   203.0.113.10   80, 443   2m
 | `502` hoặc `503` | Sai tên hoặc port của Service, hoặc Service không có Pod nào đã ready | `kubectl describe service api -n demo`: dòng `Endpoints` chỉ liệt kê các Pod đã ready |
 | Sai certificate | Secret không tồn tại, sai type, nằm ở namespace khác, hoặc `tls.hosts` không khớp | `kubectl get secret shop-tls -n demo` |
 
+Để thử HTTPS, đổi header `Host` là chưa đủ, vì controller chọn certificate trước khi đọc header. Bạn sẽ chỉ thấy certificate mặc định của controller. Với `--resolve`, `curl` dùng IP address bạn đưa ra cho một host name và port:
+
+```bash
+curl -kv --resolve shop.example.com:443:203.0.113.10 https://shop.example.com/
+```
+
+`-k` chấp nhận self-signed certificate, còn `-v` in ra certificate mà controller gửi về.
+
 Log của controller cho biết vì sao nó bỏ qua một Ingress hoặc một Secret:
 
 ```bash
@@ -381,7 +399,7 @@ kubectl get ingress shop -n shop
 kubectl describe ingress shop -n shop
 ```
 
-Nếu Ingress đã có address, hãy gửi request tới address đó. `--resolve` buộc `curl` dùng IP address này cho host name, `-k` chấp nhận self-signed certificate, còn `-w '\n'` thêm một dấu xuống dòng sau mỗi câu trả lời:
+Nếu Ingress đã có address, hãy gửi request tới address đó. `-w '\n'` thêm một dấu xuống dòng sau mỗi câu trả lời:
 
 ```bash
 IP=$(kubectl get ingress shop -n shop -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
@@ -405,7 +423,7 @@ curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.c
 curl -w '\n' --resolve docs.example.com:8080:127.0.0.1 http://docs.example.com:8080/
 ```
 
-Dọn dẹp bằng `kubectl delete namespace shop`, rồi xóa hai file local `tls.key` và `tls.crt`.
+Dọn dẹp bằng `kubectl delete namespace shop`, rồi xóa hai file local `tls.key` và `tls.crt`. Traefik có thể ở lại trong cluster, nó không ảnh hưởng tới các bài sau. Muốn gỡ, hãy chạy `helm uninstall traefik -n traefik`.
 
 </Solution>
 

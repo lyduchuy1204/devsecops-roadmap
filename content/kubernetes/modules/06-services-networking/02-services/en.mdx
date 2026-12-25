@@ -101,9 +101,10 @@ NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
 web-7x2kq   IPv4          80      10.244.1.5,10.244.2.7,10.244.2.8   1m
 ```
 
-Three facts help you when a Service does not work:
+Four facts help you when a Service does not work:
 
 - When the `ENDPOINTS` column shows `<unset>`, no Pod matches the selector, or the matching Pods have no IP address yet.
+- When `ENDPOINTS` has addresses but a request ends with `Connection refused`, the `targetPort` is often wrong. The `PORTS` column shows the port that the Service sends traffic to. Compare it with the port that the container really listens on.
 - Only Pods that are ready receive traffic. A Pod that fails its readiness probe stays in the list but is marked as not ready. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks).
 - The older Endpoints API (`kubectl get endpoints`) is deprecated since Kubernetes v1.33. It still works and prints a warning. Use EndpointSlices.
 
@@ -183,7 +184,7 @@ kubectl expose deployment web -n demo --name=web --port=8080 --target-port=80
 kubectl expose deployment web -n demo --name=web-nodeport --type=NodePort --port=8080 --target-port=80
 ```
 
-`kubectl create service` is the other way. It creates a Service without looking at any workload. The first command frees the names again:
+`kubectl create service` is the other way. It creates a Service without looking at any workload. In `--tcp=8080:80`, the first number is the `port` of the Service and the second is the `targetPort`. The `delete` command at the top removes the old Services that still have these names:
 
 ```bash
 kubectl delete service web web-nodeport billing-db -n demo --ignore-not-found
@@ -204,6 +205,20 @@ Check the result and test it from a temporary Pod:
 kubectl get service,endpointslices -n demo -o wide
 kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web:8080
 ```
+
+### Change the type of an existing Service
+
+You do not need to create the Service again. Run `kubectl edit service web -n demo` and change `type`, or use one command:
+
+```bash
+kubectl patch service web -n demo -p '{"spec":{"type":"NodePort"}}'
+kubectl patch service web -n demo -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":30081}]}}'
+kubectl get service web -n demo
+```
+
+- The first command lets the control plane choose the node port. The second one sets the node port 30081.
+- The `port` in the second command must be the existing port of the Service. kubectl uses it to find the right item in the list.
+- The ClusterIP stays the same, so clients in the cluster notice nothing.
 
 ## How the virtual IP works
 
@@ -289,7 +304,7 @@ endpoints:
       - "192.168.50.10"
 ```
 
-The label `kubernetes.io/service-name` links the EndpointSlice to the Service. The port names in both objects must match. An endpoint address cannot be a loopback address, a link-local address, or the ClusterIP of another Service.
+The label `kubernetes.io/service-name` links the EndpointSlice to the Service. The label `endpointslice.kubernetes.io/managed-by` says who manages the EndpointSlice. Write your own name there and never the name of a controller. The port names in both objects must match. An endpoint address cannot be a loopback address, a link-local address, or the ClusterIP of another Service.
 
 Delete the namespace to remove the examples of this lesson. This also frees the node port 30080 for the lab:
 
@@ -303,13 +318,14 @@ In CKA and CKAD, `kubectl expose` is the fastest way to create a Service, becaus
 
 ## Practice
 
-<Lab title="Expose a Deployment three ways and fix a selector mismatch">
+<Lab title="Expose a Deployment, change a Service type, and repair a broken Service">
 
 1. Create the namespace `svc-lab` and a Deployment `web` with 3 replicas of `nginx:1.29`.
 2. Create a ClusterIP Service `web` that listens on port 8080 and sends traffic to port 80 of the Pods.
 3. Create a NodePort Service `web-np` on port 80 that uses node port 30080.
 4. Create a headless Service `web-headless` on port 80.
-5. Apply the manifest below. The Service `web-broken` does not answer. Find the reason and fix the Service. Do not change the Deployment.
+5. Change the existing Service `web` to the type NodePort with node port 30081. Its ClusterIP must stay the same.
+6. Apply the manifest below. The Service `web-broken` does not answer. Find every reason and fix the Service. Do not change the Deployment.
 
 ```yaml title="web-broken.yaml"
 apiVersion: v1
@@ -322,7 +338,7 @@ spec:
     app: webb
   ports:
     - port: 80
-      targetPort: 80
+      targetPort: 8080
 ```
 
 <Solution>
@@ -393,10 +409,22 @@ nslookup web-headless.svc-lab.svc.cluster.local
 exit
 ```
 
-Test the node port from a machine that can reach a node. Get a node address from `kubectl get nodes -o wide`:
+Test the node port. Take the `INTERNAL-IP` of any node:
 
 ```bash
-curl http://192.168.1.11:30080
+kubectl get nodes -o wide
+NODE_IP=192.168.1.11 # INTERNAL-IP of your node
+curl "http://$NODE_IP:30080"
+```
+
+With kind on Windows or macOS, your computer cannot reach the nodes. Send the request from inside a node: `docker exec kind-control-plane curl -s "http://$NODE_IP:30080"`.
+
+Change the Service `web` with one command. The ClusterIP is the same before and after:
+
+```bash
+kubectl get service web -n svc-lab
+kubectl patch service web -n svc-lab -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":30081}]}}'
+kubectl get service web -n svc-lab
 ```
 
 Now the broken Service. Apply it and look at its endpoints:
@@ -420,6 +448,25 @@ The selector is `app=webb`, but the Pods have the label `app=web`. Fix the selec
 kubectl set selector service web-broken app=web -n svc-lab
 kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
 ```
+
+Now the Service has three endpoints. Send a request:
+
+```bash
+kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web-broken
+```
+
+```text
+wget: can't connect to remote host (10.96.152.123): Connection refused
+```
+
+The `PORTS` column of the EndpointSlice shows `8080`, but nginx listens on port 80. Correct the `targetPort` and test again:
+
+```bash
+kubectl patch service web-broken -n svc-lab -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web-broken
+```
+
+The command prints the nginx welcome page. A Service can have more than one mistake, so always finish with a request.
 
 Clean up:
 

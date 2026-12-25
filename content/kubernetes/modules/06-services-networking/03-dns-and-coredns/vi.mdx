@@ -58,7 +58,7 @@ Field `dnsPolicy` của Pod quyết định kubelet ghi gì vào `/etc/resolv.co
 
 | `dnsPolicy` | Kết quả |
 | --- | --- |
-| `ClusterFirst` | Pod dùng DNS của cluster. Tên nằm ngoài cluster domain được chuyển tiếp tới server upstream. Đây là giá trị mặc định. |
+| `ClusterFirst` | Pod dùng DNS của cluster. Tên nằm ngoài cluster domain được chuyển tiếp tới server upstream, tức DNS server mà CoreDNS hỏi khi nó không tự trả lời được. Đây là giá trị mặc định. |
 | `Default` | Pod nhận cấu hình DNS của node. Pod không phân giải được tên Service. |
 | `ClusterFirstWithHostNet` | Dùng cho Pod có `hostNetwork: true` cần tên Service. Với `ClusterFirst`, Pod như vậy quay về hành vi của `Default`. |
 | `None` | Kubelet bỏ qua cấu hình của cluster. Bạn khai báo mọi thứ trong `dnsConfig`. |
@@ -105,7 +105,7 @@ Kubeadm cài CoreDNS dưới dạng addon trong namespace `kube-system`.
 
 Service và label giữ tên `kube-dns` của DNS addon cũ, nhờ vậy các tool có sẵn vẫn chạy được.
 
-Kubelet biết địa chỉ của DNS Service từ cấu hình của chính nó chứ không hỏi API. Hai field `clusterDNS` và `clusterDomain` trong `/var/lib/kubelet/config.yaml` phải khớp với ClusterIP của `kube-dns` và với cluster domain.
+Kubelet biết địa chỉ của DNS Service từ cấu hình của chính nó chứ không hỏi API. Hai field `clusterDNS` và `clusterDomain` trong `/var/lib/kubelet/config.yaml` phải khớp với ClusterIP của `kube-dns` và với cluster domain. Trong các lệnh sau, lệnh cuối đọc file này, nên bạn phải chạy nó trên một node:
 
 ```bash
 kubectl -n kube-system get deployment coredns
@@ -160,11 +160,20 @@ Block `.:53` xử lý mọi tên trên port 53. Mỗi dòng bên trong là một
 | `reload` | Nạp Corefile đã thay đổi mà không cần restart. Hãy chờ khoảng hai phút sau khi sửa ConfigMap. |
 | `loadbalance` | Đổi thứ tự các địa chỉ trong mỗi câu trả lời. |
 
+Các option:
+
+- `in-addr.arpa` và `ip6.arpa` là hai zone dùng cho reverse lookup, tức là tra tên từ một IP address.
+- `pods insecure` trả lời các tên của Pod như `10-244-1-5.demo.pod.cluster.local`. CoreDNS không kiểm tra Pod có tồn tại hay không.
+- `fallthrough` chuyển một reverse lookup sang plugin tiếp theo khi cluster không có câu trả lời.
+- `ttl 30` cho phép client giữ câu trả lời trong 30 giây.
+- `lameduck 5s` làm CoreDNS chờ thêm 5 giây trước khi dừng, để các query đang chạy vẫn nhận được câu trả lời.
+- Dấu chấm trong `forward .` nghĩa là mọi tên.
+
 ### Đổi server upstream hoặc thêm stub domain
 
 Có hai thay đổi thường gặp. Để gửi mọi tên bên ngoài tới một DNS server, hãy thay `/etc/resolv.conf` trong dòng `forward` bằng địa chỉ của server đó. Để gửi một domain tới DNS server riêng của nó (stub domain), hãy thêm một block thứ hai.
 
-```text title="Corefile with an upstream server and a stub domain" {13,19-23}
+```text title="Corefile có server upstream và stub domain" {13,19-23}
 .:53 {
     errors
     health {
@@ -201,6 +210,16 @@ kubectl -n kube-system rollout status deployment coredns
 <Callout type="warning" title="Corefile hỏng có thể làm mọi việc phân giải tên ngừng lại">
 Khi Corefile có lỗi cú pháp, các CoreDNS Pod đang chạy giữ cấu hình cũ và ghi lỗi vào log. CoreDNS Pod mới hoặc vừa restart thì không start được. Khi không còn CoreDNS Pod nào chạy, không Pod nào trong cluster phân giải được tên. Hãy đọc log sau mỗi lần thay đổi, và lưu một bản sao trước khi sửa: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. Sau `kubeadm upgrade apply`, hãy kiểm tra xem những thay đổi của bạn với CoreDNS có còn hay không.
 </Callout>
+
+### Thêm domain thứ hai cho Service
+
+Plugin `kubernetes` nhận nhiều domain trên cùng một dòng. Để tên Service cũng phân giải được dưới `k8s.example`, hãy viết domain mới sau `cluster.local`:
+
+```text
+kubernetes cluster.local k8s.example in-addr.arpa ip6.arpa {
+```
+
+Sửa ConfigMap rồi restart CoreDNS như ở trên. Khi đó `web.demo.svc.cluster.local` và `web.demo.svc.k8s.example` trả về cùng một ClusterIP. Tên ngắn không đổi, vì search list của Pod vẫn chỉ có `cluster.local`.
 
 ## Kiểm tra DNS từ một Pod
 
@@ -270,7 +289,7 @@ Với các task DNS trong CKA, hãy nhớ các tên: Deployment `coredns`, Servi
 
 <Lab title="Phân giải tên giữa các namespace và sửa CoreDNS">
 
-Dùng một cluster để luyện tập. Phần hai làm hỏng DNS của cả cluster.
+Dùng một cluster để luyện tập. Phần 2 làm hỏng DNS của cả cluster.
 
 Chuẩn bị bài lab:
 
@@ -292,6 +311,8 @@ kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster
 kubectl -n kube-system rollout restart deployment coredns
 kubectl -n kube-system rollout status deployment coredns
 ```
+
+**Phần 3.** Tên của mọi Service cũng phải phân giải được dưới domain `k8s.example`. Pod `client` phải nhận cùng một địa chỉ khi tra `api.team-a.svc.k8s.example` và `api.team-a.svc.cluster.local`.
 
 <Solution>
 
@@ -343,13 +364,37 @@ kubectl -n kube-system get configmap coredns -o yaml > /tmp/coredns-broken.yaml
 kubectl -n kube-system edit configmap coredns
 ```
 
-Restart CoreDNS và thử lại:
+Restart CoreDNS và thử lại. Nếu lần tra vẫn thất bại, một CoreDNS Pod cũ đã trả lời. Hãy chờ vài giây rồi chạy lại:
 
 ```bash
 kubectl -n kube-system rollout restart deployment coredns
 kubectl -n kube-system rollout status deployment coredns
 kubectl exec -n team-b client -- nslookup api.team-a
 ```
+
+**Phần 3.** Thêm `k8s.example` sau `cluster.local` trong dòng `kubernetes` của Corefile, restart CoreDNS rồi tra cả hai tên:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
+kubectl exec -n team-b client -- nslookup api.team-a.svc.k8s.example
+kubectl exec -n team-b client -- nslookup api.team-a.svc.cluster.local
+```
+
+Hai lần tra trả về cùng một ClusterIP:
+
+```text
+Server:    10.96.0.10
+Address 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local
+
+Name:      api.team-a.svc.k8s.example
+Address 1: 10.96.142.254 api.team-a.svc.cluster.local
+```
+
+Tên đứng sau địa chỉ là kết quả của một reverse lookup. Đó luôn là tên trong `cluster.local`, domain đầu tiên của dòng này.
+
+Domain thứ hai không ảnh hưởng tới các bài khác. Để gỡ nó, xóa `k8s.example` khỏi dòng này rồi restart CoreDNS lần nữa.
 
 Dọn dẹp:
 
