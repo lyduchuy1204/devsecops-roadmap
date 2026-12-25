@@ -205,8 +205,8 @@ kubectl -n kube-system rollout restart deployment coredns
 kubectl -n kube-system rollout status deployment coredns
 ```
 
-<Callout type="warning" title="A broken Corefile stops all name resolution">
-CoreDNS does not start with a syntax error in the Corefile. Then no Pod in the cluster can resolve a name. Save a copy before you edit: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. After `kubeadm upgrade apply`, check that your changes to CoreDNS are still there.
+<Callout type="warning" title="A broken Corefile can stop all name resolution">
+When the Corefile has a syntax error, the running CoreDNS Pods keep the old configuration and write an error to the log. A new or restarted CoreDNS Pod does not start. When no CoreDNS Pod is left, no Pod in the cluster can resolve a name. Read the logs after each change, and save a copy before you edit: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. After `kubeadm upgrade apply`, check that your changes to CoreDNS are still there.
 </Callout>
 
 ## Test DNS from a Pod
@@ -215,6 +215,7 @@ Start a test Pod and look up a name. The official DNS examples use the tag `busy
 
 ```bash
 kubectl run dnstest --image=busybox:1.28 --restart=Never --command -- sleep 3600
+kubectl wait --for=condition=Ready pod/dnstest --timeout=120s
 kubectl exec dnstest -- nslookup kubernetes.default
 kubectl exec dnstest -- cat /etc/resolv.conf
 ```
@@ -231,6 +232,7 @@ For `dig`, use the `dnsutils` Pod from the Kubernetes documentation. `dig` does 
 
 ```bash
 kubectl apply -f https://k8s.io/examples/admin/dns/dnsutils.yaml
+kubectl wait --for=condition=Ready pod/dnsutils --timeout=120s
 kubectl exec dnsutils -- dig +short web.demo.svc.cluster.local
 kubectl exec dnsutils -- dig +short SRV _http._tcp.web.demo.svc.cluster.local
 kubectl exec dnsutils -- dig +search +short web.demo
@@ -279,15 +281,17 @@ kubectl create namespace team-b
 kubectl create deployment api -n team-a --image=nginx:1.29 --port=80
 kubectl expose deployment api -n team-a --port=80
 kubectl run client -n team-b --image=busybox:1.28 --restart=Never --command -- sleep 3600
+kubectl wait -n team-b --for=condition=Ready pod/client --timeout=120s
 ```
 
 **Part 1.** From the Pod `client`, look up `api`, `api.team-a`, and `api.team-a.svc.cluster.local`. Explain which lookups work. Write the output of the last lookup to `/tmp/api-dns.txt`.
 
-**Part 2.** Run the two commands below. They put an error into the CoreDNS configuration. Then find out why `client` cannot resolve `api.team-a`, and fix it.
+**Part 2.** Run the commands below. They put an error into the CoreDNS configuration. Then find out why `client` cannot resolve `api.team-a`, and fix it.
 
 ```bash
 kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl replace -f -
 kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
 ```
 
 <Solution>
@@ -317,7 +321,7 @@ kubectl exec -n team-b client -- nslookup api.team-a.svc.cluster.local > /tmp/ap
 cat /tmp/api-dns.txt
 ```
 
-**Part 2.** After the two commands, the lookup fails. Follow the checklist:
+**Part 2.** After these commands, the lookup fails. Follow the checklist:
 
 ```bash
 kubectl exec -n team-b client -- nslookup api.team-a
@@ -352,6 +356,7 @@ Clean up:
 
 ```bash
 kubectl delete namespace team-a team-b
+kubectl delete pod dnstest dnsutils --ignore-not-found
 ```
 
 </Solution>
