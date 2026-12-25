@@ -67,9 +67,10 @@ The `SELECTOR` column of the Service must match the labels from step 1. The Endp
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
-| EndpointSlice has no addresses | The selector does not match the Pod labels, or no Pod is `Ready`. | `kubectl set selector`, or fix the labels. |
+| EndpointSlice has no addresses | The selector does not match the Pod labels, or the Pods have no IP yet. | `kubectl set selector`, or fix the labels. |
+| EndpointSlice has addresses, but `Endpoints` in `kubectl describe svc` is empty | The Pods are not `Ready`. The EndpointSlice keeps them with `ready: false`, and they get no traffic. | Go back to step 1. |
 | Addresses with a wrong port | `targetPort` is not the port of the container. | Set `targetPort` to the container port. |
-| `targetPort` is a name, no endpoints | No container port has this name. | Use the same name in the Pod and in the Service. |
+| EndpointSlice has addresses, but `PORTS` shows `<unset>` | `targetPort` is a name, and no container port has this name. | Use the same name in the Pod and in the Service. |
 | Service answers on another port | The client must call `port`. `targetPort` is only for the Pod side. | Use the Service `port` in the client. |
 
 The Service and its Pods must be in the same namespace. The lesson [Services](/learn/kubernetes/services-networking/services) explains `port`, `targetPort`, and `nodePort`.
@@ -155,7 +156,7 @@ kubectl get ingressclass
 kubectl -n shop describe ingress web
 ```
 
-- An empty `ADDRESS` means that no controller handles the Ingress. `ingressClassName` is missing or wrong, or no controller is installed.
+- An empty `ADDRESS` usually means that no controller handles the Ingress: `ingressClassName` is missing or wrong, or no controller is installed. It also stays empty while the Service of the controller has no external IP.
 - `Rules` lists each backend with its endpoints. An error there means a wrong Service name or port.
 - A `404` from the controller means that no rule matches the host or path. Test with the right header: `curl -H "Host: shop.example.com" http://<address>/`.
 
@@ -166,13 +167,13 @@ kubectl -n shop get gateway
 kubectl -n shop describe httproute web
 ```
 
-| Object | Condition | When it is `False` |
+| Object | Condition | When it is not `True` |
 | --- | --- | --- |
-| Gateway | `Accepted`, `Programmed` | The GatewayClass has no controller, or a listener is not valid. |
+| Gateway | `Accepted`, `Programmed` | `Unknown` with reason `Pending`: no controller handles the GatewayClass. `False`: for example a listener or an address is not valid. |
 | HTTPRoute | `Accepted` | The Gateway does not allow the Route, for example reason `NotAllowedByListeners`. |
 | HTTPRoute | `ResolvedRefs` | A backend is wrong: `BackendNotFound`, or `RefNotPermitted` for another namespace without a ReferenceGrant. |
 
-An HTTPRoute with no status at all has a wrong `parentRefs` entry. Details are in [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+An HTTPRoute with no status at all has a wrong `parentRefs` entry, or its Gateway has no controller. Details are in [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api).
 
 ## Practice
 
@@ -337,6 +338,12 @@ kubectl -n shop exec client -- wget -qO- -T 3 http://web
 
 The command prints the nginx welcome page.
 
+Clean up:
+
+```bash
+kubectl delete namespace shop
+```
+
 </Solution>
 
 </Lab>
@@ -348,7 +355,7 @@ Keep one test command ready: `kubectl run tmp --rm -it --restart=Never --image=b
 ## Summary
 
 - Check in one order: Pod `Ready`, Pod IP and port, selector and EndpointSlices, `targetPort`, ClusterIP, DNS, NetworkPolicy, kube-proxy and CNI, then Ingress or Gateway.
-- An EndpointSlice with no addresses means a selector mismatch or Pods that are not `Ready`.
+- An EndpointSlice with no addresses usually means a selector mismatch. Pods that are not `Ready` stay in it with `ready: false` and get no traffic.
 - If the ClusterIP works and the name does not, look at CoreDNS and at egress rules for port 53.
 - A timeout points to dropped packets, and `connection refused` points to a wrong port or missing endpoints.
 - For Ingress read `kubectl describe ingress`. For Gateway API read the `Accepted`, `Programmed`, and `ResolvedRefs` conditions.
