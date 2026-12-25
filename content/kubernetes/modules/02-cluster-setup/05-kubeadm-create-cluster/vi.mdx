@@ -1,9 +1,9 @@
 ---
 title: "kubeadm: Tạo cluster"
-description: Chạy kubeadm init trên cp1, cài network plugin Calico, join hai worker và kiểm tra cluster. Nắm từng phase của init và cách reset một node.
+description: Chạy kubeadm init trên cp1, cài network plugin Calico, join hai worker và kiểm tra cluster. Join một worker có version package khác và reset một node.
 ---
 
-Ba máy ở [bài trước](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) đã có containerd, kubeadm, kubelet và kubectl v1.38. Giờ `kubeadm init` biến `cp1` thành control plane node, một network plugin nối các Pod với nhau, và `kubeadm join` thêm `worker1` cùng `worker2` vào cluster.
+Ba máy ở [bài trước](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) đã có containerd, kubeadm, kubelet và kubectl v1.37. Giờ `kubeadm init` biến `cp1` thành control plane node, một network plugin nối các Pod với nhau, và `kubeadm join` thêm `worker1` cùng `worker2` vào cluster.
 
 ## Cách init và join hoạt động
 
@@ -14,16 +14,16 @@ Ba máy ở [bài trước](/learn/kubernetes/cluster-setup/kubeadm-prepare-node
 | Phase | Việc nó làm |
 | --- | --- |
 | `preflight` | Kiểm tra máy: CPU, memory, swap, port, `ip_forward`, container runtime. Gặp lỗi thì init dừng lại. |
-| `certs` | Tạo cluster CA, etcd CA, front-proxy CA, cặp key dùng để ký ServiceAccount token và certificate của từng component trong `/etc/kubernetes/pki`. |
+| `certs` | Tạo các certificate trong `/etc/kubernetes/pki`. Quan trọng nhất là cluster CA (certificate authority), CA này ký certificate của các component. etcd và API aggregation layer (front proxy) có CA riêng. |
 | `kubeconfig` | Ghi `admin.conf`, `super-admin.conf`, `kubelet.conf`, `controller-manager.conf` và `scheduler.conf` vào `/etc/kubernetes`. |
 | `etcd`, `control-plane` | Ghi các static Pod manifest vào `/etc/kubernetes/manifests`. |
 | `kubelet-start` | Ghi cấu hình kubelet và start kubelet, sau đó kubelet start các static Pod. |
 | `wait-control-plane` | Chờ tới khi kubelet, API server, controller manager và scheduler đều healthy. |
 | `upload-config` | Lưu `ClusterConfiguration` của kubeadm và cấu hình kubelet vào các ConfigMap trong `kube-system`. |
-| `upload-certs` | Upload các certificate dùng chung vào một Secret, chỉ chạy khi có `--upload-certs`. Dùng cho HA. |
-| `mark-control-plane` | Thêm label `node-role.kubernetes.io/control-plane` và taint `node-role.kubernetes.io/control-plane:NoSchedule`. |
-| `bootstrap-token` | Tạo token cho `kubeadm join` và các RBAC rule cho TLS bootstrap cùng việc tự động duyệt CSR. |
-| `kubelet-finalize` | Bật tính năng xoay vòng client certificate của kubelet. |
+| `upload-certs` | Upload các certificate dùng chung vào một Secret, chỉ chạy khi có `--upload-certs`. Dùng cho control plane có nhiều node. |
+| `mark-control-plane` | Gắn label `node-role.kubernetes.io/control-plane` và taint `node-role.kubernetes.io/control-plane:NoSchedule` cho node. Taint này ngăn Pod của ứng dụng chạy trên control plane node. |
+| `bootstrap-token` | Tạo token cho `kubeadm join`. Kubelet mới dùng token để xin certificate đầu tiên (certificate signing request, viết tắt là CSR), và cluster tự động duyệt yêu cầu này. |
+| `kubelet-finalize` | Cho phép kubelet tự gia hạn client certificate trước khi hết hạn. |
 | `addon` | Cài CoreDNS và kube-proxy qua API. CoreDNS ở trạng thái `Pending` cho tới khi có network plugin. |
 
 ## Các flag và file cấu hình
@@ -35,11 +35,11 @@ Các flag quan trọng của `kubeadm init`:
 | `--control-plane-endpoint` | Địa chỉ dùng chung của mọi control plane node: `k8s-api:6443`. Hãy đặt ngay từ đầu nếu sau này bạn có thể thêm control plane node. Nếu cluster được tạo mà không có flag này, kubeadm không chuyển nó thành cluster HA được. |
 | `--apiserver-advertise-address` | IP address mà API server này công bố: `10.0.0.11`. Nếu không đặt, kubeadm dùng interface của default route. |
 | `--pod-network-cidr` | Dải địa chỉ của Pod: `192.168.0.0/16`. Giá trị này phải khớp với network plugin. Controller manager chia cho mỗi node một phần của dải này. |
-| `--service-cidr` | Dải địa chỉ của Service. Mặc định là `10.96.0.0/12`. |
+| `--service-cidr` | Dải địa chỉ của Service: `10.96.0.0/16`. Mặc định của kubeadm là dải lớn hơn, `10.96.0.0/12`. |
 | `--cri-socket` | Đường dẫn tới socket của runtime. Chỉ cần khi kubeadm không tìm thấy runtime nào hoặc tìm thấy nhiều hơn một. |
-| `--kubernetes-version` | Version của control plane, ví dụ `v1.38.0`. kubeadm hỗ trợ minor version của chính nó và một minor version cũ hơn. |
+| `--kubernetes-version` | Version của control plane, ví dụ `v1.37.4`. kubeadm hỗ trợ minor version của chính nó và một minor version cũ hơn. |
 
-File cấu hình chứa được các thiết lập trên và nhiều thiết lập khác. kubeadm v1.38 dùng API version `kubeadm.k8s.io/v1beta4`. Hãy chọn một cách: `--config` không dùng chung được với phần lớn các flag ở trên.
+File cấu hình chứa được các thiết lập trên và nhiều thiết lập khác. kubeadm dùng API version `kubeadm.k8s.io/v1beta4`. Hãy chọn một cách: `--config` không dùng chung được với phần lớn các flag ở trên.
 
 ```yaml title="kubeadm-config.yaml"
 apiVersion: kubeadm.k8s.io/v1beta4
@@ -49,15 +49,15 @@ localAPIEndpoint:
   bindPort: 6443
 nodeRegistration:
   name: cp1
-  criSocket: unix:///var/run/containerd/containerd.sock
+  criSocket: unix:///run/containerd/containerd.sock
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
-kubernetesVersion: v1.38.0
+kubernetesVersion: v1.37.4
 controlPlaneEndpoint: k8s-api:6443
 networking:
   podSubnet: 192.168.0.0/16
-  serviceSubnet: 10.96.0.0/12
+  serviceSubnet: 10.96.0.0/16
   dnsDomain: cluster.local
 ```
 
@@ -84,7 +84,8 @@ sudo kubeadm init \
   --control-plane-endpoint=k8s-api:6443 \
   --apiserver-advertise-address=10.0.0.11 \
   --pod-network-cidr=192.168.0.0/16 \
-  --kubernetes-version=v1.38.0
+  --service-cidr=10.96.0.0/16 \
+  --kubernetes-version=v1.37.4
 ```
 
 Sau vài phút, output kết thúc giống như sau. Token và hash của bạn sẽ khác:
@@ -115,7 +116,7 @@ Lúc này `cp1` đang `NotReady` và các Pod CoreDNS đang `Pending`, vì chưa
 
 ```text
 NAME   STATUS     ROLES           AGE   VERSION
-cp1    NotReady   control-plane   90s   v1.38.0
+cp1    NotReady   control-plane   90s   v1.37.4
 ```
 
 ### Cài network plugin Calico
@@ -141,11 +142,14 @@ kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1
 watch kubectl get tigerastatus
 ```
 
-File `custom-resources.yaml` tạo một IP pool với `cidr: 192.168.0.0/16`. Giá trị này phải khớp với `podSubnet` (hoặc `--pod-network-cidr`). Nếu bạn chọn dải Pod khác, hãy tải file về, sửa `cidr` rồi tạo từ bản sao của bạn. Sau vài phút, mọi dòng của `tigerastatus` hiện `True` ở cột `AVAILABLE`, và `cp1` chuyển sang `Ready`. Trước đó, một số dòng có thể báo lỗi về một webhook từ chối kết nối. Lỗi này tự hết khi mọi Pod Calico đã chạy. Dừng `watch` bằng Ctrl+C.
+Sau vài phút, mọi dòng của `tigerastatus` hiện `True` ở cột `AVAILABLE`, và `cp1` chuyển sang `Ready`. Trước đó, một số dòng có thể báo lỗi về một webhook từ chối kết nối. Lỗi này tự hết khi mọi Pod Calico đã chạy. Dừng `watch` bằng Ctrl+C.
 
-<Callout type="warning" title="Kiểm tra các version đã được test">
-Calico v3.33 ghi Kubernetes 1.35, 1.36 và 1.37 là các version đã được test. Trước khi dựng cluster v1.38 cho công việc thật, hãy xem [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) để tìm bản Calico mới hơn. Pod CIDR cũng không được chồng lên mạng của node hay dải Service.
-</Callout>
+File `custom-resources.yaml` tạo một IP pool với `cidr: 192.168.0.0/16`. Giá trị này phải khớp với `podSubnet` (hoặc `--pod-network-cidr`). Nếu bạn chọn dải Pod khác, hãy dùng hai lệnh sau thay cho lệnh `kubectl create` thứ ba:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml | sed 's#192.168.0.0/16#10.244.0.0/16#' > custom-resources.yaml
+kubectl create -f custom-resources.yaml
+```
 
 ### Join các worker
 
@@ -156,7 +160,7 @@ sudo kubeadm join k8s-api:6443 --token abcdef.0123456789abcdef \
   --discovery-token-ca-cert-hash sha256:<hash>
 ```
 
-Token chứng minh với API server rằng node được phép join. CA hash chứng minh với node rằng nó đang nói chuyện với đúng cluster. Sau đó kubelet gửi một certificate signing request, control plane tự động ký, và kubelet nhận client certificate của riêng mình.
+Token chứng minh với API server rằng node được phép join. CA hash chứng minh với node rằng nó đang nói chuyện với đúng cluster. Sau đó kubelet gửi certificate signing request và nhận client certificate của riêng mình.
 
 Nếu token đã hết hạn hoặc bạn làm mất lệnh, hãy tạo lệnh mới trên `cp1`:
 
@@ -176,9 +180,9 @@ kubectl get pods -n kube-system -o wide
 
 ```text
 NAME      STATUS   ROLES           AGE   VERSION
-cp1       Ready    control-plane   12m   v1.38.0
-worker1   Ready    <none>          2m    v1.38.0
-worker2   Ready    <none>          2m    v1.38.0
+cp1       Ready    control-plane   12m   v1.37.4
+worker1   Ready    <none>          2m    v1.37.4
+worker2   Ready    <none>          2m    v1.37.4
 ```
 
 Output ở trên đã được rút gọn. Với `-o wide`, bạn còn thấy cột `INTERNAL-IP`. Hãy kiểm tra mỗi node hiển thị đúng địa chỉ của nó trong `10.0.0.0/24`. Địa chỉ khác nghĩa là kubelet đã chọn một network interface khác: xem phần topology của bài trước.
@@ -212,13 +216,41 @@ kubectl get pods -o wide
 kubectl run tmp --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- http://web
 ```
 
-Các Pod nhận địa chỉ trong dải `192.168.0.0/16` và chạy trên `worker1` và `worker2`. Lệnh cuối in ra trang chào mừng của nginx, chứng tỏ mạng của Pod, Service và CoreDNS đều hoạt động. Xóa các object thử nghiệm bằng `kubectl delete deployment,service web`.
+Các Pod nhận địa chỉ trong dải `192.168.0.0/16` và chạy trên `worker1` và `worker2`.
+
+Lệnh cuối là cách kiểm tra kết nối thường dùng. Nó tạo một Pod tạm tên `tmp` rồi chạy `wget` trong đó. `--restart=Never` khiến Pod chỉ chạy một lần, `-it` nối terminal của bạn vào Pod, và `--rm` xóa Pod khi lệnh kết thúc. `web` là DNS name của Service. Lệnh in ra trang chào mừng của nginx, chứng tỏ mạng của Pod, Service và CoreDNS đều hoạt động.
+
+Xóa các object thử nghiệm bằng `kubectl delete deployment,service web`.
 
 </Steps>
 
+## Join một worker có version khác
+
+Một task có thể cho bạn một worker có package cũ hơn hoặc mới hơn cluster. Khi đó `kubeadm join` không báo lỗi: node vẫn chuyển sang `Ready`, nhưng với version sai. Kubelet mới hơn API server thì không được hỗ trợ, và version của kubeadm phải khớp với cluster. Vì vậy hãy so sánh các version trước khi join:
+
+```bash
+kubectl get nodes          # trên cp1: version của cluster
+kubeadm version -o short   # trên worker
+kubelet --version          # trên worker
+```
+
+Nếu chúng khác nhau, hãy cài đúng version của cluster lên worker:
+
+```bash
+sudo sed -i -E 's#/v1\.[0-9]+/#/v1.37/#' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-mark unhold kubeadm kubelet kubectl
+sudo apt-get install -y --allow-downgrades kubeadm='1.37.4-*' kubelet='1.37.4-*' kubectl='1.37.4-*'
+sudo apt-mark hold kubeadm kubelet kubectl
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+```
+
+Lệnh đầu tiên chọn package repository của đúng minor version. Nếu thiếu `--allow-downgrades`, `apt-get install -y` từ chối thay một package mới bằng package cũ hơn. Sau đó hãy chạy lệnh join. Nếu worker đã join rồi thì đừng dùng các lệnh này: hãy upgrade nó theo bài [Upgrade cluster](/learn/kubernetes/cluster-setup/cluster-upgrade).
+
 ## Reset một node
 
-`kubeadm reset` hoàn tác những gì `kubeadm init` hoặc `kubeadm join` đã làm trên một máy. Để gỡ một worker đúng cách, hãy drain trước, sau đó reset, rồi xóa Node object:
+`kubeadm reset` hoàn tác những gì `kubeadm init` hoặc `kubeadm join` đã làm trên một máy. Để gỡ một worker đúng cách, trước tiên hãy **drain** nó, tức là chuyển các Pod của nó sang node khác. Sau đó reset máy và xóa Node object:
 
 ```bash
 kubectl drain worker2 --delete-emptydir-data --force --ignore-daemonsets
@@ -226,7 +258,13 @@ sudo kubeadm reset
 kubectl delete node worker2
 ```
 
-Chạy lệnh đầu và lệnh cuối trên máy dùng được kubectl, còn `kubeadm reset` chạy trên `worker2`. Trên control plane node, `kubeadm reset` còn gỡ etcd member cục bộ. Ở đó lệnh có thể in ra các lỗi `StopPodSandbox` và cảnh báo `Failed to remove containers`, vì Calico không còn kết nối được tới API server. Quá trình reset vẫn tiếp tục, và bạn có thể chạy lại `kubeadm init` hoặc `kubeadm join` trên máy đó.
+Chạy lệnh đầu và lệnh cuối trên máy dùng được kubectl, còn `kubeadm reset` chạy trên `worker2`. Các flag của `kubectl drain`:
+
+- `--ignore-daemonsets` để nguyên các Pod của DaemonSet trên node, ví dụ kube-proxy và Calico. Nếu thiếu flag này, drain dừng lại và báo lỗi.
+- `--delete-emptydir-data` cho phép drain gỡ những Pod giữ dữ liệu tạm trong volume `emptyDir`. Dữ liệu này sẽ mất.
+- `--force` xóa cả những Pod không có controller nào quản lý. Không có gì tạo lại chúng.
+
+Trên control plane node, `kubeadm reset` còn gỡ etcd member cục bộ. Ở đó lệnh có thể in ra các lỗi `StopPodSandbox` và cảnh báo `Failed to remove containers`, vì Calico không còn kết nối được tới API server. Quá trình reset vẫn tiếp tục, và bạn có thể chạy lại `kubeadm init` hoặc `kubeadm join` trên máy đó.
 
 Lệnh này không dọn hết mọi thứ:
 
@@ -244,7 +282,7 @@ Trong kỳ thi CKA, bạn có thể phải join một node hoặc sửa lỗi kh
 
 Nếu bạn đã dựng cluster trong bài này, hãy dọn các máy trước. Trên cả ba máy, chạy `sudo kubeadm reset`, xóa `/etc/cni/net.d` và restart containerd. Trên `cp1`, xóa thêm `$HOME/.kube/config`.
 
-1. Trên `cp1`, tạo cluster với `kubernetes-version` là `v1.38.0`, control plane endpoint là `k8s-api:6443` và Pod network là `192.168.0.0/16`. Chưa cài network plugin.
+1. Trên `cp1`, tạo cluster với `kubernetes-version` là `v1.37.4`, control plane endpoint là `k8s-api:6443` và Pod network là `192.168.0.0/16`. Chưa cài network plugin.
 2. Join `worker1` và `worker2`.
 3. Cả ba node đều `NotReady`. Tìm nguyên nhân từ status của node, sau đó sửa.
 4. Cuối cùng, mọi node đều `Ready`, hai worker có role `worker`, và mọi Pod CoreDNS đều `Running`.
@@ -292,10 +330,54 @@ Calico ghi cấu hình vào `/etc/cni/net.d` trên mọi node, các kubelet báo
 
 </Lab>
 
+<Lab title="Join một worker có package cũ">
+
+Gỡ `worker2` khỏi cluster như trong phần "Reset một node". Sau đó cài package cũ lên máy này. Các lệnh sau chuẩn bị tình huống cho bài lab:
+
+```bash
+sudo sed -i 's#/v1.37/#/v1.36/#' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-get install -y --allow-downgrades --allow-change-held-packages kubeadm='1.36.8-*' kubelet='1.36.8-*' kubectl='1.36.8-*'
+```
+
+Bây giờ `worker2` là một máy có package cũ và không thuộc cluster.
+
+1. Cài version của cluster lên `worker2`. Cuối cùng các package phải được hold.
+2. Join `worker2` vào cluster. Bạn không còn giữ lệnh join.
+3. `kubectl get nodes` hiển thị `worker2` ở trạng thái `Ready`, có role `worker` và cùng version với `cp1`.
+
+<Solution>
+
+Trên `cp1`, xem version của cluster và tạo một lệnh join:
+
+```bash
+kubectl get nodes
+sudo kubeadm token create --print-join-command
+```
+
+Trên `worker2`, dùng các lệnh ở phần "Join một worker có version khác" để cài 1.37.4, rồi kiểm tra kết quả:
+
+```bash
+kubeadm version -o short
+kubelet --version
+apt-mark showhold
+```
+
+Sau đó chạy lệnh join vừa in ra bằng `sudo` trên `worker2`. Trên `cp1`, thêm role rồi kiểm tra node. Sau khoảng một phút, node chuyển sang `Ready` với `v1.37.4`:
+
+```bash
+kubectl label node worker2 node-role.kubernetes.io/worker=
+kubectl get nodes
+```
+
+</Solution>
+
+</Lab>
+
 ## Tóm tắt
 
 - `kubeadm init` chạy các phase: preflight, certs, kubeconfig, static Pod manifest, start kubelet, upload-config, label và taint cho control plane, bootstrap token, cùng hai addon CoreDNS và kube-proxy.
 - Hãy đặt `--control-plane-endpoint` lúc init nếu cluster có thể trở thành HA. File cấu hình dùng `kubeadm.k8s.io/v1beta4`.
 - Node vẫn ở trạng thái `NotReady` và CoreDNS vẫn `Pending` cho tới khi bạn cài một CNI plugin có Pod CIDR khớp với `--pod-network-cidr`.
-- Worker join bằng token và CA cert hash. `kubeadm token create --print-join-command` tạo lệnh mới.
+- Worker join bằng token và CA cert hash. `kubeadm token create --print-join-command` tạo lệnh mới. Hãy cài đúng version của cluster lên worker trước khi join.
 - `kubeadm reset` hoàn tác một node, nhưng bạn phải tự dọn `/etc/cni/net.d`, các network rule và `$HOME/.kube`.
