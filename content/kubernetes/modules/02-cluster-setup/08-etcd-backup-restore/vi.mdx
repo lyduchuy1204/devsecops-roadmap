@@ -72,11 +72,15 @@ registry.k8s.io/etcd:3.7.3-0
 ```bash
 ETCD_VER=v3.7.3
 curl -fsSLO https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 tar xzf etcd-${ETCD_VER}-linux-amd64.tar.gz
 sudo install -m 0755 etcd-${ETCD_VER}-linux-amd64/etcdctl etcd-${ETCD_VER}-linux-amd64/etcdutl /usr/local/bin/
 etcdctl version
 etcdutl version
 ```
+
+Trên hệ thống họ RHEL, `sudo` không tìm trong `/usr/local/bin`, nên `sudo etcdctl` báo `command not found`. Khi đó, hãy ghi đường dẫn đầy đủ trong các lệnh của bài này: `sudo /usr/local/bin/etcdctl` và `sudo /usr/local/bin/etcdutl`.
 
 ## Lưu snapshot
 
@@ -87,10 +91,10 @@ flowchart LR
     file -- "copy" --> remote["Nơi lưu trữ<br/>ngoài cluster"]
 ```
 
-Chạy `etcdctl snapshot save` trên `cp1`. Lệnh cần `sudo`, vì chỉ root đọc được file key.
+Chạy `etcdctl snapshot save` trên `cp1`. Lệnh cần `sudo`, vì chỉ root đọc được file key. Lệnh đầu tiên tạo một thư mục mà chỉ root mở được, vì các bản backup chứa mọi Secret và về sau có cả các CA key.
 
 ```bash
-sudo mkdir -p /var/backups/etcd
+sudo install -d -m 700 /var/backups/etcd
 sudo etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
@@ -137,7 +141,7 @@ flowchart TD
 Sau khi restore, cluster trở về state của snapshot. Các object được tạo sau snapshot sẽ mất, còn các object bị xóa sau snapshot sẽ tồn tại trở lại. Hãy dừng mọi API server trước khi restore. Nếu etcd còn chạy, trước tiên hãy lưu một snapshot mới của state hiện tại.
 </Callout>
 
-Các bước dưới đây dùng để restore cluster có một control plane node là `cp1`.
+Các bước dưới đây chỉ dành cho cluster có một control plane node là `cp1`. Nếu `cp2` và `cp3` đã là member của cluster, đừng chạy các bước này. Khi đó `cp1` sẽ khởi động một cluster etcd mới với dữ liệu cũ, trong khi `cp2` và `cp3` vẫn chạy với dữ liệu hiện tại, và load balancer gửi request tới cả hai bên. Thay vào đó, hãy đọc phần "Restore trong cluster HA" bên dưới.
 
 <Steps>
 
@@ -156,10 +160,20 @@ Lặp lại lệnh cuối cho tới khi nó không liệt kê container nào. T�
 ### Restore snapshot vào một thư mục mới
 
 ```bash
-sudo etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore
+sudo etcdutl snapshot restore /var/backups/etcd/snapshot.db \
+  --data-dir /var/lib/etcd-restore \
+  --name cp1 \
+  --initial-cluster cp1=https://10.0.0.11:2380 \
+  --initial-advertise-peer-urls https://10.0.0.11:2380 \
+  --bump-revision 1000000000 --mark-compacted
 ```
 
-`etcdutl` tự tạo thư mục. Thư mục này không được tồn tại từ trước. Nếu snapshot được tạo bằng `etcdctl snapshot save`, `etcdutl` còn kiểm tra integrity hash của nó.
+`etcdutl` tự tạo thư mục. Thư mục này không được tồn tại từ trước. Nếu snapshot được tạo bằng `etcdctl snapshot save`, `etcdutl` còn kiểm tra integrity hash của nó. Các flag còn lại rất quan trọng trên một cluster thật:
+
+- `--name`, `--initial-cluster` và `--initial-advertise-peer-urls` xác định danh tính của member. Hãy copy các giá trị này từ `etcd.yaml`. Nếu thiếu chúng, member nhận peer URL `http://localhost:2380`. Một member đơn lẻ vẫn chạy được với URL đó, nhưng về sau control plane node thứ hai không join được.
+- `--bump-revision` và `--mark-compacted` giữ cho revision của etcd không lùi lại. Kubelet và các controller nhớ revision cuối cùng mà chúng đã thấy. Sau một lần restore thông thường, revision đó cao hơn revision hiện tại, nên watch của chúng có thể bỏ sót các object vừa trở lại, và một Pod được restore có thể không bao giờ start trên worker. Với hai flag này, mọi client nạp lại toàn bộ state. Tài liệu etcd đặc biệt khuyến nghị cách này cho Kubernetes: xem [Disaster recovery](https://etcd.io/docs/v3.7/op-guide/recovery/).
+
+Dạng ngắn chỉ có `--data-dir` là đủ cho một task trong kỳ thi trên cluster có một control plane node. Nếu bạn dùng dạng ngắn, hãy restart kubelet trên mọi node sau khi restore, không chỉ trên `cp1`.
 
 ### Trỏ etcd Pod sang thư mục mới
 
@@ -177,7 +191,7 @@ Mở `/etc/kubernetes/manifests/etcd.yaml` và đổi `hostPath` của volume `e
     name: etcd-data
 ```
 
-Chỉ đổi đúng dòng này. Flag `--data-dir=/var/lib/etcd` và `mountPath` là các đường dẫn bên trong container nên giữ nguyên. Kubelet thấy manifest mới và tạo lại etcd Pod. Hãy chờ tới khi container mới chạy:
+Chỉ đổi đúng dòng này. Flag `--data-dir=/var/lib/etcd` và `mountPath` là các đường dẫn bên trong container nên giữ nguyên. Kubelet thấy manifest mới và tạo lại etcd Pod. Hãy lặp lại lệnh sau cho tới khi danh sách có một container mới. Cột `CREATED` phải cho thấy thời điểm sau lúc bạn sửa file:
 
 ```bash
 sudo crictl ps --name etcd
@@ -219,11 +233,9 @@ kubectl -n kube-system edit cm kubeadm-config
 
 Bạn cũng có thể restore vào đường dẫn cũ. Khi đó hãy dừng cả etcd (chuyển `etcd.yaml` ra ngoài cùng các manifest khác), chuyển `/var/lib/etcd` cũ đi chỗ khác, restore với `--data-dir /var/lib/etcd`, rồi chuyển mọi manifest về chỗ cũ. Trường hợp này không cần sửa manifest hay ConfigMap.
 
-Khi bạn restore trên production, tài liệu etcd khuyến nghị dùng thêm hai flag cho `etcdutl snapshot restore`: `--bump-revision 1000000000 --mark-compacted`. Hai flag này bảo đảm revision không bao giờ lùi lại, nhờ đó các controller bỏ cache cũ của chúng. Xem [Disaster recovery](https://etcd.io/docs/v3.7/op-guide/recovery/).
-
 ### Restore trong cluster HA
 
-Trong một cluster có nhiều etcd member, thao tác restore tạo ra một cluster etcd mới trên mọi member. Hãy dừng các API server và etcd trên mọi control plane node. Copy cùng một file snapshot tới từng node. Trên mỗi node, chạy `etcdutl snapshot restore` với các giá trị của member đó là `--name` và `--initial-advertise-peer-urls`, cùng với `--initial-cluster` và `--initial-cluster-token` dùng chung. Sau đó start lại etcd và các API server. Trang [Disaster recovery](https://etcd.io/docs/v3.7/op-guide/recovery/) của etcd có đầy đủ các lệnh.
+Trong một cluster có nhiều etcd member, thao tác restore tạo ra một cluster etcd mới trên mọi member. Hãy dừng các API server và etcd trên mọi control plane node. Copy cùng một file snapshot tới từng node. Trên mỗi node, chạy `etcdutl snapshot restore` với các giá trị của member đó là `--name` và `--initial-advertise-peer-urls`, cùng với `--initial-cluster` và `--initial-cluster-token` dùng chung. Dùng `--bump-revision` và `--mark-compacted` giống nhau trên mọi node. Trỏ từng file `etcd.yaml` sang thư mục mới. Sau đó start etcd trên mọi node, rồi mới start các API server. Trang [Disaster recovery](https://etcd.io/docs/v3.7/op-guide/recovery/) của etcd có đầy đủ các lệnh.
 
 Nếu chỉ một trong ba member hỏng, đừng restore. etcd vẫn còn quorum. Thay vào đó hãy thay member hỏng, theo mô tả trong [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#replacing-a-failed-etcd-member). Bài [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) giải thích về quorum.
 
@@ -234,14 +246,14 @@ Nếu chỉ một trong ba member hỏng, đừng restore. etcd vẫn còn quoru
 - Giữ nhiều thế hệ backup, và mã hóa các file.
 - Thử restore trên một cluster lab. Một bản backup chưa từng được restore thử thì mới chỉ là hy vọng.
 
-Một script nhỏ cho cron job:
+Một script nhỏ cho cron job của user root. Script dùng đường dẫn đầy đủ của `etcdctl`, vì cron thường chạy với `PATH` rất ngắn:
 
 ```bash title="/usr/local/bin/etcd-backup.sh"
 #!/bin/bash
 set -euo pipefail
 dir=/var/backups/etcd
-mkdir -p "$dir"
-etcdctl --endpoints=https://127.0.0.1:2379 \
+install -d -m 700 "$dir"
+/usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
   --key=/etc/kubernetes/pki/etcd/server.key \
@@ -257,7 +269,7 @@ sudo tar czf /var/backups/etcd/pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 
 <Lab title="Lưu snapshot, làm mất một Deployment rồi restore">
 
-Làm việc trên `cp1`.
+Làm việc trên `cp1` của một cluster lab có một control plane node. Nếu bạn đã thêm `cp2` và `cp3` trong bài về HA, hãy gỡ chúng trước: chạy `sudo kubeadm reset` trên `cp3`, rồi trên `cp2`, và xóa cả hai Node object bằng `kubectl delete node cp3 cp2`.
 
 1. Tạo namespace `demo`, rồi tạo trong đó một Deployment `web` dùng image `nginx:1.29` với 2 replica.
 2. Lưu một etcd snapshot vào `/var/backups/etcd/lab.db` và kiểm tra nó.
@@ -273,7 +285,7 @@ Tạo workload và lưu snapshot:
 kubectl create namespace demo
 kubectl -n demo create deployment web --image=nginx:1.29 --replicas=2
 kubectl -n demo rollout status deployment web
-sudo mkdir -p /var/backups/etcd
+sudo install -d -m 700 /var/backups/etcd
 sudo etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
@@ -289,13 +301,23 @@ kubectl -n demo delete deployment web
 kubectl -n demo get deployments,pods
 ```
 
-Dừng các component của control plane rồi restore:
+Dừng các component của control plane:
 
 ```bash
 sudo mkdir -p /etc/kubernetes/manifests-stopped
 sudo mv /etc/kubernetes/manifests/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests-stopped/
 sudo crictl ps --name kube-apiserver
-sudo etcdutl snapshot restore /var/backups/etcd/lab.db --data-dir /var/lib/etcd-lab
+```
+
+Khi lệnh cuối không liệt kê container nào, hãy restore snapshot:
+
+```bash
+sudo etcdutl snapshot restore /var/backups/etcd/lab.db \
+  --data-dir /var/lib/etcd-lab \
+  --name cp1 \
+  --initial-cluster cp1=https://10.0.0.11:2380 \
+  --initial-advertise-peer-urls https://10.0.0.11:2380 \
+  --bump-revision 1000000000 --mark-compacted
 ```
 
 Giữ một bản copy của etcd manifest ở ngoài thư mục manifests, rồi sửa manifest:

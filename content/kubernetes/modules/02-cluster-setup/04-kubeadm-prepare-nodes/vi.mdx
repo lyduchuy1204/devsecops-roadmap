@@ -22,7 +22,9 @@ Các dải địa chỉ khác của cluster trong khóa học:
 - Pod network: `192.168.0.0/16`, giá trị mặc định của network plugin Calico mà bài sau sẽ cài.
 - Service network: `10.96.0.0/12`, giá trị mặc định của kubeadm.
 
-Các dải này không được chồng lên mạng của node là `10.0.0.0/24`.
+Các dải này không được chồng lên mạng của node là `10.0.0.0/24`. Nhiều router gia đình dùng một mạng nằm trong `192.168.0.0/16`. Nếu các máy của bạn nhận địa chỉ từ mạng như vậy, hãy chọn dải Pod khác, ví dụ `10.244.0.0/16`, và dùng nó ở mọi chỗ trong bài sau, kể cả trong file của Calico.
+
+Hãy cho mỗi máy một network interface duy nhất nằm trong mạng của node. Nếu có interface thứ hai, ví dụ interface NAT của VirtualBox, kubelet sẽ đăng ký địa chỉ của default route. Với VirtualBox, địa chỉ này thường là `10.0.2.15` trên mọi máy, khiến `kubectl logs`, `kubectl exec` và mạng của Pod bị lỗi. Nếu không tránh được interface thứ hai, hãy ghi `KUBELET_EXTRA_ARGS=--node-ip=<địa chỉ của máy này>` vào `/etc/default/kubelet` (`/etc/sysconfig/kubelet` trên hệ thống họ RHEL) trước khi chạy kubeadm, và kiểm tra cách network plugin phát hiện địa chỉ của node.
 
 ```mermaid Mỗi máy cần gì trước khi chạy kubeadm
 flowchart LR
@@ -71,7 +73,9 @@ Yêu cầu chính thức cho mỗi máy:
 | Worker | 10256 | TCP | Health check của kube-proxy |
 | Worker | 30000-32767 | TCP và UDP | NodePort Service |
 
-Network plugin cần thêm port. Ví dụ Calico dùng UDP 4789 cho VXLAN và TCP 179 cho BGP. Hãy xem tài liệu của plugin bạn chọn.
+Network plugin cần thêm port. Ví dụ Calico dùng UDP 4789 cho VXLAN, TCP 179 cho BGP và TCP 5473 cho component Typha của nó. Hãy xem tài liệu của plugin bạn chọn.
+
+Hệ thống họ RHEL thường chạy sẵn dịch vụ firewall `firewalld`, và dịch vụ này chặn các port trên. kubeadm chỉ in cảnh báo về nó. [Yêu cầu của Calico](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) là phải tắt `firewalld`, vì nó có thể xung đột với các rule của Calico: `sudo systemctl disable --now firewalld`. Trên server thật, hãy bảo vệ các node bằng một firewall đặt phía trước chúng, ví dụ security group của cloud.
 
 ## Chuẩn bị từng máy
 
@@ -142,10 +146,14 @@ curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAI
 sha256sum -c containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum
 sudo tar Cxzvf /usr/local containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz
 sudo mkdir -p /usr/local/lib/systemd/system
-sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/main/containerd.service
+sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service
 curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64
+curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.sha256sum
+sha256sum -c --ignore-missing runc.sha256sum
 sudo install -m 755 runc.amd64 /usr/local/sbin/runc
 ```
+
+Cả hai lệnh `sha256sum` đều phải in ra `OK`. File checksum của runc được ký bằng PGP, nên lệnh thứ hai còn in thêm cảnh báo về các dòng sai định dạng.
 
 Bạn không cần tự cài các binary của CNI plugin. Package `kubelet` phụ thuộc vào `kubernetes-cni`, package này đặt các binary vào `/opt/cni/bin`. Trên hệ thống họ Red Hat, bước cài kubeadm bên dưới cũng chuyển SELinux sang chế độ permissive như hướng dẫn chính thức yêu cầu.
 
@@ -188,7 +196,7 @@ sudo mkdir -p -m 755 /etc/apt/keyrings
 curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.38/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.38/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
 sudo apt-get update
-sudo apt-get install -y kubelet kubeadm kubectl
+sudo apt-get install -y kubelet kubeadm kubectl cri-tools
 sudo apt-mark hold kubelet kubeadm kubectl
 sudo systemctl enable --now kubelet
 ```
@@ -210,7 +218,7 @@ gpgcheck=1
 gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key
 exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
 EOF
-sudo dnf install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+sudo dnf install -y kubelet kubeadm kubectl cri-tools --disableexcludes=kubernetes
 sudo systemctl enable --now kubelet
 ```
 
@@ -223,7 +231,7 @@ Sau bước này, kubelet restart vài giây một lần. Đây là hành vi bì
 
 ### Trỏ crictl tới containerd
 
-`crictl` là command-line tool cho CRI, nằm trong package `cri-tools`. Nếu thiếu lệnh này, hãy cài `cri-tools` từ cùng repository. Đặt endpoint một lần để `crictl` không phải thử nhiều socket:
+`crictl` là command-line tool cho CRI, nằm trong package `cri-tools`. Package kubeadm không tự cài nó cho bạn, vì vậy các lệnh ở trên ghi rõ `cri-tools`. Đặt endpoint một lần để `crictl` không phải thử nhiều socket:
 
 ```bash
 cat <<EOF | sudo tee /etc/crictl.yaml
@@ -237,7 +245,7 @@ sudo crictl info > /dev/null && echo "crictl can reach containerd"
 
 ## Quy tắc về version cần nhớ
 
-kubeadm không cài hay upgrade kubelet và kubectl thay bạn. Hãy cài cùng một minor version cho cả ba package. Kubelet được phép cũ hơn kubeadm tối đa ba minor version, nhưng không bao giờ được mới hơn API server. Node join vào cluster phải dùng đúng version kubeadm đã tạo ra cluster.
+kubeadm không cài hay upgrade kubelet và kubectl thay bạn. Hãy cài cùng một minor version cho cả ba package. Kubelet được phép cũ hơn kubeadm tối đa ba minor version, nhưng không bao giờ được mới hơn API server. Version kubeadm trên node sắp join phải khớp với version đã tạo ra cluster hoặc đã upgrade cluster lần gần nhất.
 
 <Callout type="exam">
 Trong kỳ thi CKA, các máy thường đã được chuẩn bị sẵn, nhưng một task có thể yêu cầu bạn cài hoặc sửa một phần, ví dụ package bị hold, thiếu tham số `ip_forward`, hoặc kubelet không khởi động vì còn swap. Hãy nhớ mỗi tham số nằm ở đâu: `/etc/sysctl.d/`, `/etc/fstab`, `/etc/containerd/config.toml` và file repository `pkgs.k8s.io`. Bạn được mở trang "Installing kubeadm" trên kubernetes.io trong lúc thi.
@@ -265,7 +273,7 @@ swapon --show
 grep -v '^#' /etc/fstab | grep swap
 sysctl net.ipv4.ip_forward
 systemctl is-active containerd
-sudo containerd config dump | grep SystemdCgroup
+sudo /usr/local/bin/containerd config dump | grep SystemdCgroup
 kubeadm version -o short
 kubelet --version
 kubectl version --client
@@ -278,7 +286,7 @@ Kết quả mong đợi:
 - `hostname` in ra `cp1`, còn `getent` in ra `10.0.0.11 k8s-api`.
 - `swapon --show` và lệnh `grep` trên `/etc/fstab` không in ra gì.
 - `sysctl` in ra `net.ipv4.ip_forward = 1`.
-- containerd ở trạng thái `active`, và config dump có dòng `SystemdCgroup = true`.
+- containerd ở trạng thái `active`, và config dump có dòng `SystemdCgroup = true`. Lệnh này dùng đường dẫn đầy đủ, vì `sudo` trên hệ thống họ RHEL không tìm trong `/usr/local/bin`.
 - Mọi version đều bắt đầu bằng `v1.38` (kubelet in `Kubernetes v1.38.0`). Trên hệ thống họ RHEL không có `apt-mark`. Ở đó dòng `exclude` trong `/etc/yum.repos.d/kubernetes.repo` bảo vệ các package.
 - `kubeadm init phase preflight` kết thúc mà không có dòng `[ERROR ...]`. Lệnh này có thể pull các image của control plane, mất khoảng một phút. Hãy đọc từng dòng `[WARNING ...]`. Cảnh báo về sandbox image nghĩa là containerd và kubeadm dùng hai pause image khác nhau.
 

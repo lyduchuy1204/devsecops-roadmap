@@ -34,11 +34,11 @@ sequenceDiagram
 | Phase | Việc nó làm |
 | --- | --- |
 | `preflight` | Kiểm tra máy: CPU, memory, swap, port, `ip_forward`, container runtime. Gặp lỗi thì init dừng lại. |
-| `certs` | Tạo cluster CA, etcd CA, front-proxy CA và certificate của từng component trong `/etc/kubernetes/pki`. |
+| `certs` | Tạo cluster CA, etcd CA, front-proxy CA, cặp key dùng để ký ServiceAccount token và certificate của từng component trong `/etc/kubernetes/pki`. |
 | `kubeconfig` | Ghi `admin.conf`, `super-admin.conf`, `kubelet.conf`, `controller-manager.conf` và `scheduler.conf` vào `/etc/kubernetes`. |
 | `etcd`, `control-plane` | Ghi các static Pod manifest vào `/etc/kubernetes/manifests`. |
 | `kubelet-start` | Ghi cấu hình kubelet và start kubelet, sau đó kubelet start các static Pod. |
-| `wait-control-plane` | Chờ tới khi API server healthy. |
+| `wait-control-plane` | Chờ tới khi kubelet, API server, controller manager và scheduler đều healthy. |
 | `upload-config` | Lưu `ClusterConfiguration` của kubeadm và cấu hình kubelet vào các ConfigMap trong `kube-system`. |
 | `upload-certs` | Upload các certificate dùng chung vào một Secret, chỉ chạy khi có `--upload-certs`. Dùng cho HA. |
 | `mark-control-plane` | Thêm label `node-role.kubernetes.io/control-plane` và taint `node-role.kubernetes.io/control-plane:NoSchedule`. |
@@ -89,7 +89,7 @@ networking:
 
 ### Khởi tạo control plane trên cp1
 
-Kiểm tra file và pull image trước, sau đó chạy init:
+Lưu file ở phần trên thành `kubeadm-config.yaml` trên `cp1`. Kiểm tra file và pull image trước, sau đó chạy init:
 
 ```bash
 sudo kubeadm config validate --config kubeadm-config.yaml
@@ -140,7 +140,19 @@ cp1    NotReady   control-plane   90s   v1.38.0
 
 ### Cài network plugin Calico
 
-Một cluster cần đúng một CNI network plugin. Khóa học dùng Calico, cài bằng Tigera operator theo tài liệu của Calico cho Kubernetes 1.36 trở lên. Chạy các lệnh trên máy dùng được kubectl, ví dụ trên `cp1`:
+Một cluster cần đúng một CNI network plugin. Khóa học dùng Calico, cài bằng Tigera operator theo tài liệu của Calico cho Kubernetes 1.36 trở lên.
+
+Nếu các node dùng NetworkManager, như trên hệ thống họ RHEL, trước tiên hãy cấu hình để nó không đụng tới các interface của Calico. Chạy lệnh sau trên mọi node:
+
+```bash
+cat <<EOF | sudo tee /etc/NetworkManager/conf.d/calico.conf
+[keyfile]
+unmanaged-devices=interface-name:cali*;interface-name:tunl*;interface-name:vxlan.calico;interface-name:vxlan-v6.calico;interface-name:wireguard.cali;interface-name:wg-v6.cali
+EOF
+sudo systemctl reload NetworkManager
+```
+
+Sau đó cài Calico. Chạy các lệnh trên máy dùng được kubectl, ví dụ trên `cp1`:
 
 ```bash
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
@@ -187,6 +199,8 @@ worker1   Ready    <none>          2m    v1.38.0
 worker2   Ready    <none>          2m    v1.38.0
 ```
 
+Output ở trên đã được rút gọn. Với `-o wide`, bạn còn thấy cột `INTERNAL-IP`. Hãy kiểm tra mỗi node hiển thị đúng địa chỉ của nó trong `10.0.0.0/24`. Địa chỉ khác nghĩa là kubelet đã chọn một network interface khác: xem phần topology của bài trước.
+
 Cột `ROLES` hiển thị các label `node-role.kubernetes.io/<role>`. Kubelet không được tự đặt các label này cho chính nó, vì vậy hãy thêm bằng kubectl:
 
 ```bash
@@ -211,6 +225,7 @@ Với cluster lab một node, bạn có thể gỡ taint bằng `kubectl taint n
 ```bash
 kubectl create deployment web --image=nginx:1.29 --replicas=3
 kubectl expose deployment web --port=80
+kubectl rollout status deployment web
 kubectl get pods -o wide
 kubectl run tmp --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- http://web
 ```
@@ -272,8 +287,8 @@ Cài network plugin và chờ:
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml
+kubectl wait --for=condition=Ready node --all --timeout=10m
 kubectl get tigerastatus
-kubectl get nodes
 ```
 
 Gắn label cho worker và kiểm tra CoreDNS:

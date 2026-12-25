@@ -86,10 +86,10 @@ Khi `kubectl config` thay đổi một giá trị, nó ghi vào file đang đị
 Để gộp nhiều file thành một file cố định, hãy xem kết quả đã gộp với `--flatten`. Tùy chọn này ghi dữ liệu certificate vào output, nên file mới dùng được độc lập:
 
 ```bash
-KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo" kubectl config view --flatten > /tmp/merged-config
+(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo" kubectl config view --flatten > "$HOME/.kube/merged-config")
 ```
 
-Kiểm tra kết quả, rồi chuyển nó thành `~/.kube/config`.
+File mới chứa private key, vì vậy `umask 077` khiến chỉ bạn đọc được nó. Đừng ghi thẳng vào `~/.kube/config`: shell làm rỗng file đó trước khi `kubectl` kịp đọc. Kiểm tra kết quả, rồi chuyển nó thành `~/.kube/config`.
 
 <Callout type="warning" title="File kubeconfig là thông tin bí mật">
 Một file kubeconfig có nhúng client key hoặc token cho quyền truy cập tương đương mật khẩu. Chỉ đưa nó cho đúng người sở hữu. Ngoài ra, chỉ dùng file kubeconfig từ nguồn bạn tin tưởng: một file được soạn với ý đồ xấu có thể chạy lệnh trên máy bạn thông qua exec plugin.
@@ -160,11 +160,11 @@ kubectl config set-context jane@kubernetes --cluster=kubernetes --user=jane --na
 kubectl --context jane@kubernetes auth whoami
 ```
 
-`kubernetes` là tên cluster mà kubeadm ghi vào `admin.conf`. Kiểm tra tên trên máy bạn bằng `kubectl config get-clusters`. User mới đăng nhập được nhưng chưa làm được gì cho tới khi [RBAC](/learn/kubernetes/security/rbac) cấp quyền. Trên control plane node của kubeadm, lệnh `kubeadm kubeconfig user --client-name jane` tạo một file kubeconfig hoàn chỉnh chỉ trong một bước.
+`kubernetes` là tên cluster mà kubeadm ghi vào `admin.conf`. Kiểm tra tên trên máy bạn bằng `kubectl config get-clusters`. User mới đăng nhập được nhưng chưa làm được gì cho tới khi [RBAC](/learn/kubernetes/security/rbac) cấp quyền. Trên control plane node của kubeadm, lệnh `sudo kubeadm kubeconfig user --client-name jane` tạo key và certificate rồi in ra một kubeconfig hoàn chỉnh chỉ trong một bước. Output chứa private key, vì vậy chỉ lưu nó vào một file mà riêng user đó đọc được.
 
 ## kubectl bên trong Pod
 
-Pod không có file kubeconfig. Trước khi tìm file, `kubectl` kiểm tra xem nó có đang chạy trong Pod hay không: nếu environment variable `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT` đã được đặt và file `/var/run/secrets/kubernetes.io/serviceaccount/token` tồn tại, nó dùng **in-cluster configuration**. Nó gửi request tới địa chỉ API server lấy từ các environment variable, authenticate bằng token của ServiceAccount, tin tưởng CA trong file `ca.crt` ở cùng thư mục, và dùng namespace của Pod làm namespace mặc định. Các client library như client-go cũng làm như vậy.
+Pod thường không có file kubeconfig. Khi không tìm thấy kubeconfig nào, `kubectl` kiểm tra xem nó có đang chạy trong Pod hay không: nếu environment variable `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT` đã được đặt và file `/var/run/secrets/kubernetes.io/serviceaccount/token` tồn tại, nó dùng **in-cluster configuration**. File kubeconfig nằm trong container, hoặc biến `KUBECONFIG`, được ưu tiên hơn in-cluster configuration. Nó gửi request tới địa chỉ API server lấy từ các environment variable, authenticate bằng token của ServiceAccount, tin tưởng CA trong file `ca.crt` ở cùng thư mục, và dùng namespace của Pod làm namespace mặc định. Các client library như client-go cũng làm như vậy.
 
 Quyền hạn đến từ ServiceAccount của Pod. Xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts).
 
@@ -178,7 +178,7 @@ Dùng cluster bất kỳ, ví dụ một cluster kind hoặc minikube.
 2. Thêm context tên `team-a` dùng cùng cluster và user với context hiện tại, có namespace mặc định là `team-a`.
 3. Chuyển sang context mới và tạo Pod tên `web` với image `nginx:1.29` mà không dùng `-n`.
 4. Chứng minh Pod nằm trong `team-a`.
-5. Chuyển về context ban đầu.
+5. Chuyển về context ban đầu, rồi xóa context và namespace `team-a`.
 
 <Solution>
 
@@ -186,16 +186,16 @@ Ghi lại context hiện tại, rồi đọc cluster và user mà nó dùng:
 
 ```bash
 kubectl config current-context
-CLUSTER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.cluster}')
-USER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.user}')
-echo "$CLUSTER $USER"
+CTX_CLUSTER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.cluster}')
+CTX_USER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.user}')
+echo "$CTX_CLUSTER $CTX_USER"
 ```
 
 Trên cluster kind tên `kind`, cả hai giá trị đều là `kind-kind`. Tạo namespace và context:
 
 ```bash
 kubectl create namespace team-a
-kubectl config set-context team-a --cluster="$CLUSTER" --user="$USER" --namespace=team-a
+kubectl config set-context team-a --cluster="$CTX_CLUSTER" --user="$CTX_USER" --namespace=team-a
 kubectl config get-contexts
 ```
 
@@ -213,10 +213,12 @@ kubectl get pods
 kubectl get pod web -n team-a -o jsonpath='{.metadata.namespace}'
 ```
 
-Lệnh thứ hai in ra `team-a`. Chuyển về context ban đầu bằng cái tên bạn đã ghi lại lúc đầu, ví dụ:
+Lệnh thứ hai in ra `team-a`. Chuyển về context ban đầu bằng cái tên bạn đã ghi lại lúc đầu rồi dọn dẹp, ví dụ:
 
 ```bash
 kubectl config use-context kind-kind
+kubectl config delete-context team-a
+kubectl delete namespace team-a
 ```
 
 </Solution>

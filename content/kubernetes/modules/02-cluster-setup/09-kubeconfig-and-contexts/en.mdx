@@ -86,10 +86,10 @@ When `kubectl config` changes a value, it writes to the file that defines that e
 To join several files into one permanent file, view the merged result with `--flatten`. This option writes the certificate data into the output, so the new file works on its own:
 
 ```bash
-KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo" kubectl config view --flatten > /tmp/merged-config
+(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo" kubectl config view --flatten > "$HOME/.kube/merged-config")
 ```
 
-Check the result, then move it to `~/.kube/config`.
+The new file contains private keys, so `umask 077` makes it readable only for you. Do not write directly to `~/.kube/config`: the shell empties that file before `kubectl` reads it. Check the result, then move it to `~/.kube/config`.
 
 <Callout type="warning" title="Kubeconfig files are secrets">
 A kubeconfig file with an embedded client key or token gives the same access as a password. Share it only with the person it belongs to. Also use kubeconfig files only from sources that you trust: a crafted file can run commands on your machine through an exec plugin.
@@ -160,11 +160,11 @@ kubectl config set-context jane@kubernetes --cluster=kubernetes --user=jane --na
 kubectl --context jane@kubernetes auth whoami
 ```
 
-`kubernetes` is the cluster name that kubeadm writes into `admin.conf`. Check yours with `kubectl config get-clusters`. The new user can log in but cannot do anything until [RBAC](/learn/kubernetes/security/rbac) gives it permissions. On a kubeadm control plane node, `kubeadm kubeconfig user --client-name jane` creates a complete kubeconfig file in one step.
+`kubernetes` is the cluster name that kubeadm writes into `admin.conf`. Check yours with `kubectl config get-clusters`. The new user can log in but cannot do anything until [RBAC](/learn/kubernetes/security/rbac) gives it permissions. On a kubeadm control plane node, `sudo kubeadm kubeconfig user --client-name jane` creates the key and the certificate and prints a complete kubeconfig in one step. The output contains the private key, so save it only in a file that the user alone can read.
 
 ## kubectl inside a Pod
 
-A Pod has no kubeconfig file. Before it looks for one, `kubectl` checks whether it runs in a Pod: if the environment variables `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` are set and the file `/var/run/secrets/kubernetes.io/serviceaccount/token` exists, it uses **in-cluster configuration**. It sends requests to the API server address from the environment variables, authenticates with the ServiceAccount token, trusts the CA in `ca.crt` in the same folder, and uses the namespace of the Pod as the default namespace. Client libraries such as client-go do the same.
+A Pod usually has no kubeconfig file. When `kubectl` finds no kubeconfig, it checks whether it runs in a Pod: if the environment variables `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` are set and the file `/var/run/secrets/kubernetes.io/serviceaccount/token` exists, it uses **in-cluster configuration**. A kubeconfig file inside the container, or a `KUBECONFIG` variable, wins over the in-cluster configuration. It sends requests to the API server address from the environment variables, authenticates with the ServiceAccount token, trusts the CA in `ca.crt` in the same folder, and uses the namespace of the Pod as the default namespace. Client libraries such as client-go do the same.
 
 The permissions come from the ServiceAccount of the Pod. See [Service accounts](/learn/kubernetes/security/service-accounts).
 
@@ -178,7 +178,7 @@ Use any cluster, for example a kind or minikube cluster.
 2. Add a context named `team-a` that uses the same cluster and user as your current context and has the default namespace `team-a`.
 3. Switch to the new context and create a Pod named `web` with the image `nginx:1.29` without `-n`.
 4. Prove that the Pod is in `team-a`.
-5. Switch back to the original context.
+5. Switch back to the original context, then delete the context and the namespace `team-a`.
 
 <Solution>
 
@@ -186,16 +186,16 @@ Note the current context, and read the cluster and user that it uses:
 
 ```bash
 kubectl config current-context
-CLUSTER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.cluster}')
-USER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.user}')
-echo "$CLUSTER $USER"
+CTX_CLUSTER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.cluster}')
+CTX_USER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.user}')
+echo "$CTX_CLUSTER $CTX_USER"
 ```
 
 On a kind cluster named `kind`, both values are `kind-kind`. Create the namespace and the context:
 
 ```bash
 kubectl create namespace team-a
-kubectl config set-context team-a --cluster="$CLUSTER" --user="$USER" --namespace=team-a
+kubectl config set-context team-a --cluster="$CTX_CLUSTER" --user="$CTX_USER" --namespace=team-a
 kubectl config get-contexts
 ```
 
@@ -213,10 +213,12 @@ kubectl get pods
 kubectl get pod web -n team-a -o jsonpath='{.metadata.namespace}'
 ```
 
-The second command prints `team-a`. Switch back, using the name that you noted at the start, for example:
+The second command prints `team-a`. Switch back, using the name that you noted at the start, and clean up. For example:
 
 ```bash
 kubectl config use-context kind-kind
+kubectl config delete-context team-a
+kubectl delete namespace team-a
 ```
 
 </Solution>

@@ -22,7 +22,9 @@ Other address ranges of the course cluster:
 - Pod network: `192.168.0.0/16`, the default of the Calico network plugin that the next lesson installs.
 - Service network: `10.96.0.0/12`, the kubeadm default.
 
-These ranges must not overlap with the node network `10.0.0.0/24`.
+These ranges must not overlap with the node network `10.0.0.0/24`. Many home routers use a network inside `192.168.0.0/16`. If your machines have addresses from such a network, choose another Pod range, for example `10.244.0.0/16`, and use it in every place of the next lesson, also in the Calico file.
+
+Give each machine one network interface in the node network. With a second interface, such as the NAT interface of VirtualBox, the kubelet registers the address of the default route. With VirtualBox this is often `10.0.2.15` on every machine, and then `kubectl logs`, `kubectl exec`, and the Pod network fail. If you cannot avoid the second interface, write `KUBELET_EXTRA_ARGS=--node-ip=<address of this machine>` to `/etc/default/kubelet` (`/etc/sysconfig/kubelet` on RHEL-based systems) before you run kubeadm, and check how your network plugin detects the node address.
 
 ```mermaid What each machine needs before kubeadm runs
 flowchart LR
@@ -71,7 +73,9 @@ The official requirements for each machine:
 | Worker | 10256 | TCP | kube-proxy health check |
 | Worker | 30000-32767 | TCP and UDP | NodePort Services |
 
-The network plugin needs more ports. Calico, for example, uses UDP 4789 for VXLAN and TCP 179 for BGP. Check the documentation of the plugin you choose.
+The network plugin needs more ports. Calico, for example, uses UDP 4789 for VXLAN, TCP 179 for BGP, and TCP 5473 for its Typha component. Check the documentation of the plugin you choose.
+
+RHEL-based systems often run the firewall service `firewalld`, which blocks these ports. kubeadm only prints a warning about it. The [Calico requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) ask you to turn it off, because it can interfere with the rules of Calico: `sudo systemctl disable --now firewalld`. On real servers, protect the nodes with a firewall in front of them, for example the security groups of your cloud.
 
 ## Prepare every machine
 
@@ -142,10 +146,14 @@ curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAI
 sha256sum -c containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum
 sudo tar Cxzvf /usr/local containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz
 sudo mkdir -p /usr/local/lib/systemd/system
-sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/main/containerd.service
+sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service
 curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64
+curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.sha256sum
+sha256sum -c --ignore-missing runc.sha256sum
 sudo install -m 755 runc.amd64 /usr/local/sbin/runc
 ```
+
+Both `sha256sum` commands must print `OK`. The checksum file of runc is signed with PGP, so the second command also prints a warning about improperly formatted lines.
 
 You do not need to install the CNI plugin binaries by hand. The `kubelet` package depends on `kubernetes-cni`, which puts them in `/opt/cni/bin`. On Red Hat-based systems, the kubeadm install step below also sets SELinux to permissive mode, as the official guide requires.
 
@@ -188,7 +196,7 @@ sudo mkdir -p -m 755 /etc/apt/keyrings
 curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.38/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.38/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
 sudo apt-get update
-sudo apt-get install -y kubelet kubeadm kubectl
+sudo apt-get install -y kubelet kubeadm kubectl cri-tools
 sudo apt-mark hold kubelet kubeadm kubectl
 sudo systemctl enable --now kubelet
 ```
@@ -210,7 +218,7 @@ gpgcheck=1
 gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key
 exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
 EOF
-sudo dnf install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+sudo dnf install -y kubelet kubeadm kubectl cri-tools --disableexcludes=kubernetes
 sudo systemctl enable --now kubelet
 ```
 
@@ -223,7 +231,7 @@ After this step the kubelet restarts every few seconds. This is normal: it waits
 
 ### Point crictl at containerd
 
-`crictl` is the CRI command line tool. It comes with the `cri-tools` package. If the command is missing, install `cri-tools` from the same repository. Set the endpoint once, so `crictl` does not try several sockets:
+`crictl` is the CRI command line tool. It comes with the `cri-tools` package. The kubeadm package does not install it for you, so the commands above name `cri-tools`. Set the endpoint once, so `crictl` does not try several sockets:
 
 ```bash
 cat <<EOF | sudo tee /etc/crictl.yaml
@@ -237,7 +245,7 @@ sudo crictl info > /dev/null && echo "crictl can reach containerd"
 
 ## Version rules to remember
 
-kubeadm does not install or upgrade the kubelet and kubectl for you. Install the same minor version of all three packages. The kubelet may be up to three minor versions older than kubeadm, but it must never be newer than the API server. Joining nodes must use the same kubeadm version that created the cluster.
+kubeadm does not install or upgrade the kubelet and kubectl for you. Install the same minor version of all three packages. The kubelet may be up to three minor versions older than kubeadm, but it must never be newer than the API server. The kubeadm version on a joining node must match the version that created the cluster or last upgraded it.
 
 <Callout type="exam">
 In the CKA exam the machines are usually prepared, but a task can ask you to install or fix one piece, for example a held package, a missing `ip_forward` setting, or a kubelet that does not start because of swap. Know where each setting lives: `/etc/sysctl.d/`, `/etc/fstab`, `/etc/containerd/config.toml`, and the `pkgs.k8s.io` repository file. You can open the "Installing kubeadm" page on kubernetes.io during the exam.
@@ -265,7 +273,7 @@ swapon --show
 grep -v '^#' /etc/fstab | grep swap
 sysctl net.ipv4.ip_forward
 systemctl is-active containerd
-sudo containerd config dump | grep SystemdCgroup
+sudo /usr/local/bin/containerd config dump | grep SystemdCgroup
 kubeadm version -o short
 kubelet --version
 kubectl version --client
@@ -278,7 +286,7 @@ Expected results:
 - `hostname` prints `cp1`, and `getent` prints `10.0.0.11 k8s-api`.
 - `swapon --show` and the `grep` on `/etc/fstab` print nothing.
 - `sysctl` prints `net.ipv4.ip_forward = 1`.
-- containerd is `active`, and the config dump shows `SystemdCgroup = true`.
+- containerd is `active`, and the config dump shows `SystemdCgroup = true`. The command uses the full path, because `sudo` on RHEL-based systems does not search `/usr/local/bin`.
 - All versions start with `v1.38` (`Kubernetes v1.38.0` for the kubelet). On a RHEL-based system, `apt-mark` does not exist. There the `exclude` line in `/etc/yum.repos.d/kubernetes.repo` protects the packages.
 - `kubeadm init phase preflight` ends without `[ERROR ...]` lines. It can pull the control plane images, which takes a minute. Read every `[WARNING ...]` line. A warning about the sandbox image means that containerd and kubeadm use different pause images.
 
