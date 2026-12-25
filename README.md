@@ -14,6 +14,8 @@
   </p>
 
   <p>
+    <a href="https://roadmap.devopssolution.site"><strong>Open the website</strong></a>
+    ·
     <a href="docs/CONTENT_GUIDE.md">Content guide</a>
     ·
     <a href="https://github.com/lyduchuy1204/devsecops-roadmap/issues/new/choose">Report a problem</a>
@@ -22,7 +24,7 @@
   </p>
 </div>
 
-![Home page of DevSecOps Roadmap](docs/images/home.png)
+[![Home page of DevSecOps Roadmap](docs/images/home.png)](https://roadmap.devopssolution.site)
 
 ## Table of contents
 
@@ -169,7 +171,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start. Everyone who takes par
 
 ## Deployment
 
-The site is static and runs on [Vercel](https://vercel.com/) with the default Next.js settings.
+The site runs on [Vercel](https://vercel.com/) with the default Next.js settings. Every push to `main` updates <https://roadmap.devopssolution.site>.
 
 | Variable | Required | Description |
 | --- | --- | --- |
