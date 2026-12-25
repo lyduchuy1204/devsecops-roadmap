@@ -1,0 +1,42 @@
+---
+title: Đưa một worker hoạt động trở lại
+---
+
+Node `ops-worker` đang ở trạng thái `NotReady`. Mở shell trên node bằng `docker exec -it ops-worker bash`.
+
+1. Tìm lý do kubelet không chạy. Ghi một dòng log cho thấy lý do đó vào `~/cka-mock-1/12/reason.txt`.
+2. Khắc phục sự cố. Node phải `Ready`, và kubelet phải tự chạy lại sau khi máy reboot.
+
+Không reset node và không join lại node vào cluster.
+
+<Solution>
+
+`kubectl` chỉ cho biết kubelet đã ngừng gửi status. Lý do nằm trên chính node đó.
+
+```bash
+kubectl get nodes
+docker exec ops-worker systemctl status kubelet --no-pager
+docker exec ops-worker systemctl start kubelet
+docker exec ops-worker journalctl -u kubelet -n 20 --no-pager
+```
+
+Log cho biết systemd không tìm thấy `/usr/local/bin/kubelet`. Lưu dòng này lại, rồi tìm đường dẫn thật của kubelet và file đang chứa đường dẫn sai.
+
+```bash
+docker exec ops-worker journalctl -u kubelet --no-pager | grep '/usr/local/bin/kubelet' | tail -n 1 > ~/cka-mock-1/12/reason.txt
+docker exec ops-worker which kubelet
+docker exec ops-worker grep -r 'ExecStart=/usr/local/bin/kubelet' /etc/systemd/system/kubelet.service.d
+```
+
+Sửa đường dẫn trong file drop-in. systemd chỉ đọc lại unit file sau `daemon-reload`. `enable --now` vừa start service vừa bật chế độ tự chạy khi máy khởi động.
+
+```bash
+docker exec ops-worker sh -c "sed -i 's#/usr/local/bin/kubelet#/usr/bin/kubelet#' /etc/systemd/system/kubelet.service.d/*.conf"
+docker exec ops-worker systemctl daemon-reload
+docker exec ops-worker systemctl enable --now kubelet
+kubectl wait --for=condition=Ready node/ops-worker --timeout=90s
+```
+
+Node đang `Ready` nhưng kubelet ở trạng thái disabled thì lần reboot tới sẽ hỏng. Với mọi task dạng này, hãy kiểm tra thêm `systemctl is-enabled kubelet`.
+
+</Solution>
