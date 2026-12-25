@@ -10,7 +10,7 @@ description: Read and edit kubeconfig files, merge several files with KUBECONFIG
 A kubeconfig file has three lists and one pointer:
 
 - `clusters`: API server addresses and the CA certificate that `kubectl` uses to trust each server.
-- `users`: credentials, for example a client certificate and key, a token, or an exec plugin.
+- `users`: credentials, for example a client certificate and key, a token, or an exec plugin (a program that `kubectl` runs to get credentials).
 - `contexts`: named combinations of a cluster, a user, and an optional namespace.
 - `current-context`: the context that `kubectl` uses when you do not pass `--context`.
 
@@ -57,9 +57,9 @@ contexts:
 current-context: dev-frontend
 ```
 
-The fields `certificate-authority`, `client-certificate`, and `client-key` point to files. Relative paths in a kubeconfig file are relative to the location of that file. The variants `certificate-authority-data`, `client-certificate-data`, and `client-key-data` contain the same content, encoded in base64, inside the file. kubeadm, kind, and minikube write the `-data` variants, so one file is enough to reach the cluster.
+The fields `certificate-authority`, `client-certificate`, and `client-key` point to files. Relative paths in a kubeconfig file are relative to the location of that file. The variants `certificate-authority-data`, `client-certificate-data`, and `client-key-data` contain the same content, encoded in base64, inside the file. kubeadm and kind write the `-data` variants, so one file is enough to reach the cluster. minikube writes paths to files in `~/.minikube`.
 
-The addresses and the certificate files in this example do not exist. You can save it as `~/.kube/config-demo` and use it with the commands below that list, change, and switch contexts. A command that contacts one of its clusters ends with a timeout, and `--flatten` stops with `no such file or directory`, because it reads the certificate files.
+The addresses and the certificate files in this example do not exist. You can save it as `~/.kube/config-demo` and use it with the commands below that list, change, and switch contexts. A command that contacts one of its clusters stops with `no such file or directory`, because `kubectl` reads the certificate files. `--flatten` stops with the same error.
 
 ## Where kubectl finds the configuration
 
@@ -97,6 +97,7 @@ A kubeconfig file with an embedded client key or token gives the same access as 
 | Show the merged configuration (secrets hidden) | `kubectl config view` |
 | Show only the entries of the current context | `kubectl config view --minify` |
 | List contexts (the current one has a `*`) | `kubectl config get-contexts` |
+| List only the names of all contexts | `kubectl config get-contexts -o name` |
 | Show the current context | `kubectl config current-context` |
 | Switch to another context | `kubectl config use-context dev-storage` |
 | Change the namespace of the current context | `kubectl config set-context --current --namespace=web` |
@@ -120,8 +121,23 @@ To run one command in another context or namespace without changing the file, us
 kubectl get pods --context test -n kube-system
 ```
 
+When you have tried the example file, run `kubectl config use-context kind-kind`, and then `unset KUBECONFIG`. The `use-context` command writes the context name into `~/.kube/config`. If you leave the name of a context from the example file there, `kubectl` reports in the next terminal that the context does not exist.
+
+### Write the answer to a file
+
+A task can ask you to write such a value to a file. These commands write the names of all contexts, the current context, and the client certificate of the user `kubernetes-admin`. This user is in the kubeconfig of a kubeadm cluster, so run the commands on `cp1`. On the kind cluster, use the user name `kind-kind` instead. The last command checks the certificate:
+
+```bash
+kubectl config get-contexts -o name > /tmp/contexts.txt
+kubectl config current-context > /tmp/current-context.txt
+kubectl config view --raw -o jsonpath='{.users[?(@.name=="kubernetes-admin")].user.client-certificate-data}' | base64 -d > /tmp/admin.crt
+openssl x509 -in /tmp/admin.crt -noout -subject
+```
+
+The third command selects the user by name, reads the certificate, and decodes the base64 data. Without `--raw` you get only the text `DATA+OMITTED`. If the task gives you a separate kubeconfig file, add `--kubeconfig=FILE` to each command.
+
 <Callout type="exam">
-In the exam, check where you are before each task: run `kubectl config current-context`, and check the namespace that the task asks for. Many tasks are about one namespace. Set it once with `kubectl config set-context --current --namespace=NAME`, or add `-n NAME` to every command. Work in the wrong namespace gets no points.
+In the exam, every task starts with the `ssh` command to the host of the task. Then run `kubectl config current-context` and check the namespace that the task asks for. Set it once with `kubectl config set-context --current --namespace=NAME`, or add `-n NAME` to every command. Work on the wrong host or in the wrong namespace gets no points.
 </Callout>
 
 ## Kubeconfig files on a kubeadm cluster
@@ -145,6 +161,31 @@ sudo chown $(id -u):$(id -g) $HOME/.kube/config
 
 As root you can also run `export KUBECONFIG=/etc/kubernetes/admin.conf`. Keep `super-admin.conf` in a safe place and do not give `admin.conf` to other people. Create a kubeconfig with fewer rights for each person instead. The certificates in these files are covered in [Cluster certificates](/learn/kubernetes/security/cluster-certificates), and the setup with `kubeadm init` in [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 
+### Use the kubeadm cluster from your own computer
+
+Until now, `kubectl` for the kubeadm cluster runs only on `cp1`. Some later labs run it on your own computer and log in to a node only when a task needs it, like in the exam. Copy `admin.conf` to your computer. The file contains the address `https://k8s-api:6443`, so your computer must know this name, too. Use the address of your `cp1`, or the address of `lb` if you built the HA cluster:
+
+```bash
+multipass exec cp1 -- sudo cat /etc/kubernetes/admin.conf > ~/.kube/kubeadm.conf
+chmod 600 ~/.kube/kubeadm.conf
+echo '10.0.0.11 k8s-api' | sudo tee -a /etc/hosts
+```
+
+Without Multipass, the first command is `ssh cp1 sudo cat /etc/kubernetes/admin.conf > ~/.kube/kubeadm.conf`. Now join this file with your existing kubeconfig and switch to the new context:
+
+```bash
+(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/kubeadm.conf" kubectl config view --flatten > "$HOME/.kube/merged-config")
+cp ~/.kube/config ~/.kube/config.bak
+mv ~/.kube/merged-config ~/.kube/config
+kubectl config get-contexts
+kubectl config use-context kubernetes-admin@kubernetes
+kubectl get nodes
+```
+
+The last command lists `cp1`, `worker1`, and `worker2`. Go back to the kind cluster with `kubectl config use-context kind-kind`.
+
+Where a lab shows `ssh worker1`, a Multipass user runs `multipass shell worker1`. For one command, write `multipass exec worker1 -- sudo COMMAND`.
+
 ## A kubeconfig for a new user
 
 A user who logs in with a client certificate needs three things in the kubeconfig: the cluster entry, a user entry with the certificate and key, and a context. When the user has `jane.key` and a signed `jane.crt` (the [Authentication](/learn/kubernetes/security/authentication) lesson shows how to get the certificate with the CertificateSigningRequest API), add the user and a context:
@@ -159,7 +200,13 @@ kubectl --context jane@kubernetes auth whoami
 
 ## kubectl inside a Pod
 
-A Pod usually has no kubeconfig file. When `kubectl` finds no kubeconfig, it checks whether it runs in a Pod: if the environment variables `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` are set and the file `/var/run/secrets/kubernetes.io/serviceaccount/token` exists, it uses **in-cluster configuration**. A kubeconfig file inside the container, or a `KUBECONFIG` variable, wins over the in-cluster configuration. It sends requests to the API server address from the environment variables, authenticates with the ServiceAccount token, trusts the CA in `ca.crt` in the same folder, and uses the namespace of the Pod as the default namespace. Client libraries such as client-go do the same.
+A Pod usually has no kubeconfig file. Then `kubectl` and client libraries such as client-go use the **in-cluster configuration**:
+
+- The address of the API server comes from the environment variables `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`.
+- The credential is the ServiceAccount token in `/var/run/secrets/kubernetes.io/serviceaccount/token`. The CA is in the file `ca.crt` in the same folder.
+- The default namespace is the namespace of the Pod.
+
+A kubeconfig file inside the container, or a `KUBECONFIG` variable, wins over the in-cluster configuration.
 
 The permissions come from the ServiceAccount of the Pod. See [Service accounts](/learn/kubernetes/security/service-accounts).
 
@@ -167,13 +214,15 @@ The permissions come from the ServiceAccount of the Pod. See [Service accounts](
 
 <Lab title="Add a context with a default namespace and switch to it">
 
-Use any cluster, for example a kind or minikube cluster.
+Use a kind or kubeadm cluster. On minikube, step 4 does not work, because its kubeconfig holds no certificate data.
 
 1. Create the namespace `team-a`.
 2. Add a context named `team-a` that uses the same cluster and user as your current context and has the default namespace `team-a`.
-3. Switch to the new context and create a Pod named `web` with the image `nginx:1.29` without `-n`.
-4. Prove that the Pod is in `team-a`.
-5. Switch back to the original context, then delete the context and the namespace `team-a`.
+3. Write the names of all contexts to `/tmp/contexts.txt`, one name on each line.
+4. Write the decoded client certificate of the user of your current context to `/tmp/user.crt`.
+5. Switch to the new context and create a Pod named `web` with the image `nginx:1.29` without `-n`.
+6. Prove that the Pod is in `team-a`.
+7. Switch back to the original context, then delete the context and the namespace `team-a`.
 
 <Solution>
 
@@ -192,6 +241,15 @@ On a kind cluster named `kind`, both values are `kind-kind`. Create the namespac
 kubectl create namespace team-a
 kubectl config set-context team-a --cluster="$CTX_CLUSTER" --user="$CTX_USER" --namespace=team-a
 kubectl config get-contexts
+```
+
+Write the two files. With `--minify`, the output has only the user of the current context, so you need no filter by name:
+
+```bash
+kubectl config get-contexts -o name > /tmp/contexts.txt
+kubectl config view --minify --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > /tmp/user.crt
+cat /tmp/contexts.txt
+openssl x509 -in /tmp/user.crt -noout -subject
 ```
 
 Switch and create the Pod:
@@ -225,5 +283,6 @@ kubectl delete namespace team-a
 - A kubeconfig file has `clusters`, `users`, `contexts`, and a `current-context`. A context joins one cluster, one user, and one namespace.
 - `kubectl` uses `--kubeconfig` if you pass it, otherwise the merged files in `KUBECONFIG`, otherwise `~/.kube/config`. When files are merged, the first file that sets a value wins.
 - Use `kubectl config use-context` to switch clusters and `kubectl config set-context --current --namespace=NAME` to change the default namespace.
+- `kubectl config get-contexts -o name` prints only the names. `kubectl config view --raw` with `-o jsonpath` and `base64 -d` gives you a decoded certificate.
 - kubeadm writes `admin.conf`, `super-admin.conf`, `kubelet.conf`, and component files to `/etc/kubernetes`. Keep them private.
 - Inside a Pod, `kubectl` and client libraries use in-cluster configuration with the ServiceAccount token.

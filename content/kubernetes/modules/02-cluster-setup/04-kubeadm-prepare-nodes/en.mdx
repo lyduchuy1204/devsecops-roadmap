@@ -1,13 +1,15 @@
 ---
 title: "kubeadm: Prepare the Nodes"
-description: Prepare three Linux machines for kubeadm. Check the requirements, turn off swap, enable IP forwarding, install containerd, and install kubeadm, kubelet, and kubectl v1.38.
+description: Create three Linux machines for kubeadm. Turn off swap, set kernel parameters, install a container runtime, and install kubeadm, kubelet, and kubectl v1.37.
 ---
 
 kubeadm builds a cluster on machines that you already have. It does not install the container runtime, it does not change kernel settings, and it does not install itself. This lesson prepares three machines so that the next lesson can run `kubeadm init` and `kubeadm join` without errors.
 
+You install Kubernetes v1.37, the version of the CKA exam. A later lesson [upgrades this cluster](/learn/kubernetes/cluster-setup/cluster-upgrade) to v1.38.
+
 ## The lab topology
 
-The next three lessons use the same machines, names, and addresses. Use virtual machines on your laptop or in a cloud, with Ubuntu 24.04 or a RHEL-based distribution such as Rocky Linux 9.
+The next lessons use the same machines, names, and addresses. The machines run Ubuntu 24.04 or a RHEL-based distribution such as Rocky Linux 9.
 
 | Host | IP address | Role | Minimum size |
 | --- | --- | --- | --- |
@@ -17,29 +19,57 @@ The next three lessons use the same machines, names, and addresses. Use virtual 
 
 The cluster also needs a stable name for the API server: `k8s-api`. For now it points to `cp1`. In the lesson about a [highly available control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) you move this name to a load balancer at `10.0.0.10`, and you add `cp2` (`10.0.0.12`) and `cp3` (`10.0.0.13`).
 
-Other address ranges of the course cluster:
+### Create the machines
 
-- Pod network: `192.168.0.0/16`, the default of the Calico network plugin that the next lesson installs.
-- Service network: `10.96.0.0/12`, the kubeadm default.
+You can use any virtual machines, on your computer or in a cloud. [Multipass](https://multipass.run) creates Ubuntu machines on Linux, macOS, and Windows. Install it (on Ubuntu with `sudo snap install multipass`) and run these commands on your computer. The three machines need 6 GB of memory and use about 11 GB of disk space. `--disk 20G` is the maximum size of each disk, not the space that it uses at once:
 
-These ranges must not overlap with the node network `10.0.0.0/24`. Many home routers use a network inside `192.168.0.0/16`. If your machines have addresses from such a network, choose another Pod range, for example `10.244.0.0/16`, and use it in every place of the next lesson, also in the Calico file.
+```bash
+multipass launch 24.04 --name cp1 --zone zone1 --cpus 2 --memory 2G --disk 20G
+multipass launch 24.04 --name worker1 --zone zone1 --cpus 1 --memory 2G --disk 20G
+multipass launch 24.04 --name worker2 --zone zone1 --cpus 1 --memory 2G --disk 20G
+multipass list
+```
 
-Give each machine one network interface in the node network. With a second interface, such as the NAT interface of VirtualBox, the kubelet registers the address of the default route. With VirtualBox this is often `10.0.2.15` on every machine, and then `kubectl logs`, `kubectl exec`, and the Pod network fail. If you cannot avoid the second interface, write `KUBELET_EXTRA_ARGS=--node-ip=<address of this machine>` to `/etc/default/kubelet` (`/etc/sysconfig/kubelet` on RHEL-based systems) before you run kubeadm, and check how your network plugin detects the node address.
+- `--zone zone1` puts all machines into the same network. The option exists since Multipass 1.17.
+- `multipass list` prints the addresses. `multipass shell cp1` opens a shell on `cp1`. Use this command where a lesson says `ssh cp1`.
+- A Multipass machine writes a new `/etc/hosts` at every start, and your changes are lost. Turn this off on each machine with `sudo touch /etc/cloud/cloud-init.disabled`.
+- On a Mac with an Apple chip, the machines have ARM processors. Use the `arm64` files in all downloads of this course.
+
+### When your addresses are different
+
+Your machines usually have other addresses than the table. Run `ip -4 addr` on a machine to see its address. Use your addresses instead of the course addresses in all these places:
+
+- the file `/etc/hosts` in this lesson,
+- `advertiseAddress` in the next lesson,
+- the load balancer file and the join commands in the lesson about the highly available control plane,
+- the restore command in the etcd lesson.
+
+Three networks must not overlap:
+
+- the node network, here `10.0.0.0/24`,
+- the Pod network `192.168.0.0/16`, the default of the network plugin Calico,
+- the Service network `10.96.0.0/16`.
+
+Multipass on macOS and many home routers use a network inside `192.168.0.0/16`. If your machines have such addresses, choose the Pod network `10.244.0.0/16`, and use it in every place of the next lesson, also in the Calico file.
+
+Give each machine only one network interface. With a second one, such as the NAT interface of VirtualBox, the kubelet can register the wrong address, often `10.0.2.15` on every machine. Then `kubectl logs`, `kubectl exec`, and the Pod network fail. If you cannot avoid the second interface, write `KUBELET_EXTRA_ARGS=--node-ip=<address of this machine>` to `/etc/default/kubelet` (`/etc/sysconfig/kubelet` on RHEL-based systems) before you run kubeadm.
+
+All three machines get the same preparation:
 
 <Diagram name="prepare-every-machine" />
-
-All three machines get the same software. The difference comes later: `kubeadm init` turns `cp1` into a control plane node, and `kubeadm join` turns the workers into nodes. The components that kubeadm starts are explained in [Control plane components](/learn/kubernetes/core-concepts/control-plane-components) and [Node components](/learn/kubernetes/core-concepts/node-components).
 
 ## Requirements
 
 The official requirements for each machine:
 
 - A compatible Linux host with `glibc` (Debian-based and Red Hat-based distributions are documented).
-- 2 GB of RAM or more per machine. The kubeadm preflight check on a control plane node fails below about 1700 MB.
+- 2 GB of RAM or more per machine. On a control plane node, kubeadm stops below about 1700 MB.
 - 2 CPUs or more on control plane machines.
 - Full network connectivity between all machines, on a public or private network.
 - A unique hostname, MAC address, and `product_uuid` on every node. Cloned virtual machines often share them.
 - The required ports are open.
+
+kubeadm tests many of these points before it changes a machine. These tests are the **preflight checks**. You can run only them with `sudo kubeadm init phase preflight`. In a lab you can turn a failed check into a warning by its name, for example `--ignore-preflight-errors=NumCPU` on a machine with one CPU. The name is in the error message.
 
 ### Required ports
 
@@ -113,25 +143,26 @@ sudo sysctl --system
 sysctl net.ipv4.ip_forward
 ```
 
-The last command prints `net.ipv4.ip_forward = 1`. The current Kubernetes documentation lists only this setting. Older guides also load the `overlay` and `br_netfilter` kernel modules. The containerd systemd unit loads `overlay` itself. Load other modules only when your network plugin documentation asks for them.
+The last command prints `net.ipv4.ip_forward = 1`. The file in `/etc/sysctl.d/` keeps the value after a reboot, and `sysctl --system` applies it now. The current Kubernetes documentation lists only this parameter. Older guides and some tasks ask for more: see "Prepare a host from a list of requirements" below.
 
 ### Install containerd and runc
 
-Kubernetes talks to the container runtime through the Container Runtime Interface (CRI). This course uses containerd. Install the official release binaries, which work on Debian-based and RHEL-based systems. Check the [containerd releases](https://github.com/containerd/containerd/releases) and the [runc releases](https://github.com/opencontainers/runc/releases) for newer versions. The example uses the `amd64` files.
+Kubernetes talks to the container runtime through the Container Runtime Interface (CRI). This course uses containerd. Install the official release binaries, which work on Debian-based and RHEL-based systems. Check the [containerd releases](https://github.com/containerd/containerd/releases) and the [runc releases](https://github.com/opencontainers/runc/releases) for newer versions.
 
 ```bash
+ARCH=amd64   # arm64 on an ARM machine
 CONTAINERD_VERSION=2.4.4
 RUNC_VERSION=1.6.1
-curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz
-curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum
-sha256sum -c containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum
-sudo tar Cxzvf /usr/local containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz
+curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz
+curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz.sha256sum
+sha256sum -c containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz.sha256sum
+sudo tar Cxzvf /usr/local containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz
 sudo mkdir -p /usr/local/lib/systemd/system
 sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service
-curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64
+curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.${ARCH}
 curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.sha256sum
 sha256sum -c --ignore-missing runc.sha256sum
-sudo install -m 755 runc.amd64 /usr/local/sbin/runc
+sudo install -m 755 runc.${ARCH} /usr/local/sbin/runc
 ```
 
 Both `sha256sum` commands must print `OK`. The checksum file of runc is signed with PGP, so the second command also prints a warning about improperly formatted lines.
@@ -157,15 +188,17 @@ In containerd 2.x the setting is in this section of `config.toml`:
   SystemdCgroup = true
 ```
 
-You do not set the driver for the kubelet. Since Kubernetes v1.34 the kubelet asks the runtime for its cgroup driver over the CRI, and containerd 2.x answers. The default CRI socket is `unix:///run/containerd/containerd.sock`. Check the cgroup version of the machine with `stat -fc %T /sys/fs/cgroup/`. The output `cgroup2fs` means cgroup v2. cgroup v1 is deprecated, and the kubelet does not start on a cgroup v1 node by default.
+You do not set the driver for the kubelet. Since Kubernetes v1.34 the kubelet asks the runtime for its cgroup driver over the CRI, and containerd 2.x answers. The default CRI socket is `unix:///run/containerd/containerd.sock`.
+
+Check the cgroup version of the machine with `stat -fc %T /sys/fs/cgroup/`. The output `cgroup2fs` means cgroup v2. cgroup v1 is deprecated, and the kubelet does not start on a cgroup v1 node by default.
 
 <Callout type="note" title="Sandbox (pause) image">
-Every Pod starts with a small sandbox container, the pause image. containerd 2.4 and kubeadm v1.38 both use `registry.k8s.io/pause:3.10.2`. If your containerd uses another tag, `kubeadm init` prints a warning. You can set the image in `config.toml` under `[plugins.'io.containerd.cri.v1.images'.pinned_images]` with the key `sandbox`, then restart containerd.
+Every Pod starts with a small sandbox container, the pause image. containerd 2.4 and kubeadm v1.37 both use `registry.k8s.io/pause:3.10.2`. If your containerd uses another tag, `kubeadm init` prints a warning. Then set the key `sandbox` under `[plugins.'io.containerd.cri.v1.images'.pinned_images]` in `config.toml` and restart containerd.
 </Callout>
 
 ### Install kubeadm, kubelet, and kubectl
 
-The packages come from the community repository `pkgs.k8s.io`. Each Kubernetes minor version has its own repository, so the URL contains `v1.38`.
+The packages come from the community repository `pkgs.k8s.io`. Each Kubernetes minor version has its own repository, so the URL contains `v1.37`. The commands below install the newest patch version of v1.37. This course uses 1.37.4. If you get a newer patch, write it in place of `1.37.4` in the next lessons.
 
 <Tabs labels={["Debian and Ubuntu", "RHEL, Rocky, and Fedora"]}>
 <Tab>
@@ -174,8 +207,8 @@ The packages come from the community repository `pkgs.k8s.io`. Each Kubernetes m
 sudo apt-get update
 sudo apt-get install -y apt-transport-https ca-certificates curl gpg
 sudo mkdir -p -m 755 /etc/apt/keyrings
-curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.38/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.38/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
+curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
 sudo apt-get update
 sudo apt-get install -y kubelet kubeadm kubectl cri-tools
 sudo apt-mark hold kubelet kubeadm kubectl
@@ -193,10 +226,10 @@ sudo sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config
 cat <<EOF | sudo tee /etc/yum.repos.d/kubernetes.repo
 [kubernetes]
 name=Kubernetes
-baseurl=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/
+baseurl=https://pkgs.k8s.io/core:/stable:/v1.37/rpm/
 enabled=1
 gpgcheck=1
-gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key
+gpgkey=https://pkgs.k8s.io/core:/stable:/v1.37/rpm/repodata/repomd.xml.key
 exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
 EOF
 sudo dnf install -y kubelet kubeadm kubectl cri-tools --disableexcludes=kubernetes
@@ -228,8 +261,60 @@ sudo crictl info > /dev/null && echo "crictl can reach containerd"
 
 kubeadm does not install or upgrade the kubelet and kubectl for you. Install the same minor version of all three packages. The kubelet may be up to three minor versions older than kubeadm, but it must never be newer than the API server. The kubeadm version on a joining node must match the version that created the cluster or last upgraded it.
 
+## Prepare a host from a list of requirements
+
+The machines of the course cluster are ready now. You can go on with the next lesson and come back to this section when you prepare for the exam.
+
+The CKA curriculum has the point "Prepare underlying infrastructure for installing a Kubernetes cluster". A task can give you a host, a package file, and a list of kernel parameters. Every setting must be active now and also after a reboot:
+
+| | Active now | Active after a reboot |
+| --- | --- | --- |
+| Service | `systemctl start NAME` | `systemctl enable NAME` |
+| Kernel module | `modprobe NAME` | A file in `/etc/modules-load.d/` |
+| Kernel parameter | `sysctl -w NAME=VALUE` | A file in `/etc/sysctl.d/` |
+
+Two commands do both at once: `systemctl enable --now NAME` for a service, and `sysctl --system` after you wrote the file for a parameter.
+
+### Install a runtime from a package file
+
+The usual example is **cri-dockerd**. Docker Engine does not implement the CRI, so the kubelet cannot use it directly. The service cri-dockerd translates between them. `dpkg -i` installs a local `.deb` file:
+
+```bash
+sudo dpkg -i ./cri-dockerd.deb
+sudo systemctl enable --now cri-docker.service
+systemctl is-active cri-docker.service
+```
+
+The name of the service can be different from the name of the package. `dpkg -L cri-dockerd | grep systemd` lists the unit files that the package installed.
+
+### Load a module and set kernel parameters
+
+The parameters `net.bridge.*` send the traffic of Linux bridges through iptables. They exist only when the kernel module `br_netfilter` is loaded. Without it, `sysctl` answers `No such file or directory`.
+
+```bash
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+sudo modprobe br_netfilter
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+EOF
+sudo sysctl --system
+sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
+```
+
+### Choose the runtime for kubeadm
+
+The package of Docker Engine also installs containerd. Then kubeadm finds two runtimes and stops with `found multiple CRI endpoints on the host`. Name the socket of the runtime that you want:
+
+```bash
+sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock
+```
+
+`kubeadm join` and `kubeadm reset` have the same flag. The nodes of the course cluster have only containerd, so they do not need it.
+
 <Callout type="exam">
-In the CKA exam the machines are usually prepared, but a task can ask you to install or fix one piece, for example a held package, a missing `ip_forward` setting, or a kubelet that does not start because of swap. Know where each setting lives: `/etc/sysctl.d/`, `/etc/fstab`, `/etc/containerd/config.toml`, and the `pkgs.k8s.io` repository file. You can open the "Installing kubeadm" page on kubernetes.io during the exam.
+In the CKA exam the machines are usually prepared, but a task can ask you to install or fix one piece, for example a held package, a missing kernel parameter, or a kubelet that does not start because of swap. Know where each setting lives: `/etc/sysctl.d/`, `/etc/modules-load.d/`, `/etc/fstab`, `/etc/containerd/config.toml`, and the `pkgs.k8s.io` repository file. You can open the pages "Installing kubeadm" and "Container Runtimes" on kubernetes.io during the exam.
 </Callout>
 
 ## Check a node
@@ -242,7 +327,7 @@ Use the machine `cp1` that you prepared in this lesson. Prove each of these poin
 2. No swap is active, also after a reboot.
 3. IPv4 forwarding is on.
 4. containerd is running and uses the systemd cgroup driver.
-5. kubeadm, kubelet, and kubectl are v1.38 and held.
+5. kubeadm, kubelet, and kubectl are v1.37 and held.
 6. The kubeadm preflight checks pass.
 
 <Solution>
@@ -268,7 +353,7 @@ Expected results:
 - `swapon --show` and the `grep` on `/etc/fstab` print nothing.
 - `sysctl` prints `net.ipv4.ip_forward = 1`.
 - containerd is `active`, and the config dump shows `SystemdCgroup = true`. The command uses the full path, because `sudo` on RHEL-based systems does not search `/usr/local/bin`.
-- All versions start with `v1.38` (`Kubernetes v1.38.0` for the kubelet). On a RHEL-based system, `apt-mark` does not exist. There the `exclude` line in `/etc/yum.repos.d/kubernetes.repo` protects the packages.
+- All versions start with `v1.37` (`Kubernetes v1.37.4` for the kubelet). On a RHEL-based system, `apt-mark` does not exist. There the `exclude` line in `/etc/yum.repos.d/kubernetes.repo` protects the packages.
 - `kubeadm init phase preflight` ends without `[ERROR ...]` lines. It can pull the control plane images, which takes a minute. Read every `[WARNING ...]` line. A warning about the sandbox image means that containerd and kubeadm use different pause images. RHEL 9 and Rocky Linux 9 show a warning that kernel release 5.14 is unsupported. This kernel is not in the list that kubeadm checks, but the cluster of this course works with it.
 
 On `worker1` and `worker2`, run the same commands except the last one. The preflight phase above checks control plane requirements, such as 2 CPUs and free ports 6443, 10257, and 10259.
@@ -277,10 +362,60 @@ On `worker1` and `worker2`, run the same commands except the last one. The prefl
 
 </Lab>
 
+<Lab title="Prepare a host with Docker Engine and cri-dockerd">
+
+Use a separate machine, because a second runtime disturbs the nodes of your cluster. With Multipass, create it with `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`. On this machine, install Docker Engine and download the package file:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y docker.io
+curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_amd64.deb
+```
+
+Now prepare the host:
+
+1. Install the package file `/tmp/cri-dockerd.deb`.
+2. Its service runs now and after every reboot.
+3. `net.ipv4.ip_forward` and `net.bridge.bridge-nf-call-iptables` have the value `1`, now and after every reboot.
+4. Reboot the machine and prove points 2 and 3.
+
+<Solution>
+
+Find the name of the service with `dpkg -L`, then make every setting permanent:
+
+```bash
+sudo dpkg -i /tmp/cri-dockerd.deb
+dpkg -L cri-dockerd | grep systemd
+sudo systemctl enable --now cri-docker.service
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+sudo modprobe br_netfilter
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+EOF
+sudo sysctl --system
+sudo reboot
+```
+
+Connect to the machine again and check:
+
+```bash
+systemctl is-enabled cri-docker.service
+systemctl is-active cri-docker.service
+sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables
+```
+
+The service is `enabled` and `active`, and both parameters are `1`. Remove the machine with `multipass delete --purge extra` when you do not need it any more.
+
+</Solution>
+
+</Lab>
+
 ## Summary
 
-- The course cluster has `cp1` (`10.0.0.11`), `worker1` (`10.0.0.21`), and `worker2` (`10.0.0.22`). The name `k8s-api` is the stable API endpoint.
+- The course cluster has the machines `cp1`, `worker1`, and `worker2`. The name `k8s-api` is the stable API endpoint.
 - Each machine needs a unique hostname, MAC address, and `product_uuid`, open ports, swap off, and `net.ipv4.ip_forward = 1`.
 - containerd runs with `SystemdCgroup = true`. The kubelet detects the cgroup driver from containerd.
-- kubeadm, kubelet, and kubectl come from `pkgs.k8s.io/core:/stable:/v1.38/` and are held at their version.
+- kubeadm, kubelet, and kubectl come from `pkgs.k8s.io/core:/stable:/v1.37/` and are held at their version.
+- `systemctl enable`, `/etc/modules-load.d/`, and `/etc/sysctl.d/` keep settings after a reboot. `--cri-socket` selects the runtime when a machine has two.
 - Next: [create the cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).

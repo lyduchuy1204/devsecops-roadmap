@@ -3,7 +3,7 @@ title: kubectl cơ bản
 description: Dùng kubectl để đọc, tạo, thay đổi và xóa object, chọn đúng output format và sinh manifest bằng dry run.
 ---
 
-`kubectl` là công cụ dòng lệnh của Kubernetes API. Nó đọc một file kubeconfig, gửi HTTPS request tới `kube-apiserver` rồi in kết quả. Bạn giải gần như mọi task của kỳ thi CKA và CKAD bằng công cụ này.
+`kubectl` là công cụ dòng lệnh của Kubernetes API. Nó đọc địa chỉ của cluster và credential của bạn từ một file kubeconfig, gửi HTTPS request tới `kube-apiserver` rồi in kết quả. Bạn giải gần như mọi task của kỳ thi CKA và CKAD bằng công cụ này.
 
 ## kubectl nói chuyện với cluster như thế nào
 
@@ -33,7 +33,7 @@ kubectl [command] [TYPE] [NAME] [flags]
 - `NAME`: tên của một object. Nếu không có tên, `get` và `describe` áp dụng cho mọi object thuộc loại đó. `delete` cần có tên, label selector hoặc `--all`.
 - `flags`: các tùy chọn như `-n demo` hoặc `-o yaml`.
 
-Các ví dụ trong bài dùng một Pod `web`, một Deployment và một Service cùng tên `api`. Hãy tạo chúng ngay bây giờ. Phần "Tạo và thay đổi object" giải thích các lệnh này:
+Các ví dụ trong bài dùng một Pod `web`, một Deployment và một Service cùng tên `api`. Hãy tạo chúng ngay bây giờ trên cluster luyện tập. Phần "Tạo và thay đổi object" giải thích ba lệnh đầu. `kubectl wait` chờ tới khi Pod sẵn sàng:
 
 ```bash
 kubectl run web --image=nginx:1.28 --port=80 --labels=app=web
@@ -61,7 +61,10 @@ Lệnh nào cũng có sẵn phần trợ giúp kèm ví dụ, chẳng hạn `kub
 | Imperative object configuration | `kubectl create -f api.yaml`, `kubectl replace -f api.yaml` | File lưu trong Git. Bạn vẫn tự chọn thao tác. |
 | Declarative object configuration | `kubectl apply -f api.yaml` | File hoặc cả thư mục. kubectl tự xác định cần tạo hay cần thay đổi gì. |
 
-`kubectl create` thất bại với lỗi `AlreadyExists` khi object đã tồn tại. `kubectl apply` tạo object hoặc cập nhật nó, nên bạn chạy lại bao nhiêu lần cũng được. `apply` còn giữ lại những thay đổi mà người khác đã thực hiện trên object đang có trong cluster, trong khi `replace` ghi đè toàn bộ object. Mỗi object chỉ nên được quản lý bằng một kỹ thuật.
+`kubectl create` thất bại với lỗi `AlreadyExists` khi object đã tồn tại. `kubectl apply` tạo object hoặc cập nhật nó, nên bạn chạy lại bao nhiêu lần cũng được. Mỗi object chỉ nên được quản lý bằng một kỹ thuật, vì chúng xử lý thay đổi của người khác theo cách khác nhau:
+
+- `apply` đặt lại mọi field có trong file của bạn. Ví dụ, `replicas: 3` trong file ghi đè một lệnh `kubectl scale` trước đó. Field chưa từng có trong file, chẳng hạn một label do đồng nghiệp thêm vào, giữ nguyên giá trị. Khi bạn xóa một field khỏi file, lần `apply` tiếp theo gỡ field đó khỏi object, và giá trị mặc định của nó lại có hiệu lực.
+- `replace` ghi đè toàn bộ object. Label của đồng nghiệp sẽ mất.
 
 ## Đọc object
 
@@ -73,7 +76,33 @@ kubectl describe pod web
 kubectl get pods --watch   # dừng bằng Ctrl+C
 ```
 
-`get` in một bảng, mỗi object một dòng. `describe` in chi tiết của một object ở dạng dễ đọc, cuối output là các event gần đây. Khi có gì đó không chạy, hãy đọc event trước tiên.
+`get` in một bảng, mỗi object một dòng:
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE
+api-778c4fcf69-5dzw8   1/1     Running   0          14s
+api-778c4fcf69-r59kh   1/1     Running   0          14s
+api-778c4fcf69-x6drf   1/1     Running   0          14s
+web                    1/1     Running   0          14s
+```
+
+- `READY`: số container đã sẵn sàng trên tổng số container của Pod.
+- `STATUS`: trạng thái ngắn gọn, ví dụ `Pending`, `Running` hoặc lý do của một lỗi.
+- `RESTARTS`: số lần container của Pod được khởi động lại sau khi dừng.
+- `AGE`: thời gian từ lúc Pod được tạo.
+
+`describe` in chi tiết của một object ở dạng dễ đọc. Cuối output là các event gần đây, tức những bước Kubernetes đã làm. Khi có gì đó không chạy, hãy đọc event trước tiên:
+
+```text
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  15s   default-scheduler  Successfully assigned default/web to kind-worker2
+  Normal  Pulling    14s   kubelet            spec.containers{web}: Pulling image "nginx:1.28"
+  Normal  Pulled     11s   kubelet            spec.containers{web}: Successfully pulled image "nginx:1.28" in 3.498s ...
+  Normal  Created    11s   kubelet            spec.containers{web}: Container created
+  Normal  Started    11s   kubelet            spec.containers{web}: Container started
+```
 
 ### Output format
 
@@ -114,14 +143,16 @@ Cách đọc một biểu thức JSONPath:
 ```bash
 kubectl get pods -l app=web
 kubectl get pods -l 'env in (dev,qa)' --show-labels
-kubectl get pods -A --field-selector spec.nodeName=worker1
+kubectl get pods -A --field-selector spec.nodeName=kind-worker
 kubectl get pods --field-selector status.phase!=Running
 kubectl get pods --sort-by=.metadata.creationTimestamp
 kubectl get pv --sort-by=.spec.capacity.storage
 kubectl get pods --no-headers | wc -l
 ```
 
-`-l` lọc theo label, còn `--field-selector` lọc theo field. `--sort-by` nhận một biểu thức JSONPath và sắp xếp theo field đó. `--no-headers` bỏ dòng tiêu đề, nhờ vậy bạn đếm được số dòng. Hãy thay `worker1` bằng tên một node của bạn.
+`-l` lọc theo label, còn `--field-selector` lọc theo field. `--sort-by` nhận một biểu thức JSONPath và sắp xếp theo field đó. `--no-headers` bỏ dòng tiêu đề, nhờ vậy bạn đếm được số dòng. `pv` là short name của PersistentVolume, một kind dành cho storage. Nếu node của bạn có tên khác, hãy thay `kind-worker`.
+
+Một số lệnh in `No resources found`. Đây không phải là lỗi. Ví dụ, ở đây không Pod nào có label `env`, và cluster mới chưa có PersistentVolume.
 
 ## Tạo và thay đổi object
 
@@ -137,14 +168,14 @@ kubectl create configmap app-config --from-literal=MODE=dev
 
 ### Sinh manifest bằng dry run
 
-Nhiều thiết lập không có flag tương ứng, ví dụ probe và volume. Đừng bắt đầu từ một file trống. Hãy để kubectl viết phiên bản đầu tiên của manifest:
+Nhiều thiết lập không có flag tương ứng, ví dụ health check và storage. Đừng bắt đầu từ một file trống. Hãy để kubectl viết phiên bản đầu tiên của manifest:
 
 ```bash
 kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
 kubectl run web --image=nginx:1.28 --port=80 --labels=app=web --dry-run=client -o yaml > web.yaml
 ```
 
-`--dry-run=client` dựng object rồi in ra. Không có gì được gửi tới cluster. `--dry-run=server` gửi request đi, API server chạy đủ mọi bước kiểm tra nhưng không lưu gì.
+`--dry-run=client` dựng object rồi in ra. kubectl không gửi object này tới cluster. `--dry-run=server` gửi request đi, API server chạy đủ mọi bước kiểm tra nhưng không lưu gì.
 
 File được sinh ra trông tương tự như sau:
 
@@ -202,8 +233,14 @@ kubectl replace --force -f web.yaml
 ```
 
 - `edit` mở object đang có trong cluster bằng một editor và gửi thay đổi khi bạn lưu. Editor được lấy từ `KUBE_EDITOR` hoặc `EDITOR`. Trên Linux, mặc định là `vi`.
-- `patch` thay đổi một vài field mà không cần editor. Type mặc định là `strategic`. Hai type còn lại là `merge` và `json`.
+- `patch` thay đổi một vài field mà không cần editor. Flag `--type` quyết định dữ liệu của bạn được kết hợp với object ra sao, xem bảng bên dưới.
 - `replace` gửi toàn bộ object từ một file. `replace --force` xóa object rồi tạo lại.
+
+| `--type` | Điều gì xảy ra |
+| --- | --- |
+| `strategic` (mặc định) | Bạn chỉ gửi những field cần đổi. Trong danh sách container, mục bạn gửi thay đổi container có cùng `name`, còn các container khác được giữ nguyên. |
+| `merge` | Bạn chỉ gửi những field cần đổi. Một danh sách trong dữ liệu của bạn thay thế toàn bộ danh sách cũ. |
+| `json` | Bạn gửi một danh sách thao tác. Mỗi thao tác có `op`, ví dụ `add`, `replace` hoặc `remove`, và `path` của field. |
 
 Hầu hết field của một Pod đang chạy không thể thay đổi. Khi API server từ chối thao tác `edit`, kubectl lưu bản bạn vừa sửa vào một file tạm và in ra đường dẫn. Hãy dùng file này với `kubectl replace --force -f` để tạo lại Pod cùng với thay đổi đó.
 
@@ -268,7 +305,7 @@ kubectl còn đọc một file preference riêng là `~/.kube/kuberc`, tính nă
 
 <Lab title="Sinh manifest bằng dry run và truy vấn bằng JSONPath">
 
-Bạn cần một cluster đang chạy và `kubectl`. Hãy làm việc trong một namespace mới tên `lab-kubectl`.
+Hãy dùng cluster luyện tập và làm việc trong một namespace mới tên `lab-kubectl`.
 
 1. Đừng viết YAML bằng tay. Hãy sinh file `shop.yaml` cho một Deployment tên `shop` dùng image `nginx:1.28` và có 3 replica. Thêm label `tier: frontend` vào Pod template trong file, rồi tạo Deployment từ file.
 2. Đổi image trong file thành `nginx:1.29`. Hiển thị phần khác biệt giữa file và cluster, rồi apply file.
@@ -317,7 +354,7 @@ kubectl apply -f shop.yaml
 kubectl rollout status deployment/shop
 ```
 
-Đổi `nginx:1.28` thành `nginx:1.29` trong file. Sau đó so sánh và apply:
+`kubectl rollout status` chờ tới khi mọi Pod của Deployment sẵn sàng. Đổi `nginx:1.28` thành `nginx:1.29` trong file. Sau đó so sánh và apply:
 
 ```bash
 kubectl diff -f shop.yaml

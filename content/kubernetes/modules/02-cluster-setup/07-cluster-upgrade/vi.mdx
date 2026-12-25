@@ -5,8 +5,6 @@ description: Upgrade một cluster dựng bằng kubeadm từ v1.37 lên v1.38 t
 
 Project Kubernetes chỉ duy trì ba minor release mới nhất, và mỗi release nhận bản vá trong khoảng một năm. Một cluster không được upgrade sẽ sớm chạy một version không còn bản vá bảo mật. Bài này upgrade cluster dựng bằng kubeadm của khóa học (`cp1`, `worker1`, `worker2`) từ v1.37.4 lên v1.38.0.
 
-Các bài trước cài thẳng v1.38.0, nên cluster đó không còn gì để upgrade. Để thực hành, trước tiên hãy dựng một cluster giống như vậy với v1.37. Cách dễ nhất là dùng máy ảo mới. Dùng `v1.37` thay cho `v1.38` trong package repository khi bạn [chuẩn bị các node](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes), và đặt `kubernetesVersion: v1.37.4` trong file `kubeadm-config.yaml` của [bài kế tiếp](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
-
 ## Version và skew policy
 
 Một Kubernetes version có dạng `x.y.z`, gồm major, minor và patch.
@@ -44,14 +42,26 @@ Binary kubeadm mới đi trước, vì nó biết cách cấu hình version mớ
 
 - Đọc [release note](https://git.k8s.io/kubernetes/CHANGELOG) của version mới. Chú ý các API bị gỡ bỏ và các giá trị mặc định đã thay đổi.
 - Kiểm tra mọi node đều `Ready` bằng `kubectl get nodes`. `kubeadm upgrade` cũng kiểm tra điều này, cùng với tình trạng của control plane.
-- Lưu một etcd snapshot. Xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+- Lưu một etcd snapshot. Bài tiếp theo, [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore), hướng dẫn cách làm. Với cluster lab, bản lưu trạng thái của các máy ở cuối phần này là đủ.
 - Kiểm tra container runtime trên mọi node bằng `kubectl get nodes -o wide`. containerd 1.x không báo được cgroup driver của nó cho kubelet. Kubelet v1.38 vẫn còn cơ chế dự phòng cho trường hợp này, nhưng project dự định gỡ bỏ cơ chế đó ở v1.39. Hãy chuyển sang containerd 2.x trước lúc đó.
-- `kubeadm upgrade` không đụng tới workload của bạn. Các Pod chuyển sang node khác là do bạn drain từng node. Trang upgrade chính thức còn ghi rằng mọi container đều restart vì hash của container spec thay đổi. Với Pod thông thường, điều này không còn đúng ở các version hiện tại: kubelet chỉ tính hash từ tên và image của container, nên một version kubelet mới không restart chúng.
-- Static Pod của control plane thì khác. UID của static Pod là hash của toàn bộ Pod object. Ở minor version mới, object này có thêm field mới nên hash thay đổi, và kubelet mới trên control plane node tạo lại `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Trong thời gian đó, API server của node này không hoạt động.
+- `kubeadm upgrade` không đụng tới workload của bạn. Các Pod chuyển sang node khác là do bạn drain từng node. Trang upgrade chính thức ghi rằng mọi container đều restart, nhưng kubelet hiện tại chỉ restart một container khi tên hoặc image của nó thay đổi.
+- Các static Pod của control plane khởi động lại hai lần: khi kubeadm thay manifest của chúng, và khi kubelet mới start. Cả hai lần, API server của node này đều ngừng hoạt động trong một lúc ngắn.
 
 <Callout type="warning" title="Mặc định bắt buộc cgroup v2">
 Từ v1.35, tùy chọn cấu hình `failCgroupV1` của kubelet mặc định là `true`, nên kubelet không start trên node Linux dùng cgroup v1. Điều này quan trọng khi bạn upgrade từ một release cũ hơn. Hãy chạy `stat -fc %T /sys/fs/cgroup/` trên từng node trước khi upgrade. Output phải là `cgroup2fs`.
 </Callout>
+
+Bạn chỉ upgrade được cluster này một lần. Để làm lại nhiều lần, hãy lưu trạng thái của các máy trước khi bắt đầu. Với Multipass, chạy các lệnh sau trên máy tính của bạn:
+
+```bash
+multipass stop cp1 worker1 worker2
+multipass snapshot cp1 --name before-upgrade
+multipass snapshot worker1 --name before-upgrade
+multipass snapshot worker2 --name before-upgrade
+multipass start cp1 worker1 worker2
+```
+
+Để quay lại, hãy stop cả ba máy, chạy `multipass restore --destructive cp1.before-upgrade` rồi chạy lệnh tương tự cho từng worker, sau đó start lại các máy. Luôn restore mọi máy của cluster cùng nhau, kể cả `cp2`, `cp3` và `lb` nếu bạn có.
 
 ## Upgrade control plane node đầu tiên
 
@@ -152,7 +162,13 @@ Lệnh này kiểm tra cluster có upgrade được hay không và in ra các ve
 sudo kubeadm upgrade apply v1.38.0
 ```
 
-kubeadm hỏi xác nhận. Sau đó nó pull các image mới và lần lượt thay static Pod manifest của `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Nếu một component không khởi động được, kubeadm rollback component đó. Nó cũng renew các certificate mà nó quản lý trên node này và upgrade hai addon CoreDNS và kube-proxy. API server restart, nên `kubectl` có thể lỗi trong vài giây.
+kubeadm hỏi xác nhận, rồi làm các việc sau:
+
+- Nó pull các image mới và lần lượt thay static Pod manifest của `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Nếu một component không khởi động được, kubeadm rollback component đó. API server restart, nên `kubectl` có thể lỗi trong vài giây.
+- Nó renew các certificate mà nó quản lý trên node này.
+- Nó upgrade hai addon CoreDNS và kube-proxy.
+
+Một task có thể yêu cầu giữ nguyên etcd. Khi đó hãy thêm flag `--etcd-upgrade=false`.
 
 Lệnh kết thúc bằng các dòng sau:
 
@@ -162,7 +178,7 @@ Lệnh kết thúc bằng các dòng sau:
 [upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
 ```
 
-Sau bước này, hãy xem tài liệu của CNI plugin bạn đang dùng. Một số plugin cần được upgrade riêng cho version Kubernetes mới.
+Sau bước này, hãy xem tài liệu của CNI plugin bạn đang dùng. Một số plugin cần được upgrade riêng cho version Kubernetes mới. Calico v3.33 ghi Kubernetes 1.35, 1.36 và 1.37 là các version đã được test. Cluster của khóa học vẫn chạy được với bản này trên v1.38, nhưng trước khi upgrade một cluster cho công việc thật, hãy xem [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) để tìm bản mới hơn.
 
 ### Drain node
 
@@ -170,7 +186,7 @@ Sau bước này, hãy xem tài liệu của CNI plugin bạn đang dùng. Một
 kubectl drain cp1 --ignore-daemonsets
 ```
 
-Lệnh này đánh dấu `cp1` là unschedulable và evict các Pod của nó, ví dụ CoreDNS. Các static Pod của control plane vẫn ở lại.
+Lệnh này đánh dấu `cp1` là **unschedulable**, nên scheduler không đặt Pod mới lên node. Sau đó nó evict các Pod trên node, ví dụ CoreDNS. Các static Pod của control plane vẫn ở lại.
 
 ### Upgrade kubelet và kubectl
 
@@ -212,8 +228,8 @@ kubectl get nodes
 ```text
 NAME      STATUS   ROLES           AGE   VERSION
 cp1       Ready    control-plane   40d   v1.38.0
-worker1   Ready    <none>          40d   v1.37.4
-worker2   Ready    <none>          40d   v1.37.4
+worker1   Ready    worker          40d   v1.37.4
+worker2   Ready    worker          40d   v1.37.4
 ```
 
 </Steps>
@@ -333,7 +349,7 @@ Drain dừng lại và báo lỗi khi gặp những Pod mà nó không evict an 
 | `--force` | Pod không có controller (bare Pod) | Drain xóa các Pod đó. Không có gì tạo lại chúng. |
 | `--timeout` | Bạn không muốn chờ vô thời hạn | Drain ngừng thử sau khoảng thời gian này, ví dụ `--timeout=120s`. |
 
-Drain dùng Eviction API, nên nó tôn trọng mọi PodDisruptionBudget (PDB). Nếu một lần evict làm vi phạm budget, API từ chối, và drain thử lại sau mỗi vài giây:
+Drain dùng Eviction API, nên nó tôn trọng mọi **PodDisruptionBudget** (PDB). PDB là object ghi số Pod của một ứng dụng phải còn chạy trong lúc bảo trì. Nếu một lần evict làm vi phạm budget, API từ chối, và drain thử lại sau mỗi vài giây:
 
 ```text
 error when evicting pods/"web-7c5ddbdf54-x8k2p" -n "demo" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
@@ -359,7 +375,7 @@ Upgrade `cp1` lên v1.38.0:
 - Upgrade kubelet và kubectl, rồi restart kubelet.
 - Cuối cùng, `cp1` phải `Ready`, schedulable và hiển thị `v1.38.0`.
 
-Không upgrade các worker node.
+Không upgrade các worker node. Nếu bạn đã upgrade `cp1` theo các bước trong bài, trước tiên hãy quay lại snapshot của các máy.
 
 <Solution>
 
@@ -414,6 +430,8 @@ kubectl -n kube-system get pods -o wide
 </Solution>
 
 </Lab>
+
+Sau bài lab, hãy upgrade `worker1` và `worker2` theo các bước ở phần "Upgrade các worker node". Các bài tiếp theo dùng cluster ở v1.38.0.
 
 <Callout type="exam">
 Một task upgrade trong CKA nêu tên node và version đích chính xác. Chỉ upgrade node đó, và dùng version trong đề cho cả tên package lẫn lệnh `kubeadm upgrade apply`. Trang "Upgrading kubeadm clusters" trên kubernetes.io có đủ mọi lệnh. Hãy mở trang đó và copy từ đó. Những bước hay bị quên nhất là `systemctl daemon-reload` kèm `systemctl restart kubelet`, và `kubectl uncordon` ở cuối. Hãy chạy `kubectl drain` và `kubectl uncordon` ở nơi `kubectl` có quyền admin, không phải trên worker.

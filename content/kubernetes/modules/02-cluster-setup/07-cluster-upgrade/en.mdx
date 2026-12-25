@@ -5,8 +5,6 @@ description: Upgrade a kubeadm cluster from v1.37 to v1.38 in the supported orde
 
 The Kubernetes project maintains only the three most recent minor releases, and each release gets about one year of patches. A cluster that is not upgraded soon runs a version without security fixes. This lesson upgrades the kubeadm cluster of this course (`cp1`, `worker1`, `worker2`) from v1.37.4 to v1.38.0.
 
-The previous lessons install v1.38.0 directly, so that cluster has nothing to upgrade. To practice, build the same cluster with v1.37 first. New virtual machines are the easiest way. Use `v1.37` instead of `v1.38` in the package repository when you [prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes), and set `kubernetesVersion: v1.37.4` in the `kubeadm-config.yaml` of the [next lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
-
 ## Versions and the skew policy
 
 A Kubernetes version has the form `x.y.z`: major, minor, patch.
@@ -44,14 +42,26 @@ The new kubeadm binary comes first, because it knows how to configure the new ve
 
 - Read the [release notes](https://git.k8s.io/kubernetes/CHANGELOG) of the new version. Look for removed APIs and changed defaults.
 - Check that every node is `Ready` with `kubectl get nodes`. `kubeadm upgrade` checks this too, together with the health of the control plane.
-- Save an etcd snapshot. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+- Save an etcd snapshot. The next lesson, [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore), shows how. For the lab cluster, the saved state of the machines at the end of this section is enough.
 - Check the container runtime on every node with `kubectl get nodes -o wide`. containerd 1.x cannot report its cgroup driver to the kubelet. The kubelet v1.38 still has a fallback for this case, but the project plans to remove it in v1.39. Move to containerd 2.x in time.
-- `kubeadm upgrade` does not touch your workloads. Your Pods move to other nodes because you drain each node. The official upgrade page also says that all containers restart, because the hash of the container spec changes. This is not true for normal Pods in current versions: the kubelet calculates the hash only from the name and the image of a container, so a new kubelet version does not restart them.
-- The static Pods of the control plane are different. The UID of a static Pod is a hash of the whole Pod object. In a new minor version this object has new fields, so the hash changes, and the new kubelet on a control plane node creates `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` again. The API server of this node is down during this time.
+- `kubeadm upgrade` does not touch your workloads. Your Pods move to other nodes because you drain each node. The official upgrade page says that all containers restart, but a current kubelet restarts a container only when its name or its image changes.
+- The static Pods of the control plane start again two times: when kubeadm changes their manifests, and when the new kubelet starts. The API server of this node is down for a short time in both cases.
 
 <Callout type="warning" title="cgroup v2 is required by default">
 Since v1.35 the kubelet configuration option `failCgroupV1` is `true` by default, so the kubelet does not start on a Linux node with cgroup v1. This matters when you come from an older release. Run `stat -fc %T /sys/fs/cgroup/` on each node before the upgrade. The output must be `cgroup2fs`.
 </Callout>
+
+You can upgrade the cluster only once. To repeat the upgrade, save the state of the machines before you start. With Multipass, run these commands on your computer:
+
+```bash
+multipass stop cp1 worker1 worker2
+multipass snapshot cp1 --name before-upgrade
+multipass snapshot worker1 --name before-upgrade
+multipass snapshot worker2 --name before-upgrade
+multipass start cp1 worker1 worker2
+```
+
+To go back, stop the three machines, run `multipass restore --destructive cp1.before-upgrade` and the same command for each worker, and start the machines again. Always restore all machines of the cluster together, also `cp2`, `cp3`, and `lb` if you have them.
 
 ## Upgrade the first control plane node
 
@@ -152,7 +162,13 @@ The command checks that the cluster can be upgraded and prints the versions you 
 sudo kubeadm upgrade apply v1.38.0
 ```
 
-kubeadm asks for confirmation. Then it pulls the new images and replaces the static Pod manifests of `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` one after the other. If a component does not come up, kubeadm rolls it back. It also renews the certificates that it manages on this node and upgrades the CoreDNS and kube-proxy addons. The API server restarts, so `kubectl` can fail for a few seconds.
+kubeadm asks for confirmation. Then it does this work:
+
+- It pulls the new images and replaces the static Pod manifests of `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` one after the other. If a component does not come up, kubeadm rolls it back. The API server restarts, so `kubectl` can fail for a few seconds.
+- It renews the certificates that it manages on this node.
+- It upgrades the CoreDNS and kube-proxy addons.
+
+A task can say that etcd must stay as it is. Then add the flag `--etcd-upgrade=false`.
 
 The command ends with these lines:
 
@@ -162,7 +178,7 @@ The command ends with these lines:
 [upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
 ```
 
-After this step, check the documentation of your CNI plugin. Some plugins need their own upgrade for a new Kubernetes version.
+After this step, check the documentation of your CNI plugin. Some plugins need their own upgrade for a new Kubernetes version. Calico v3.33 lists Kubernetes 1.35, 1.36, and 1.37 as tested versions. The cluster of this course also works with it on v1.38, but before you upgrade a cluster for real work, check the [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) for a newer release.
 
 ### Drain the node
 
@@ -170,7 +186,7 @@ After this step, check the documentation of your CNI plugin. Some plugins need t
 kubectl drain cp1 --ignore-daemonsets
 ```
 
-The command marks `cp1` as unschedulable and evicts its Pods, for example CoreDNS. The static Pods of the control plane stay.
+The command marks `cp1` as **unschedulable**, so the scheduler places no new Pods on it. Then it evicts the Pods of the node, for example CoreDNS. The static Pods of the control plane stay.
 
 ### Upgrade kubelet and kubectl
 
@@ -212,8 +228,8 @@ kubectl get nodes
 ```text
 NAME      STATUS   ROLES           AGE   VERSION
 cp1       Ready    control-plane   40d   v1.38.0
-worker1   Ready    <none>          40d   v1.37.4
-worker2   Ready    <none>          40d   v1.37.4
+worker1   Ready    worker          40d   v1.37.4
+worker2   Ready    worker          40d   v1.37.4
 ```
 
 </Steps>
@@ -333,7 +349,7 @@ Drain stops with an error when it finds Pods that it cannot evict safely. These 
 | `--force` | Pods have no controller (bare Pods) | Drain deletes them. Nothing creates them again. |
 | `--timeout` | You do not want to wait without limit | Drain gives up after this time, for example `--timeout=120s`. |
 
-Drain uses the Eviction API, so it respects every PodDisruptionBudget (PDB). If an eviction would break a budget, the API refuses it, and drain tries again every few seconds:
+Drain uses the Eviction API, so it respects every **PodDisruptionBudget** (PDB). A PDB is an object that says how many Pods of an application must keep running during maintenance. If an eviction would break a budget, the API refuses it, and drain tries again every few seconds:
 
 ```text
 error when evicting pods/"web-7c5ddbdf54-x8k2p" -n "demo" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
@@ -359,7 +375,7 @@ Upgrade `cp1` to v1.38.0:
 - Upgrade kubelet and kubectl, and restart the kubelet.
 - At the end, `cp1` must be `Ready`, schedulable, and show `v1.38.0`.
 
-Do not upgrade the worker nodes.
+Do not upgrade the worker nodes. If you already upgraded `cp1` with the steps of this lesson, go back to the snapshot of the machines first.
 
 <Solution>
 
@@ -414,6 +430,8 @@ kubectl -n kube-system get pods -o wide
 </Solution>
 
 </Lab>
+
+After the lab, upgrade `worker1` and `worker2` with the steps of the section "Upgrade the worker nodes". The next lessons use the cluster with v1.38.0.
 
 <Callout type="exam">
 A CKA upgrade task names the node and the exact target version. Upgrade only that node, and use the version from the task in the package name and in `kubeadm upgrade apply`. The page "Upgrading kubeadm clusters" on kubernetes.io has every command. Open it and copy from it. The steps people forget most: `systemctl daemon-reload` with `systemctl restart kubelet`, and `kubectl uncordon` at the end. Run `kubectl drain` and `kubectl uncordon` where `kubectl` has admin access, not on a worker.
