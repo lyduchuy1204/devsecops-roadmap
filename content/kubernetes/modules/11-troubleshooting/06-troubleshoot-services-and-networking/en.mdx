@@ -47,7 +47,14 @@ You can also test from your own machine, without the Pod network:
 kubectl -n shop port-forward pod/<pod-name> 8080:80
 ```
 
-If `port-forward` works but the Pod IP does not, the application listens only on `127.0.0.1`, or a NetworkPolicy blocks the client. If nothing works, the application listens on another port. Check it with `kubectl exec` and the container logs.
+If `port-forward` works but the Pod IP does not, the application listens only on `127.0.0.1`, or a NetworkPolicy blocks the client. If nothing works, the application listens on another port. A debug container lists the open ports, also when the application image has no tools:
+
+```bash
+kubectl -n shop debug -it <pod-name> --image=busybox:1.36 -- sh -c 'sleep 2; netstat -tln'
+```
+
+The `sleep` gives `kubectl` the time to connect before the command prints its output.
+`0.0.0.0:80` or `:::80` means that other Pods can connect to port 80. With `127.0.0.1:80`, only the containers of the same Pod can connect.
 
 ## Step 3: Does the Service select the Pods?
 
@@ -88,6 +95,7 @@ kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
 - The short name `web` works only inside the namespace `shop`. From another namespace use `web.shop`.
 - The `nameserver` in `/etc/resolv.conf` must be the ClusterIP of the Service `kube-dns` in `kube-system`.
 - If `nslookup kubernetes.default.svc.cluster.local` also fails, the problem is CoreDNS itself or the path to it, not your Service.
+- If your test Pod reaches the Service but an application does not, the application calls another address. Read its log, and compare the host name and the port in its environment variables with the Service: `kubectl -n shop exec <pod-name> -- env`.
 
 The lesson [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) covers the CoreDNS configuration.
 
@@ -112,7 +120,7 @@ A fast test is to compare two clients: one Pod that the policy selects and one P
   sourceUrl="https://kubernetes.io/docs/reference/networking/virtual-ips/"
 />
 
-`kube-proxy` on each node watches Services and EndpointSlices and writes the rules that send a ClusterIP to a Pod IP. If it does not run on a node, Services fail for clients on that node only.
+`kube-proxy` on each node watches Services and EndpointSlices and writes the rules that send a ClusterIP to a Pod IP. If it does not run on a node, the last rules stay there: existing Services still work, but new or changed Services fail for the clients on that node.
 
 ```bash
 kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide
@@ -129,6 +137,25 @@ ipvsadm -ln
 ```
 
 No rule for the Service means that kube-proxy did not process it. Read its logs.
+
+### Repair kube-proxy
+
+On a kubeadm or kind cluster, kube-proxy is a DaemonSet, and its configuration is in the ConfigMap `kube-proxy`. When a Pod is in `CrashLoopBackOff`, compare the error in its log with these places:
+
+- The DaemonSet starts kube-proxy with `--config=/var/lib/kube-proxy/config.conf` and mounts the ConfigMap at `/var/lib/kube-proxy`.
+- The ConfigMap has two keys. `config.conf` has the settings, and `kubeconfig.conf` has the address of the API server.
+- In `config.conf`, the field `kubeconfig` under `clientConnection` must be `/var/lib/kube-proxy/kubeconfig.conf`.
+
+kube-proxy reads its configuration only when it starts, so restart the DaemonSet after a change:
+
+```bash
+kubectl -n kube-system describe daemonset kube-proxy | grep -A 4 Command
+kubectl -n kube-system edit configmap kube-proxy
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+```
+
+Then look at the Pods too. kube-proxy has no readiness probe, so `rollout status` can report success while the new Pods crash.
 
 The CNI plugin connects Pods across nodes. If Pods on the same node reach each other but Pods on different nodes do not, check the CNI Pod on each node and the firewall between the nodes. See [The networking model](/learn/kubernetes/services-networking/networking-model).
 
@@ -263,6 +290,8 @@ Do not change the Deployment, and do not delete or edit the NetworkPolicy `clien
 
 <Solution>
 
+The test command prints `wget: bad address 'web'`, and the table at the start of the lesson calls this a DNS error. But the message shows only the first layer that fails for the client. Other faults can wait behind it, so follow the checklist from the Pod.
+
 **Fault 1: no endpoints.** The Pods are `Ready`, and a Pod IP answers from `client`, so the Pods are fine:
 
 ```bash
@@ -278,12 +307,18 @@ The EndpointSlice has no addresses. The selector is `app=wbe`, but the Pods have
 kubectl -n shop set selector service web app=web
 ```
 
-**Fault 2: wrong targetPort.** The EndpointSlice now lists the Pod IPs with port 8080, but nginx listens on 80. Calling the ClusterIP still fails:
+**Fault 2: wrong targetPort.** A call to the ClusterIP still fails:
 
 ```bash
-kubectl -n shop get endpointslices -l kubernetes.io/service-name=web
-kubectl -n shop patch service web --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
 kubectl -n shop get svc web
+kubectl -n shop exec client -- wget -qO- -T 3 http://<cluster-ip>
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=web
+```
+
+The EndpointSlice now lists the Pod IPs with port 8080, but nginx listens on 80. The call ends with `download timed out` and not with `Connection refused`, because the policy `client-egress` allows only port 80 and drops the packets to port 8080. Correct the port:
+
+```bash
+kubectl -n shop patch service web --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
 kubectl -n shop exec client -- wget -qO- -T 3 http://<cluster-ip>
 ```
 
@@ -343,6 +378,67 @@ kubectl delete namespace shop
 
 </Lab>
 
+<Lab title="Repair kube-proxy">
+
+Use a practice cluster only. The first two commands change the configuration of kube-proxy. The others create an application with a new Service:
+
+```bash
+kubectl -n kube-system get configmap kube-proxy -o yaml \
+  | sed 's#/var/lib/kube-proxy/kubeconfig.conf#/var/lib/kube-proxy/kubeconfig.yaml#' \
+  | kubectl replace -f -
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl create namespace proxy-lab
+kubectl -n proxy-lab create deployment web --image=nginx:1.29
+kubectl -n proxy-lab rollout status deployment web
+kubectl -n proxy-lab expose deployment web --port=80
+```
+
+This request must print the nginx welcome page, but it ends with `download timed out`:
+
+```bash
+kubectl -n proxy-lab run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web
+```
+
+The Deployment and the Service `web` are correct. Find the cause and repair it. At the end, the request works, and no Pod in `kube-system` crashes.
+
+<Solution>
+
+The name resolves, so DNS works, and DNS is a Service that existed before. The EndpointSlice of `web` has an address. Only the new Service gets no answer, so look at kube-proxy:
+
+```bash
+kubectl -n proxy-lab get endpointslices
+kubectl -n kube-system get pods -l k8s-app=kube-proxy
+kubectl -n kube-system logs <pod-name>
+```
+
+The Pods restart again and again, and the log names a file that does not exist:
+
+```text
+"command failed" err="stat /var/lib/kube-proxy/kubeconfig.yaml: no such file or directory"
+```
+
+The ConfigMap has the key `kubeconfig.conf`, so the path in `config.conf` is wrong. Write `kubeconfig: /var/lib/kube-proxy/kubeconfig.conf` under `clientConnection`, then restart the DaemonSet:
+
+```bash
+kubectl -n kube-system edit configmap kube-proxy
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+kubectl -n kube-system get pods -l k8s-app=kube-proxy
+kubectl -n proxy-lab run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web
+```
+
+All Pods are `Running`, and the request prints the nginx welcome page.
+
+Clean up:
+
+```bash
+kubectl delete namespace proxy-lab
+```
+
+</Solution>
+
+</Lab>
+
 <Callout type="exam">
 Keep one test command ready: `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://<name>:<port>`. Run it in the namespace that the task names. For a Service with no endpoints, compare `kubectl get svc -o wide` with `kubectl get pods --show-labels` before you look at anything else.
 </Callout>
@@ -353,4 +449,5 @@ Keep one test command ready: `kubectl run tmp --rm -it --restart=Never --image=b
 - An EndpointSlice with no addresses usually means a selector mismatch. Pods that are not `Ready` stay in it with `ready: false` and get no traffic.
 - If the ClusterIP works and the name does not, look at CoreDNS and at egress rules for port 53.
 - A timeout points to dropped packets, and `connection refused` points to a wrong port or missing endpoints.
+- To repair kube-proxy, correct the ConfigMap `kube-proxy` and restart the DaemonSet.
 - For Ingress read `kubectl describe ingress`. For Gateway API read the `Accepted`, `Programmed`, and `ResolvedRefs` conditions.
