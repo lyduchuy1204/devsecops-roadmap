@@ -55,6 +55,7 @@ const EDGE_MARGIN = 4
 const PORT_GAP = 12
 const CROSSING_MARGIN = 10
 const DECISION_TEXT_RATIO = 0.62
+const DIAMOND_LINE_SLACK = 4
 const MAX_FOCAL_NODES = 2
 
 const roundKinds = new Set(["start", "end"])
@@ -209,17 +210,39 @@ const insideCanvas = (box: Box, diagram: FlowDiagram) =>
   box.x + box.width <= diagram.width - EDGE_MARGIN &&
   box.y + box.height <= diagram.height - EDGE_MARGIN
 
+const contains = (outer: Box, inner: Box) =>
+  inner.x >= outer.x &&
+  inner.y >= outer.y &&
+  inner.x + inner.width <= outer.x + outer.width &&
+  inner.y + inner.height <= outer.y + outer.height
+
+function crossesDiamond({ box, label, detail }: PlacedNode) {
+  const lines = [...label, ...detail]
+  let top = -textHeight(lines) / 2
+  return lines.some((line) => {
+    const height = textHeight([line])
+    const farEdge = Math.max(Math.abs(top), Math.abs(top + height)) - DIAMOND_LINE_SLACK
+    top += height
+    const available = box.width * (1 - Math.max(farEdge, 0) / (box.height / 2))
+    return textWidth([line]) > available
+  })
+}
+
 const portNode = (reference: string) => reference.split(".")[0]
 
 function checkNodes({ diagram, nodes, zoneLabels }: FlowLayout) {
   const placed = [...nodes.values()]
   const problems: string[] = []
-  placed.forEach(({ node, box, label, detail, textLimit }, index) => {
+  placed.forEach((current, index) => {
+    const { node, box, label, detail, textLimit } = current
     if (!insideCanvas(box, diagram)) problems.push(`node "${node.id}" is outside the canvas`)
     const contentHeight = textHeight(label) + textHeight(detail)
     const heightLimit = node.kind === "decision" ? box.height * 0.6 : box.height - 8
     if (!roundKinds.has(node.kind) && textWidth([...label, ...detail]) > textLimit)
       problems.push(`text of node "${node.id}" is too wide`)
+    if (node.kind === "decision" && crossesDiamond(current)) {
+      problems.push(`text of decision "${node.id}" crosses its border`)
+    }
     if (contentHeight > heightLimit) problems.push(`text of node "${node.id}" is too high (${contentHeight} px)`)
     if (!roundKinds.has(node.kind) && label.length === 0) problems.push(`node "${node.id}" has no label`)
     if ([box.x, box.y, box.width, box.height].some((value) => value % 4 !== 0)) {
@@ -313,6 +336,10 @@ function checkLabels({ diagram, nodes, edges, zoneLabels }: FlowLayout) {
     }
     for (const zoneLabel of zoneLabels) {
       if (boxesOverlap(label.box, zoneLabel.box)) problems.push(`${name} covers the label of a zone`)
+    }
+    for (const zone of diagram.zones) {
+      if (boxesOverlap(label.box, zone) && !contains(zone, label.box))
+        problems.push(`${name} covers the border of a zone`)
     }
     for (const other of labelled.slice(index + 1)) {
       if (boxesOverlap(label.box, other.label.box)) {
