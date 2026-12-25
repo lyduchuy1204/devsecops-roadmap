@@ -141,7 +141,7 @@ kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1
 watch kubectl get tigerastatus
 ```
 
-The file `custom-resources.yaml` creates an IP pool with `cidr: 192.168.0.0/16`. This value must match `podSubnet` (or `--pod-network-cidr`). If you chose another Pod range, download the file, change `cidr`, and create it from your copy. After a few minutes every row of `tigerastatus` shows `True` in the `AVAILABLE` column, and `cp1` becomes `Ready`.
+The file `custom-resources.yaml` creates an IP pool with `cidr: 192.168.0.0/16`. This value must match `podSubnet` (or `--pod-network-cidr`). If you chose another Pod range, download the file, change `cidr`, and create it from your copy. After a few minutes every row of `tigerastatus` shows `True` in the `AVAILABLE` column, and `cp1` becomes `Ready`. Before that, some rows can show an error about a webhook that refuses the connection. The error goes away when all Calico Pods run. Stop `watch` with Ctrl+C.
 
 <Callout type="warning" title="Check the tested versions">
 Calico v3.33 lists Kubernetes 1.35, 1.36, and 1.37 as tested versions. Before you build a cluster for real work on v1.38, check the [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) for a newer Calico release. The Pod CIDR must also not overlap with the node network or the Service range.
@@ -166,6 +166,8 @@ sudo kubeadm token list
 ```
 
 ### Verify and label the nodes
+
+A new worker is `NotReady` until its Calico Pod runs. This takes about a minute. Repeat the commands until all nodes are `Ready`:
 
 ```bash
 kubectl get nodes -o wide
@@ -224,9 +226,11 @@ sudo kubeadm reset
 kubectl delete node worker2
 ```
 
-Run the first and last command where kubectl works, and `kubeadm reset` on `worker2`. On a control plane node, `kubeadm reset` also removes the local etcd member. The command does not clean everything:
+Run the first and last command where kubectl works, and `kubeadm reset` on `worker2`. On a control plane node, `kubeadm reset` also removes the local etcd member. There it can print `StopPodSandbox` errors and the warning `Failed to remove containers`, because Calico cannot reach the API server any more. The reset continues, and you can run `kubeadm init` or `kubeadm join` on the machine again.
 
-- It does not delete `/etc/cni/net.d`. Remove it with `sudo rm -rf /etc/cni/net.d` before the machine joins a cluster with another plugin.
+The command does not clean everything:
+
+- It does not delete `/etc/cni/net.d`. Before the machine joins a cluster with another plugin, run `sudo rm -rf /etc/cni/net.d` and then `sudo systemctl restart containerd`. containerd watches this directory and stops when you delete it. Without the restart, `kubeadm join` can fail because it finds no container runtime.
 - It does not remove iptables, nftables, or IPVS rules from kube-proxy.
 - It does not remove `$HOME/.kube/config`. Delete it, because the admin credentials stay valid while the cluster exists.
 
@@ -237,6 +241,8 @@ In the CKA exam you may have to join a node or repair a join. Remember two comma
 ## Practice
 
 <Lab title="Build the 3-node cluster and fix a NotReady node">
+
+If you already built the cluster in this lesson, clean the machines first. On all three, run `sudo kubeadm reset`, delete `/etc/cni/net.d`, and restart containerd. On `cp1`, also delete `$HOME/.kube/config`.
 
 1. On `cp1`, create the cluster with `kubernetes-version` `v1.38.0`, control plane endpoint `k8s-api:6443`, and Pod network `192.168.0.0/16`. Do not install a network plugin yet.
 2. Join `worker1` and `worker2`.
@@ -258,17 +264,17 @@ kubectl get pods -n kube-system -l k8s-app=kube-dns
 The `Ready` condition is `False`. Its message says that the container runtime network is not ready because the CNI plugin is not initialized. The CoreDNS Pods are `Pending`. On a worker, `/etc/cni/net.d` is empty:
 
 ```bash
-ls /etc/cni/net.d
+sudo ls /etc/cni/net.d
 ```
 
-Install the network plugin and wait:
+Install the network plugin and wait until the nodes and all parts of Calico are ready:
 
 ```bash
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml
 kubectl wait --for=condition=Ready node --all --timeout=10m
-kubectl get tigerastatus
+kubectl wait --for=condition=Available tigerastatus --all --timeout=10m
 ```
 
 Label the workers and check CoreDNS:

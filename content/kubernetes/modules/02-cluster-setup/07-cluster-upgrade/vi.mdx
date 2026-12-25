@@ -46,7 +46,8 @@ Binary kubeadm mới đi trước, vì nó biết cách cấu hình version mớ
 - Kiểm tra mọi node đều `Ready` bằng `kubectl get nodes`. `kubeadm upgrade` cũng kiểm tra điều này, cùng với tình trạng của control plane.
 - Lưu một etcd snapshot. Xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
 - Kiểm tra container runtime trên mọi node bằng `kubectl get nodes -o wide`. containerd 1.x không báo được cgroup driver của nó cho kubelet. Kubelet v1.38 vẫn còn cơ chế dự phòng cho trường hợp này, nhưng project dự định gỡ bỏ cơ chế đó ở v1.39. Hãy chuyển sang containerd 2.x trước lúc đó.
-- `kubeadm upgrade` không đụng tới workload của bạn. Các Pod chuyển sang node khác là do bạn drain từng node. Trang upgrade chính thức còn ghi rằng mọi container đều restart vì hash của container spec thay đổi. Điều này không còn đúng với các version hiện tại: kubelet chỉ tính hash từ tên và image của container, nên một version kubelet mới không làm restart các container đang chạy.
+- `kubeadm upgrade` không đụng tới workload của bạn. Các Pod chuyển sang node khác là do bạn drain từng node. Trang upgrade chính thức còn ghi rằng mọi container đều restart vì hash của container spec thay đổi. Với Pod thông thường, điều này không còn đúng ở các version hiện tại: kubelet chỉ tính hash từ tên và image của container, nên một version kubelet mới không restart chúng.
+- Static Pod của control plane thì khác. UID của static Pod là hash của toàn bộ Pod object. Ở minor version mới, object này có thêm field mới nên hash thay đổi, và kubelet mới trên control plane node tạo lại `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Trong thời gian đó, API server của node này không hoạt động.
 
 <Callout type="warning" title="Mặc định bắt buộc cgroup v2">
 Từ v1.35, tùy chọn cấu hình `failCgroupV1` của kubelet mặc định là `true`, nên kubelet không start trên node Linux dùng cgroup v1. Điều này quan trọng khi bạn upgrade từ một release cũ hơn. Hãy chạy `stat -fc %T /sys/fs/cgroup/` trên từng node trước khi upgrade. Output phải là `cgroup2fs`.
@@ -151,12 +152,14 @@ Lệnh này kiểm tra cluster có upgrade được hay không và in ra các ve
 sudo kubeadm upgrade apply v1.38.0
 ```
 
-kubeadm hỏi xác nhận. Sau đó nó pull các image mới và lần lượt thay static Pod manifest của `kube-apiserver`, `kube-controller-manager`, `kube-scheduler` và `etcd`. Nếu một component không khởi động được, kubeadm rollback component đó. Nó cũng renew các certificate mà nó quản lý trên node này và upgrade hai addon CoreDNS và kube-proxy. API server restart, nên `kubectl` có thể lỗi trong vài giây.
+kubeadm hỏi xác nhận. Sau đó nó pull các image mới và lần lượt thay static Pod manifest của `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Nếu một component không khởi động được, kubeadm rollback component đó. Nó cũng renew các certificate mà nó quản lý trên node này và upgrade hai addon CoreDNS và kube-proxy. API server restart, nên `kubectl` có thể lỗi trong vài giây.
 
-Lệnh kết thúc bằng dòng sau:
+Lệnh kết thúc bằng các dòng sau:
 
 ```text
-[upgrade/successful] SUCCESS! Your cluster was upgraded to "v1.38.0". Enjoy!
+[upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.38.0".
+
+[upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
 ```
 
 Sau bước này, hãy xem tài liệu của CNI plugin bạn đang dùng. Một số plugin cần được upgrade riêng cho version Kubernetes mới.
@@ -198,6 +201,8 @@ sudo systemctl restart kubelet
 ```
 
 ### Uncordon node
+
+Kubelet mới tạo lại các static Pod của control plane. Cho tới khi API server chạy lại, `kubectl` báo lỗi `connection refused` hoặc `Forbidden`. Hãy chờ vài giây và lặp lại các lệnh cho tới khi cả hai chạy được:
 
 ```bash
 kubectl uncordon cp1
@@ -396,7 +401,7 @@ systemctl daemon-reload
 systemctl restart kubelet
 ```
 
-Đưa node về trạng thái schedulable rồi kiểm tra:
+Kubelet mới cũng tạo lại Pod của API server, nên `kubectl` báo lỗi trong vài giây. Đưa node về trạng thái schedulable rồi kiểm tra. Lặp lại các lệnh cho tới khi chạy được:
 
 ```bash
 kubectl uncordon cp1
