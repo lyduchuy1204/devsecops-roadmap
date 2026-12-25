@@ -7,6 +7,9 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   cacheComponents: true,
   partialPrefetching: true,
+  experimental: {
+    agentUpgrade: false,
+  },
   outputFileTracingIncludes: {
     "/*": ["./content/**/*"],
   },
