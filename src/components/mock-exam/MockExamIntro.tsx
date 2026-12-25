@@ -42,7 +42,7 @@ export function MockExamIntro({ mock, labels, onStart }: Props) {
               <h3 className="font-bold">{text.localTitle}</h3>
               <p className="mt-1.5 text-sm leading-6 text-muted">{text.localText}</p>
               <ButtonLink
-                href={`${siteConfig.repoUrl}/blob/${siteConfig.repoBranch}/labs/README.md`}
+                href={`${siteConfig.repoUrl}/blob/${siteConfig.repoBranch}/labs/${text.setupFile}`}
                 variant="outline"
                 className="mt-4"
               >
