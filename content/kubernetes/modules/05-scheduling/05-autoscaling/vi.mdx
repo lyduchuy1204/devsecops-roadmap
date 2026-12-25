@@ -21,8 +21,19 @@ HPA controller chạy trong kube-controller-manager. Cứ 15 giây, nó đọc m
 
 ### Hai điều kiện cần
 
-1. **metrics-server phải đang chạy.** Metric CPU và memory đến từ Metrics API, do metrics-server cung cấp. Kiểm tra bằng `kubectl top pods`. Xem bài [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+1. **metrics-server phải đang chạy.** Metric CPU và memory đến từ Metrics API, do metrics-server cung cấp. Kiểm tra bằng `kubectl top nodes`.
 2. **Container phải có request.** Utilization là tỷ lệ phần trăm so với request. Nếu container không có request cho tài nguyên đó, HPA không tính được utilization và không scale. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+kubeadm và kind không cài sẵn metrics-server. Nếu `kubectl top nodes` in ra `error: Metrics API not available`, hãy cài nó. Với minikube, chạy `minikube addons enable metrics-server`. Với cluster kubeadm hoặc kind dùng để luyện tập, chạy:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl rollout status deployment metrics-server -n kube-system
+```
+
+metrics-server không tin các self-signed certificate của kubelet trên những cluster này. Flag `--kubelet-insecure-tls` tắt bước kiểm tra đó, vì vậy bạn chỉ dùng nó khi luyện tập. Bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) nói chi tiết hơn. Ngay sau khi cài, `kubectl top nodes` có thể còn in ra lỗi này thêm vài giây. Hãy chạy lại lệnh.
 
 ### Thuật toán
 
@@ -50,7 +61,11 @@ kubectl autoscale deployment web --min=2 --max=10 --cpu=50%
 kubectl get hpa
 ```
 
-`--cpu=50%` đặt mục tiêu là utilization trung bình bằng 50% CPU request. Nếu dùng một lượng cụ thể như `--cpu=500m`, mục tiêu sẽ là giá trị trung bình. `--memory` hoạt động tương tự. HPA được đặt cùng tên với Deployment. Trong những giây đầu, `kubectl get hpa` hiển thị giá trị hiện tại là `<unknown>`. Xóa ví dụ này:
+- `--cpu=50%` giữ mức dùng CPU trung bình ở 50% của CPU request.
+- `--cpu=500m` giữ mức dùng trung bình ở `500m` cho mỗi Pod. Cách này không cần request.
+- `--memory` hoạt động tương tự. Nhiều tài liệu cũ dùng `--cpu-percent=50`. Flag đó đã deprecated.
+
+HPA được đặt cùng tên với Deployment. Trong những giây đầu, `kubectl get hpa` hiển thị giá trị hiện tại là `<unknown>`. Xóa ví dụ này:
 
 ```bash
 kubectl delete hpa web
@@ -61,7 +76,7 @@ kubectl delete deployment web
 
 Manifest cho bạn kiểm soát nhiều hơn, ví dụ dùng nhiều metric và behavior riêng:
 
-```yaml title="web-hpa.yaml" {12-27}
+```yaml title="web-hpa.yaml" {12-31}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -89,6 +104,10 @@ spec:
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
 ```
 
 `Utilization` là tỷ lệ phần trăm so với request. `AverageValue` là một lượng cụ thể trên mỗi Pod. Ngoài `Resource`, HPA còn hỗ trợ metric loại `ContainerResource`, `Pods`, `Object` và `External`. Ba loại cuối cần một adapter cho custom metric hoặc external metric.
@@ -100,11 +119,19 @@ Nếu không có phần `behavior`, HPA dùng các giá trị mặc định sau:
 - **Scale up** không có stabilization window. Cứ 15 giây, HPA có thể thêm 100% số Pod hiện có hoặc 4 Pod, chọn số lớn hơn.
 - **Scale down** dùng stabilization window 300 giây. Controller lấy đề xuất cao nhất trong 5 phút gần nhất, nên tải giảm trong thời gian ngắn không làm mất Pod. Sau đó, HPA có thể gỡ tất cả Pod thừa cùng lúc.
 
-Bạn có thể thay đổi cả hai hướng bằng `stabilizationWindowSeconds` và `policies` (loại `Pods` hoặc `Percent`, kèm `value` và `periodSeconds`). `selectPolicy` chọn giữa các policy: `Max` (mặc định), `Min`, hoặc `Disabled` để tắt hướng đó. Mỗi hướng cũng có field `tolerance` riêng.
+Bạn thay đổi hai hướng bằng `behavior.scaleUp` và `behavior.scaleDown`. Manifest ở trên chờ 120 giây trước khi scale down, sau đó gỡ tối đa 1 Pod trong mỗi 60 giây:
+
+- `stabilizationWindowSeconds` là khoảng thời gian HPA chờ.
+- `policies` giới hạn tốc độ: tối đa `value` trong mỗi khoảng `periodSeconds`. `type` là `Pods` (số Pod) hoặc `Percent` (tỷ lệ phần trăm của số Pod hiện có).
+- Khi có nhiều policy, `selectPolicy` quyết định policy nào được dùng. `Max` (mặc định) chọn mức thay đổi lớn nhất, `Min` chọn mức nhỏ nhất, còn `Disabled` tắt hướng đó.
+- Mỗi hướng cũng có field `tolerance` riêng.
 
 ### Bỏ replicas khỏi manifest
 
-Khi HPA quản lý một Deployment, hãy bỏ `spec.replicas` khỏi manifest của Deployment. Nếu không, mỗi lần chạy `kubectl apply -f deployment.yaml`, số replica sẽ bị đặt lại theo giá trị trong file và HPA phải giành lại quyền điều chỉnh. Giá trị mặc định khi thiếu `spec.replicas` là 1, nên lần apply đầu tiên sau khi bỏ field này có thể scale down về 1 Pod trước khi HPA scale up trở lại. Tài liệu chính thức hướng dẫn cách tránh việc này bằng `kubectl apply edit-last-applied`.
+Khi HPA quản lý một Deployment, hãy bỏ `spec.replicas` khỏi manifest của Deployment. Nếu không, mỗi lần chạy `kubectl apply -f deployment.yaml`, số replica sẽ bị đặt lại theo giá trị trong file và HPA phải giành lại quyền điều chỉnh. Giá trị mặc định khi thiếu `spec.replicas` là 1, nên lần apply đầu tiên sau khi bỏ field này có thể scale down về 1 Pod trước khi HPA scale up trở lại. Cách tránh việc này:
+
+1. Chạy `kubectl apply edit-last-applied deployment/web`, xóa dòng `replicas` trong editor rồi lưu. Số Pod không đổi.
+2. Xóa `spec.replicas` khỏi file. Từ giờ, `kubectl apply` để HPA quyết định số Pod.
 
 <Callout type="note" title="Scale về 0">
 `minReplicas: 0` chỉ được phép khi HPA có ít nhất một metric loại `Object` hoặc `External`. CPU và memory chỉ đo được trên Pod đang chạy, nên nếu chỉ dùng resource metric, HPA không thể scale lên lại từ 0. Tính năng scale về 0 được bật mặc định từ Kubernetes v1.37. Các version cũ hơn cần bật feature gate `HPAScaleToZero`.
@@ -112,7 +139,23 @@ Khi HPA quản lý một Deployment, hãy bỏ `spec.replicas` khỏi manifest c
 
 ## VerticalPodAutoscaler
 
-VPA thay đổi request và limit của Pod thay vì số lượng Pod. VPA không thuộc Kubernetes: bạn cài nó từ dự án của SIG Autoscaling. VPA thêm CRD `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`) và ba component. **Recommender** theo dõi mức dùng và tính ra giá trị phù hợp, **updater** áp dụng giá trị đó cho Pod đang chạy, và **admission controller** đặt giá trị cho Pod mới.
+VPA thay đổi request và limit của Pod thay vì số lượng Pod. VPA không thuộc Kubernetes: bạn cài nó từ dự án của SIG Autoscaling. VPA thêm CRD `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`) và ba component. CRD (CustomResourceDefinition) là object thêm một kind mới vào Kubernetes API. **Recommender** theo dõi mức dùng và tính ra giá trị phù hợp, **updater** áp dụng giá trị đó cho Pod đang chạy, và **admission controller** đặt giá trị cho Pod mới.
+
+VPA dưới đây chỉ đưa ra đề xuất cho Deployment `web`:
+
+```yaml title="web-vpa.yaml"
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: web
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  updatePolicy:
+    updateMode: "Off"
+```
 
 `spec.updatePolicy.updateMode` quyết định VPA can thiệp đến mức nào:
 
@@ -180,10 +223,10 @@ Bạn có thể gặp một task kiểu "scale Deployment X từ 2 đến 8 repl
 
 <Lab title="Autoscale một Deployment khi có tải">
 
-Dùng một cluster đã cài metrics-server.
+Bài lab này cần metrics-server. Nếu `kubectl top nodes` không chạy được, hãy cài nó bằng các lệnh trong phần "Hai điều kiện cần".
 
 1. Tạo một Deployment tên `php-apache` với image `registry.k8s.io/hpa-example`, CPU request `200m` và CPU limit `500m`. Expose Deployment bằng một Service tên `php-apache` ở port 80.
-2. Tạo một HPA tên `php-apache` giữ CPU utilization trung bình ở mức 50%, với số replica từ 1 đến 5. Scale down chỉ được chờ 60 giây.
+2. Tạo một HPA tên `php-apache` giữ CPU utilization trung bình ở mức 50%, với số replica từ 1 đến 5. HPA chờ 60 giây trước khi scale down, sau đó gỡ tối đa 2 Pod trong mỗi 30 giây.
 3. Tạo tải và theo dõi HPA thêm replica.
 4. Dừng tải và theo dõi HPA scale về lại 1 replica.
 
@@ -225,6 +268,10 @@ spec:
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 30
 ```
 
 ```bash
@@ -246,7 +293,7 @@ kubectl get hpa php-apache --watch
 kubectl get deployment php-apache
 ```
 
-Trong vòng một đến hai phút, giá trị CPU vượt xa 50% và số replica tăng lên đến 5. Nhấn Ctrl+C ở Pod tạo tải. Khoảng một phút sau khi mức dùng giảm, HPA scale về lại 1 replica. `kubectl describe hpa php-apache` hiển thị từng quyết định trong phần event.
+Trong vòng một đến hai phút, giá trị CPU vượt xa 50% và số replica tăng lên đến 5. Nhấn Ctrl+C ở Pod tạo tải. Khoảng một phút sau khi mức dùng giảm, HPA giảm từ 5 xuống 3 replica, và khoảng 30 giây sau xuống 1. `kubectl describe hpa php-apache` hiển thị từng quyết định trong phần event.
 
 Dọn dẹp:
 
