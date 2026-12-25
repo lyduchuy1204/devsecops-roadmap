@@ -1,7 +1,8 @@
 import type { Metadata } from "next"
 
 import { siteConfig } from "@/config/site"
-import { locales, type Locale } from "@/lib/i18n"
+import { getDictionary } from "@/lib/dictionary"
+import { isLocale, locales, type Locale } from "@/lib/i18n"
 
 type PageMetadataInput = {
   locale: Locale
@@ -34,4 +35,8 @@ export function pageMetadata({ locale, path, title, description }: PageMetadataI
     },
     twitter: { card: "summary_large_image", title, description, images: [image] },
   }
+}
+
+export function notFoundMetadata(locale: string): Metadata {
+  return isLocale(locale) ? { title: getDictionary(locale).notFound.title } : {}
 }

@@ -23,7 +23,7 @@ import { getDictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
 import { isLocale, type Locale } from "@/lib/i18n"
 import { renderMdx } from "@/lib/mdx"
-import { pageMetadata } from "@/lib/metadata"
+import { notFoundMetadata, pageMetadata } from "@/lib/metadata"
 import { toQuizItem } from "@/lib/quiz"
 import { extractToc } from "@/lib/toc"
 
@@ -41,7 +41,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { locale, track: trackId, module: moduleSlug, lesson: lessonSlug } = await params
   const track = getTrack(trackId)
   const lesson = track ? findLesson(track, moduleSlug, lessonSlug) : null
-  if (!isLocale(locale) || !track || !lesson) return {}
+  if (!isLocale(locale) || !track || !lesson) return notFoundMetadata(locale)
 
   return pageMetadata({
     locale,

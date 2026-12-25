@@ -11,7 +11,7 @@ import { getExams, getTrack, getTracks, lessonPath } from "@/lib/content"
 import { getDictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
 import { isLocale } from "@/lib/i18n"
-import { pageMetadata } from "@/lib/metadata"
+import { notFoundMetadata, pageMetadata } from "@/lib/metadata"
 
 type Props = PageProps<"/[locale]/learn/[track]">
 
@@ -24,7 +24,7 @@ export function generateStaticParams() {
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { locale, track: trackId } = await params
   const track = getTrack(trackId)
-  if (!isLocale(locale) || !track) return {}
+  if (!isLocale(locale) || !track) return notFoundMetadata(locale)
   return pageMetadata({
     locale,
     path: `/learn/${track.id}`,
