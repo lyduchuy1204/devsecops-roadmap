@@ -137,6 +137,12 @@ kubectl get rolebindings -n demo -o wide
 kubectl get clusterrolebindings -o wide
 ```
 
+One `create role` command sets the same verbs for all its resources. When the resources need different verbs, generate the manifest for the first one, add a second entry to `rules` as in `role-pod-reader.yaml`, and apply the file:
+
+```bash
+kubectl create role deployer --verb=get,list,update,patch --resource=deployments.apps -n demo --dry-run=client -o yaml > role.yaml
+```
+
 ## Default ClusterRoles and aggregation
 
 Every cluster has ClusterRoles made for people. Reuse them before you write your own.
@@ -202,7 +208,48 @@ pods/log                                        []                  []          
 configmaps                                      []                  [app-config]     [get update]
 ```
 
-Remove the examples when you have tried the commands. `jane-edit` gives write access, and the next lesson uses the same names:
+## From a Forbidden error to the missing rule
+
+A `403` message names everything that the rule needs. Ask for Deployments as the ServiceAccount `app`:
+
+```bash
+kubectl get deployments -n demo --as=system:serviceaccount:demo:app
+```
+
+```text
+Error from server (Forbidden): deployments.apps is forbidden: User "system:serviceaccount:demo:app" cannot list resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+| In the message | In the RBAC objects |
+| --- | --- |
+| `User "system:serviceaccount:demo:app"` | `subjects` of the binding: the ServiceAccount `app` in `demo` |
+| `cannot list` | `verbs: ["list"]` |
+| `resource "deployments"` | `resources: ["deployments"]` |
+| `API group "apps"` | `apiGroups: ["apps"]` |
+| `in the namespace "demo"` | A Role and a RoleBinding in `demo`. If the message says `at the cluster scope`, you need a ClusterRole and a ClusterRoleBinding. |
+
+Find the bindings of this identity, add the rule to the role, and check again. With `-o wide`, a ServiceAccount is shown as `<namespace>/<name>`:
+
+```bash
+kubectl get rolebindings,clusterrolebindings -A -o wide | grep demo/app
+kubectl edit role pod-reader -n demo
+kubectl auth can-i list deployments.apps -n demo --as=system:serviceaccount:demo:app
+```
+
+This is the output, with fewer spaces. The first line shows the binding and its role:
+
+```text
+demo   rolebinding.rbac.authorization.k8s.io/read-pods   Role/pod-reader   1s   jane   dev   demo/app
+role.rbac.authorization.k8s.io/pod-reader edited
+yes
+```
+
+- If no binding names the identity, create one, or correct the subject of the wrong one with `kubectl edit rolebinding`.
+- If a binding names it, the role has no matching rule. Compare the verb, the resource, and the API group.
+
+The change works at once. You do not have to restart the Pod.
+
+Remove the examples. `jane-edit` gives write access, and the next lesson uses the same names:
 
 ```bash
 kubectl delete namespace demo
@@ -217,7 +264,7 @@ Create RBAC objects with the imperative commands and verify each task with `kube
 ## Details that cause problems
 
 - **`list` and `watch` return full objects.** A subject that can `list` Secrets can read every Secret value, even without `get`.
-- **`resourceNames` has limits.** It cannot restrict `create` of a top-level object or `deletecollection`. For `list` and `watch`, the client must select the object by name.
+- **`resourceNames` has limits.** It cannot restrict `create` of a top-level object or `deletecollection`. For `list` and `watch`, the client must select the object by name, for example `kubectl get configmaps --field-selector metadata.name=app-config`. A plain `kubectl get configmaps` is still rejected.
 - **Creating Pods is a strong permission.** A Pod can mount any Secret and use any ServiceAccount of its namespace. Someone who can create workloads can use the permissions of those ServiceAccounts.
 - **Wildcards grow over time.** `resources: ["*"]` and `verbs: ["*"]` also cover resources that someone adds later.
 
@@ -248,7 +295,7 @@ sudo grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml
 
 The API server asks the authorizers in order. Each one can allow the request, deny it, or have no opinion. The first clear answer wins. If no authorizer allows the request, the API server answers `403`.
 
-Instead of the flag, you can pass a file with `--authorization-config`. This structured authorization configuration (kind `AuthorizationConfiguration`, stable since Kubernetes v1.32) can define several webhooks with their own settings. The file replaces the flag `--authorization-mode`, and you cannot use both.
+Instead of the flag, you can pass a file with `--authorization-config` (kind `AuthorizationConfiguration`, stable since Kubernetes v1.32), for example to define several webhooks. You cannot use the file and the flag together.
 
 ## Practice
 
@@ -257,19 +304,48 @@ Instead of the flag, you can pass a file with `--authorization-config`. This str
 A monitoring tool runs with the ServiceAccount `monitor` in the namespace `demo`. At the end:
 
 - The ServiceAccount `monitor` exists in `demo`.
-- A Role `pod-viewer` in `demo` allows `get`, `list`, and `watch` on Pods and on Pod logs.
+- A Role `pod-viewer` in `demo` allows `get`, `list`, and `watch` on Pods, and only `get` on Pod logs.
 - A RoleBinding `monitor-pod-viewer` gives this Role to the ServiceAccount.
 - The ServiceAccount cannot delete Pods and cannot read Pods in other namespaces.
 - The group `dev` can list Nodes through a ClusterRole `node-viewer` and a ClusterRoleBinding `dev-node-viewer`.
 
 <Solution>
 
-Create the namespace, the ServiceAccount, the Role, and the RoleBinding:
+Create the namespace and the ServiceAccount, and generate the Role for the first resource:
 
 ```bash
 kubectl create namespace demo
 kubectl create serviceaccount monitor -n demo
-kubectl create role pod-viewer --verb=get,list,watch --resource=pods,pods/log -n demo
+kubectl create role pod-viewer --verb=get,list,watch --resource=pods -n demo --dry-run=client -o yaml > role.yaml
+```
+
+The logs need other verbs, so add a second entry to `rules`:
+
+```yaml title="role.yaml" {15-20}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-viewer
+  namespace: demo
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+```
+
+```bash
+kubectl apply -f role.yaml
 kubectl create rolebinding monitor-pod-viewer --role=pod-viewer --serviceaccount=demo:monitor -n demo
 ```
 
@@ -309,10 +385,79 @@ kubectl delete clusterrole node-viewer
 
 </Lab>
 
+<Lab title="Repair the permissions of a deploy tool">
+
+Create the start state:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment web --image=nginx:1.29 -n demo
+kubectl create serviceaccount deployer -n demo
+kubectl create role deployer --verb=get,list --resource=deployments.apps -n demo
+kubectl create rolebinding deployer --role=deployer --serviceaccount=default:deployer -n demo
+```
+
+The ServiceAccount `deployer` in `demo` must be able to run the next command, but the command fails:
+
+```bash
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+```
+
+Repair the existing objects so that the command works. Do not create new objects. The ServiceAccount must not be able to delete Deployments.
+
+<Solution>
+
+The command prints this message:
+
+```text
+Error from server (Forbidden): deployments.apps "web" is forbidden: User "system:serviceaccount:demo:deployer" cannot get resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+The Role allows `get` on Deployments, so look at the binding:
+
+```bash
+kubectl get rolebinding deployer -n demo -o wide
+```
+
+```text
+NAME       ROLE            AGE   USERS   GROUPS   SERVICEACCOUNTS
+deployer   Role/deployer   5s                     default/deployer
+```
+
+The subject is the ServiceAccount `deployer` in the namespace `default`. Open the binding, change the namespace of the subject to `demo`, and run the command again:
+
+```bash
+kubectl edit rolebinding deployer -n demo
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+```
+
+```text
+error: failed to patch image update to pod template: deployments.apps "web" is forbidden: User "system:serviceaccount:demo:deployer" cannot patch resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+The ServiceAccount can read the Deployment now, and the message names the next missing verb. Add `patch` to `verbs` in the Role:
+
+```bash
+kubectl edit role deployer -n demo
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+kubectl auth can-i delete deployments.apps -n demo --as=system:serviceaccount:demo:deployer
+```
+
+```text
+deployment.apps/web image updated
+no
+```
+
+Clean up with `kubectl delete namespace demo`.
+
+</Solution>
+
+</Lab>
+
 ## Summary
 
 - A Role or ClusterRole lists allowed actions. A RoleBinding or ClusterRoleBinding gives a role to users, groups, and ServiceAccounts.
 - A RoleBinding gives permissions in its own namespace, even when it references a ClusterRole. A ClusterRoleBinding gives them in the whole cluster.
 - Permissions are additive and there are no deny rules. Start from nothing and add the smallest set of rules.
 - The default ClusterRoles `view`, `edit`, `admin`, and `cluster-admin` cover most needs for people. Custom rules join them through aggregation labels.
-- Verify with `kubectl auth can-i <verb> <resource> --as=<identity>`. A ServiceAccount identity is `system:serviceaccount:<namespace>:<name>`.
+- A `403` message names the identity, the verb, the resource, the API group, and the namespace of the missing rule. Verify with `kubectl auth can-i <verb> <resource> --as=<identity>`. A ServiceAccount identity is `system:serviceaccount:<namespace>:<name>`.
