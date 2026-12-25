@@ -19,8 +19,8 @@ import {
   lessonPath,
   type Lesson,
 } from "@/lib/content"
-import { loadDiagrams } from "@/lib/diagram/load"
-import { format, getDictionary } from "@/lib/dictionary"
+import { getDictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import { isLocale, type Locale } from "@/lib/i18n"
 import { renderMdx } from "@/lib/mdx"
 import { pageMetadata } from "@/lib/metadata"

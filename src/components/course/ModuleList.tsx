@@ -6,7 +6,8 @@ import { useEffect, useState } from "react"
 
 import { LessonCheck } from "@/components/lesson/Progress"
 import { ExamBadge } from "@/components/ui/Badge"
-import { format, type Dictionary } from "@/lib/dictionary"
+import type { Dictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import { useProgress } from "@/lib/progress"
 
 type LessonItem = {

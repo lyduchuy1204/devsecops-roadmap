@@ -6,7 +6,8 @@ import { useMemo, useState } from "react"
 
 import { QuestionCard } from "@/components/practice/QuestionCard"
 import { buttonClass } from "@/components/ui/Button"
-import { format, type Dictionary } from "@/lib/dictionary"
+import type { Dictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import type { QuizItem } from "@/lib/quiz"
 
 type Option = {

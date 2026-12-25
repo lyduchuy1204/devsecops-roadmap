@@ -5,7 +5,8 @@ import { ArrowRight, Check, CircleCheck } from "lucide-react"
 import Link from "next/link"
 
 import { buttonClass } from "@/components/ui/Button"
-import { format, type Dictionary } from "@/lib/dictionary"
+import type { Dictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import { resetProgress, setLessonCompleted, useProgress } from "@/lib/progress"
 
 type LessonCheckProps = {

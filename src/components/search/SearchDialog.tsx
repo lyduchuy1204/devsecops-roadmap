@@ -5,7 +5,8 @@ import MiniSearch from "minisearch"
 import { useRouter } from "next/navigation"
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
 
-import { format, type Dictionary } from "@/lib/dictionary"
+import type { Dictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import type { Locale } from "@/lib/i18n"
 import type { SearchDocument } from "@/lib/search-index"
 
