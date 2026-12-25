@@ -10,11 +10,11 @@ Gateway API là thế hệ kế tiếp của [Ingress](/learn/kubernetes/service
 Ingress dồn mọi thứ vào một object và đẩy phần lớn tính năng vào annotation, mà annotation lại khác nhau giữa các controller. Gateway API giải quyết vấn đề này bằng bốn ý tưởng thiết kế:
 
 - **Theo vai trò.** Infrastructure provider định nghĩa GatewayClass, cluster operator vận hành Gateway, còn application developer viết Route.
-- **Portable.** API giống nhau ở mọi implementation. Một bộ conformance test kiểm tra từng implementation.
-- **Expressive.** Header matching, chia traffic theo weight, redirect và rewrite là field trong API chứ không phải annotation.
-- **Extensible.** Implementation có thể gắn resource riêng của mình vào những điểm đã định sẵn, ví dụ một filter tùy biến.
+- **Dùng chung cho mọi implementation.** API giống nhau ở mọi implementation. Một bộ test chung, gọi là conformance test, kiểm tra từng implementation.
+- **Có sẵn field cho các tính năng thường dùng.** Header matching, chia traffic theo weight, redirect và rewrite là field trong API chứ không phải annotation.
+- **Mở rộng được.** Implementation có thể gắn resource riêng của mình vào những điểm đã định sẵn, ví dụ một filter tùy biến.
 
-Gateway API không được build sẵn trong Kubernetes API server. Nó là một bộ CustomResourceDefinition (CRD) do Kubernetes SIG Network phát triển, và controller của một implementation làm phần việc thực tế.
+Gateway API do Kubernetes SIG Network phát triển, nhưng không có sẵn trong Kubernetes API server. Các kind `GatewayClass`, `Gateway` và `HTTPRoute` chỉ tồn tại sau khi bạn cài các CustomResourceDefinition (CRD) của chúng. CRD là một object thêm kind mới vào API, giống như thêm một bảng mới vào database. Có CRD, bạn mới chỉ lưu được object. Phần định tuyến do controller của một *implementation* thực hiện, giống như Ingress cần Ingress controller. Bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) nói chi tiết về CRD.
 
 ## Resource model
 
@@ -36,7 +36,7 @@ Gateway API không được build sẵn trong Kubernetes API server. Nó là m�
 | `GRPCRoute` | Namespace | Application developer | Tương tự cho gRPC: so khớp theo gRPC service và method. |
 | `ReferenceGrant` | Namespace | Người sở hữu namespace đích | Cho phép object ở namespace khác tham chiếu tới object trong namespace này. |
 
-Gateway API v1.7 còn có `TLSRoute` (định tuyến theo SNI), `TCPRoute` và `UDPRoute` (định tuyến ở layer 4), `BackendTLSPolicy` (TLS từ gateway tới backend) và `ListenerSet` (listener khai báo bên ngoài Gateway). Tất cả đều nằm trong standard channel với version `v1`, nhưng số implementation hỗ trợ chúng ít hơn so với HTTPRoute.
+Gateway API v1.7 còn có `TLSRoute` (định tuyến theo SNI, tức host name mà client gửi khi bắt đầu một kết nối TLS), `TCPRoute` và `UDPRoute` (định tuyến ở layer 4), `BackendTLSPolicy` (TLS từ gateway tới backend) và `ListenerSet` (listener khai báo bên ngoài Gateway). Tất cả đều nằm trong standard channel với version `v1`, nhưng số implementation hỗ trợ chúng ít hơn so với HTTPRoute.
 
 <Figure
   src="/images/kubernetes/official/gateway-request-flow.svg"
@@ -58,24 +58,36 @@ Với Gateway chạy dưới dạng reverse proxy, một request đi như sau:
 
 Trước khi Gateway làm được gì, cluster phải có hai thứ: các Gateway API CRD và một controller.
 
-CRD được phát hành theo hai release channel. **Standard** channel chứa các resource đã GA hoặc beta. **Experimental** channel chứa toàn bộ standard cộng thêm resource và field đang thử nghiệm. Cài standard channel của v1.7.1:
+CRD có hai release channel. **Standard** chứa các resource đã GA hoặc beta. **Experimental** chứa thêm resource và field đang thử nghiệm. CRD phải đến từ **một** nguồn duy nhất, vì vậy hãy chọn một trong hai cách sau. Đừng chạy cả hai.
+
+**Cách 1: chart của implementation cài luôn CRD.** Bài này dùng cách này với Envoy Gateway. Nếu máy của bạn chưa có `helm`, hãy cài nó trước, như trong bài [Ingress](/learn/kubernetes/services-networking/ingress):
 
 ```bash
-kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
-kubectl get crd | grep gateway.networking.k8s.io
+curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
+chmod 700 get_helm.sh
+./get_helm.sh
 ```
 
-Sau đó cài một implementation. Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê các implementation đạt conformance, ví dụ Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric và Traefik, ngoài ra nhiều cloud provider có implementation riêng. Hãy làm theo hướng dẫn cài đặt của implementation bạn chọn. Nhiều Helm chart tự cài CRD. Hãy chỉ dùng một nguồn CRD: lệnh ở trên hoặc chart.
-
-Ví dụ, Envoy Gateway được cài bằng Helm chart từ một OCI registry. Chart v1.10.1 đã kèm CRD của Gateway API v1.6.1, vì vậy hãy bỏ qua lệnh `kubectl apply` ở trên khi bạn dùng chart này:
+Chart v1.10.1 của Envoy Gateway đã kèm CRD của Gateway API v1.6.1. Hãy cài chart, chờ controller chạy rồi kiểm tra các CRD:
 
 ```bash
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
 kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+kubectl get crd | grep gateway.networking.k8s.io
 ```
 
-<Callout type="warning" title="Đừng trộn các version của CRD">
-File `standard-install.yaml` còn cài ValidatingAdmissionPolicy `safe-upgrades.gateway.networking.k8s.io`. Ở v1.7.1, policy này từ chối CRD của các bản phát hành trước v1.7.0, nên lệnh `helm install` ở trên sẽ thất bại trên cluster đã có policy. Trên cluster luyện tập, hãy chạy `kubectl delete -f` với URL của `standard-install.yaml` trước. Lệnh này cũng xóa mọi object Gateway API trong cluster.
+**Cách 2: bạn tự cài CRD, rồi cài một implementation không kèm CRD.** Chỉ dùng cách này khi tài liệu của implementation yêu cầu:
+
+```bash
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
+```
+
+Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê các lựa chọn khác, ví dụ Cilium, Istio, Kgateway, NGINX Gateway Fabric và Traefik.
+
+<Callout type="warning" title="Nếu bạn đã chạy cách 2 trước cách 1">
+`helm install` thất bại với lỗi `conflict occurred while applying object`, vì cluster đã có CRD của một version khác. Trên cluster luyện tập, hãy chạy `kubectl delete -f` với URL của `standard-install.yaml` rồi cài lại chart. Lệnh này cũng xóa mọi object Gateway API trong cluster.
+
+Tool `cloud-provider-kind` cũng tự cài các CRD này khi khởi động. Hãy chạy nó với `--gateway-channel=disabled` trước khi dùng cách 1.
 </Callout>
 
 Implementation hoặc tự tạo GatewayClass, hoặc hướng dẫn bạn tạo. Chart của Envoy Gateway không tạo GatewayClass, nên bạn cần apply manifest dưới đây. GatewayClass chỉ khai báo tên controller:
@@ -99,7 +111,7 @@ NAME   CONTROLLER                                      ACCEPTED   AGE
 eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
 ```
 
-`ACCEPTED` là `True` khi đã có controller nhận class. Trong phần còn lại của bài, hãy thay `eg` bằng class của cluster bạn.
+`ACCEPTED` là `True` khi đã có controller nhận class. Trong giây đầu tiên, cột này có thể hiển thị `Unknown`. Trong phần còn lại của bài, hãy thay `eg` bằng class của cluster bạn.
 
 ## Gateway
 
@@ -195,7 +207,7 @@ Cách đọc manifest này:
 - Các path type gồm `PathPrefix`, `Exact` và `RegularExpression` (tùy implementation). Rule không có `matches` sẽ khớp prefix `/`, vì vậy rule cuối cùng là rule hứng mọi request còn lại.
 - Header match dùng `Exact`, trừ khi bạn đặt `type: RegularExpression`.
 - Khi nhiều rule cùng khớp, rule cụ thể nhất thắng: path `Exact` trước, rồi tới prefix dài nhất, rồi tới rule có method match, rồi tới rule có nhiều header match nhất. Nếu hai route vẫn ngang nhau, route được tạo trước thắng. Request không khớp rule nào nhận `404`.
-- Mặc định `backendRefs` trỏ tới Service trong cùng namespace. Kind mặc định là `Service`.
+- Mặc định `backendRefs` trỏ tới Service trong cùng namespace. Kind mặc định là `Service`. `port` là port của Service và phải là một số. Ingress nhận cả tên của port, còn HTTPRoute thì không.
 
 ### Chia traffic
 
@@ -363,7 +375,7 @@ ingress2gateway print --providers=ingress-nginx
 
 ## Thực hành
 
-<Lab title="Expose một Service qua Gateway có sẵn với weighted canary">
+<Lab title="Đưa hai Service ra ngoài qua một Gateway với weight, path và HTTPS">
 
 Bạn cần Gateway API CRD, một implementation và GatewayClass của nó. Chuẩn bị bài lab, thay `eg` bằng GatewayClass của bạn:
 
@@ -401,8 +413,9 @@ EOF
 Task:
 
 1. Tạo HTTPRoute `web` trong namespace `shop`, gắn vào listener `http` của Gateway `infra/web-gw`.
-2. Request tới host `shop.example.com` đi 80% tới Service `web-v1` và 20% tới Service `web-v2`, cả hai ở port 80.
+2. Request tới host `shop.example.com` đi 80% tới Service `web-v1` và 20% tới Service `web-v2`, cả hai ở port 80. Request có path bên dưới `/v2` chỉ đi tới `web-v2`.
 3. Route phải có `Accepted=True` và `ResolvedRefs=True`.
+4. Thêm listener `https` trên port 443 cho host name `shop.example.com` vào Gateway `web-gw` đã có. Listener kết thúc TLS bằng Secret `shop-tls` trong namespace `infra`. Tạo Secret đó với một self-signed certificate. Route `web` phải gắn vào cả hai listener.
 
 <Solution>
 
@@ -426,6 +439,13 @@ spec:
   hostnames:
   - "shop.example.com"
   rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /v2
+    backendRefs:
+    - name: web-v2
+      port: 80
   - backendRefs:
     - name: web-v1
       port: 80
@@ -447,31 +467,104 @@ ResolvedRefs=True ResolvedRefs
 
 Nếu lệnh thứ hai không in ra gì, controller chưa ghi status. Hãy chạy lại lệnh đó.
 
-Chờ tới khi Gateway có address, sau đó gửi 100 request rồi đếm câu trả lời:
+Giờ hãy thử route. Trước tiên, xem address của Gateway:
 
 ```bash
-kubectl wait -n infra --for=condition=Programmed gateway/web-gw --timeout=120s
-GW=$(kubectl get gateway web-gw -n infra -o jsonpath='{.status.addresses[0].value}')
-for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
+kubectl get gateway web-gw -n infra
 ```
 
-Khoảng 80 câu trả lời đến từ các Pod `web-v1` và khoảng 20 câu từ các Pod `web-v2`. Nếu output chỉ có số `100` mà không có tên nào thì chưa có gì trả lời. Load balancer mới tạo có thể cần thêm vài giây, vì vậy hãy chạy lại lệnh cuối.
+```text
+NAME     CLASS   ADDRESS   PROGRAMMED   AGE
+web-gw   eg                False        3s
+```
 
-Trên cluster không có load balancer implementation nào, Gateway không nhận được address. Lệnh wait kết thúc vì timeout, và condition `Programmed` có reason `AddressNotAssigned`. Khi đó hãy forward một port local tới Service mà implementation đã tạo cho Gateway. Với Envoy Gateway, chạy lệnh sau trong terminal thứ hai:
+Ở đây `ADDRESS` rỗng, vì cluster kubeadm hoặc kind không có load balancer. Khi đó `PROGRAMMED` là `False` với reason `AddressNotAssigned`, nhưng route vẫn hoạt động. Envoy Gateway chạy một proxy cho Gateway và một Service đứng trước proxy đó. Hãy chờ proxy chạy rồi forward một port local tới Service này. Chạy các lệnh sau ở terminal thứ hai:
 
 ```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
 SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
 kubectl port-forward -n envoy-gateway-system $SVC 8888:80
 ```
 
-Sau đó gửi request tới port local:
+Ở terminal thứ nhất, gửi 100 request rồi đếm câu trả lời. Sau đó gửi một request có path. Nếu Gateway của bạn có address, hãy đặt `GW` bằng address đó và bỏ qua `port-forward`:
 
 ```bash
 GW=127.0.0.1:8888
 for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
+curl -s -w '\n' -H "Host: shop.example.com" http://$GW/v2/orders
 ```
 
-Dọn dẹp bằng `kubectl delete namespace shop infra`.
+Khoảng 80 câu trả lời đến từ các Pod `web-v1` và khoảng 20 câu từ các Pod `web-v2`. Câu trả lời cuối đến từ `web-v2`, vì rule có path dài hơn thắng. Nếu output chỉ có số `100` mà không có tên nào thì chưa có gì trả lời. Hãy chờ vài giây rồi chạy lại.
+
+Với task cuối, tạo Secret trong namespace của Gateway. Sau đó thêm listener vào danh sách `spec.listeners`:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout tls.key -out tls.crt \
+  -subj "/CN=shop.example.com" -addext "subjectAltName=DNS:shop.example.com"
+kubectl create secret tls shop-tls -n infra --cert=tls.crt --key=tls.key
+kubectl edit gateway web-gw -n infra
+```
+
+```yaml
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: shop.example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: shop-tls
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
+```
+
+Route chỉ định listener `http` trong `sectionName`, vì vậy hãy thêm phần tử thứ hai vào `parentRefs`. Nếu bỏ hẳn `sectionName`, route cũng gắn vào cả hai listener:
+
+```bash
+kubectl edit httproute web -n shop
+```
+
+```yaml
+  parentRefs:
+  - name: web-gw
+    namespace: infra
+    sectionName: http
+  - name: web-gw
+    namespace: infra
+    sectionName: https
+```
+
+Giờ mỗi listener phải có một route đang gắn vào:
+
+```bash
+kubectl get gateway web-gw -n infra -o jsonpath='{range .status.listeners[*]}{.name}={.attachedRoutes}{"\n"}{end}'
+```
+
+```text
+http=1
+https=1
+```
+
+Dừng `port-forward` ở terminal thứ hai rồi chạy lại cho port 443:
+
+```bash
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+```
+
+Thử HTTPS ở terminal thứ nhất. Câu trả lời là tên của một Pod `web-v1` hoặc `web-v2`. Nếu Gateway của bạn có address, hãy dùng port 443 và address đó thay cho `8443` và `127.0.0.1`:
+
+```bash
+curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/
+```
+
+Nếu listener hiển thị `https=0` hoặc request thất bại, hãy chạy `kubectl describe gateway web-gw -n infra`. Khi thiếu Secret, listener có condition `ResolvedRefs=False` với reason `InvalidCertificateRef`.
+
+Dọn dẹp bằng `kubectl delete namespace shop infra`, rồi xóa hai file `tls.key` và `tls.crt`.
 
 </Solution>
 
@@ -480,7 +573,7 @@ Dọn dẹp bằng `kubectl delete namespace shop infra`.
 ## Tóm tắt
 
 - Gateway API chia việc định tuyến thành GatewayClass (controller), Gateway (listener và address) và Route (rule), mỗi phần do một vai trò khác nhau sở hữu.
-- Đây là một bộ CRD. Hãy cài standard channel cùng một implementation, hoặc để implementation tự cài CRD.
+- Gateway API gồm một bộ CRD và một controller. Chỉ cài CRD từ một nguồn: chart của implementation hoặc file phát hành.
 - HTTPRoute so khớp theo host, path, header, query parameter và method, chia traffic bằng `weight` và sửa request bằng filter.
 - Gắn route giữa các namespace cần `allowedRoutes` trên listener. Tham chiếu tới backend và Secret ở namespace khác cần ReferenceGrant.
 - Debug bằng các condition `Accepted`, `Programmed` và `ResolvedRefs`, và chuyển Ingress cũ bằng bảng ánh xạ hoặc ingress2gateway.
