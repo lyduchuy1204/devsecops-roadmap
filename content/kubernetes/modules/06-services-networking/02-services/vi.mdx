@@ -101,9 +101,10 @@ NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
 web-7x2kq   IPv4          80      10.244.1.5,10.244.2.7,10.244.2.8   1m
 ```
 
-Ba điều sau giúp bạn khi một Service không hoạt động:
+Bốn điều sau giúp bạn khi một Service không hoạt động:
 
 - Khi cột `ENDPOINTS` hiển thị `<unset>`, không có Pod nào khớp với selector, hoặc các Pod khớp chưa có IP address.
+- Khi `ENDPOINTS` có địa chỉ mà request vẫn kết thúc bằng `Connection refused`, `targetPort` thường bị sai. Cột `PORTS` hiển thị port mà Service gửi traffic tới. Hãy so nó với port mà container thật sự listen.
 - Chỉ Pod đã ready mới nhận traffic. Pod không qua được readiness probe vẫn nằm trong danh sách nhưng bị đánh dấu là chưa ready. Xem bài [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks).
 - Endpoints API cũ (`kubectl get endpoints`) đã deprecated từ Kubernetes v1.33. API này vẫn chạy và in ra một warning. Hãy dùng EndpointSlice.
 
@@ -205,6 +206,20 @@ kubectl get service,endpointslices -n demo -o wide
 kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web:8080
 ```
 
+### Đổi type của Service đã có
+
+Bạn không cần tạo lại Service. Hãy chạy `kubectl edit service web -n demo` rồi sửa `type`, hoặc dùng một lệnh:
+
+```bash
+kubectl patch service web -n demo -p '{"spec":{"type":"NodePort"}}'
+kubectl patch service web -n demo -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":30081}]}}'
+kubectl get service web -n demo
+```
+
+- Lệnh đầu để control plane tự chọn node port. Lệnh thứ hai đặt node port 30081.
+- `port` trong lệnh thứ hai phải là port đã có của Service. kubectl dùng nó để tìm đúng phần tử trong danh sách.
+- ClusterIP giữ nguyên, nên client trong cluster không bị ảnh hưởng.
+
 ## IP ảo hoạt động như thế nào
 
 <Figure
@@ -289,7 +304,7 @@ endpoints:
       - "192.168.50.10"
 ```
 
-Label `kubernetes.io/service-name` gắn EndpointSlice với Service. Tên port trong hai object phải khớp nhau. Địa chỉ của endpoint không được là địa chỉ loopback, địa chỉ link-local hay ClusterIP của một Service khác.
+Label `kubernetes.io/service-name` gắn EndpointSlice với Service. Label `endpointslice.kubernetes.io/managed-by` ghi ai quản lý EndpointSlice này. Hãy ghi một tên của riêng bạn, đừng dùng tên của một controller. Tên port trong hai object phải khớp nhau. Địa chỉ của endpoint không được là địa chỉ loopback, địa chỉ link-local hay ClusterIP của một Service khác.
 
 Xóa namespace để dọn các ví dụ của bài này. Việc này cũng giải phóng node port 30080 cho bài lab:
 
@@ -303,13 +318,14 @@ Trong CKA và CKAD, `kubectl expose` là cách tạo Service nhanh nhất, vì l
 
 ## Thực hành
 
-<Lab title="Expose một Deployment theo ba cách và sửa lỗi selector không khớp">
+<Lab title="Expose một Deployment, đổi type của Service và sửa một Service bị lỗi">
 
 1. Tạo namespace `svc-lab` và Deployment `web` có 3 replica dùng image `nginx:1.29`.
 2. Tạo Service `web` type ClusterIP, listen trên port 8080 và gửi traffic tới port 80 của các Pod.
 3. Tạo Service `web-np` type NodePort trên port 80, dùng node port 30080.
 4. Tạo headless Service `web-headless` trên port 80.
-5. Apply manifest dưới đây. Service `web-broken` không trả lời. Tìm nguyên nhân rồi sửa Service. Không được thay đổi Deployment.
+5. Đổi Service `web` đã có sang type NodePort với node port 30081. ClusterIP của nó phải giữ nguyên.
+6. Apply manifest dưới đây. Service `web-broken` không trả lời. Tìm mọi nguyên nhân rồi sửa Service. Không được thay đổi Deployment.
 
 ```yaml title="web-broken.yaml"
 apiVersion: v1
@@ -322,7 +338,7 @@ spec:
     app: webb
   ports:
     - port: 80
-      targetPort: 80
+      targetPort: 8080
 ```
 
 <Solution>
@@ -393,10 +409,22 @@ nslookup web-headless.svc-lab.svc.cluster.local
 exit
 ```
 
-Thử node port từ một máy kết nối được tới node. Lấy địa chỉ của node bằng `kubectl get nodes -o wide`:
+Thử node port. Lấy `INTERNAL-IP` của một node bất kỳ:
 
 ```bash
-curl http://192.168.1.11:30080
+kubectl get nodes -o wide
+NODE_IP=192.168.1.11 # INTERNAL-IP của node
+curl "http://$NODE_IP:30080"
+```
+
+Với kind trên Windows hoặc macOS, máy của bạn không kết nối được tới các node. Hãy gửi request từ trong một node: `docker exec kind-control-plane curl -s "http://$NODE_IP:30080"`.
+
+Đổi Service `web` bằng một lệnh. ClusterIP trước và sau khi đổi giống nhau:
+
+```bash
+kubectl get service web -n svc-lab
+kubectl patch service web -n svc-lab -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":30081}]}}'
+kubectl get service web -n svc-lab
 ```
 
 Tiếp theo là Service bị lỗi. Apply manifest rồi xem endpoint của nó:
@@ -420,6 +448,25 @@ Selector là `app=webb`, nhưng các Pod mang label `app=web`. Sửa selector r�
 kubectl set selector service web-broken app=web -n svc-lab
 kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
 ```
+
+Giờ Service đã có ba endpoint. Hãy gửi một request:
+
+```bash
+kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web-broken
+```
+
+```text
+wget: can't connect to remote host (10.96.152.123): Connection refused
+```
+
+Cột `PORTS` của EndpointSlice hiển thị `8080`, nhưng nginx listen trên port 80. Sửa `targetPort` rồi thử lại:
+
+```bash
+kubectl patch service web-broken -n svc-lab -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web-broken
+```
+
+Lệnh in ra trang chào mừng của nginx. Một Service có thể có nhiều lỗi cùng lúc, vì vậy hãy luôn kết thúc bằng một request.
 
 Dọn dẹp:
 
