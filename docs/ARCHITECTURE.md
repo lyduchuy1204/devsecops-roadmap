@@ -20,6 +20,8 @@ flowchart LR
 
 ### Content is data
 
+The website says "course". The code and the content folder say "track". Both words mean the same thing.
+
 A track is a folder. A module is a folder. A lesson is a folder with four files. The folder names set the order and the URL. Adding a lesson does not need a code change.
 
 `src/lib/content-schema.ts` defines the shape of every content file with [Zod](https://zod.dev/). `src/lib/content.ts` reads the files, checks them against the schema, and returns typed objects (`Track`, `Module`, `Lesson`, `Question`, `Exam`).
@@ -33,6 +35,12 @@ Every page is under `src/app/[locale]/`. The locale is `en` or `vi`.
 - `src/i18n/en.json` and `vi.json` hold the interface text. `getDictionary(locale)` returns one of them.
 - The language button (`LocaleSwitch`) keeps the current page and changes only the locale part of the path.
 - Lesson text is in `en.mdx` and `vi.mdx`. Text in JSON files uses `{ "en": "...", "vi": "..." }`.
+
+### The roadmap is the course catalog
+
+`content/roadmap.json` lists every course, open or planned, in stages. `src/lib/courses.ts` joins this list with the content folder. The home page, the course menu, and the roadmap page use the result, so none of them names a single course.
+
+Each course has a cover image in `public/images/courses/<track>.svg`. The validator reports a course without one.
 
 ### Lessons are MDX
 
@@ -72,13 +80,14 @@ Pages and most components run on the server. A component has `"use client"` only
 | Client component | Why |
 | --- | --- |
 | `SearchButton`, `SearchDialog` | Keyboard shortcut, search index in memory |
-| `LocaleSwitch`, `NavLinks`, `MobileMenu` | Current path, menu state |
+| `LocaleSwitch`, `NavLinks`, `CourseMenu`, `MobileMenu` | Current path, menu state |
+| `CourseCatalog` | Selected topic, scroll position of the course row |
 | `ThemeToggle` | Theme saved in `localStorage` |
 | `Pre` (code block) | Copy button |
 | `ZoomDialog` | Full screen view of figures and diagrams |
 | `Tabs`, `Toc` | Selected tab, section in view |
 | `QuestionCard`, `PracticeRunner` | Answers and score |
-| `LessonCheck`, `CompleteButton`, `CourseProgress` | Progress saved in `localStorage` |
+| `LessonCheck`, `CompleteLesson`, `CourseProgress`, `ContinueLearning` | Progress saved in `localStorage` |
 
 ### Search
 
@@ -111,8 +120,8 @@ Completed lessons are saved in the browser in `localStorage` (`src/lib/progress.
 
 | Path | File | Content |
 | --- | --- | --- |
-| `/[locale]` | `src/app/[locale]/page.tsx` | Home |
-| `/[locale]/roadmap` | `roadmap/page.tsx` | All stages and tracks |
+| `/[locale]` | `src/app/[locale]/page.tsx` | Course catalog, courses in progress, and exams |
+| `/[locale]/roadmap` | `roadmap/page.tsx` | All courses in the order of the stages |
 | `/[locale]/learn/[track]` | `learn/[track]/page.tsx` | Course overview |
 | `/[locale]/learn/[track]/[module]/[lesson]` | `learn/[track]/[module]/[lesson]/page.tsx` | Lesson |
 | `/[locale]/exams` | `exams/page.tsx` | Exam list |
@@ -128,7 +137,7 @@ Colors and fonts are CSS variables in `src/app/globals.css`. The brand colors ar
 
 ## Add a new track
 
-1. Add the track to `content/roadmap.json` with `"status": "planned"`.
+1. Add the track to `content/roadmap.json` with `"status": "planned"`, and add a cover image. The [content guide](CONTENT_GUIDE.md#course-covers) explains the format.
 2. Create `content/<track>/track.json` and the `modules/` folder. Use the Kubernetes track as a model.
 3. Write lessons. Follow the [content guide](CONTENT_GUIDE.md).
 4. If the track has official diagrams, add `official-images.json` and run `npm run images:fetch <track>`.
