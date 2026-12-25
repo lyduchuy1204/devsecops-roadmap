@@ -1,0 +1,309 @@
+---
+title: DaemonSets
+description: Run one copy of a Pod on every node, or on selected nodes, for network plugins, log collectors, and monitoring agents.
+---
+
+Some software must run on every node: the network plugin, `kube-proxy`, a log collector. A Deployment cannot guarantee this, because it counts replicas and does not care about nodes. A **DaemonSet** runs one copy of a Pod on every node, or on the nodes that you select. A node that joins the cluster gets the Pod. When a node is removed, its Pod is removed too.
+
+## What a DaemonSet is for
+
+A DaemonSet is the right tool for an agent that serves the node itself:
+
+- **Cluster networking**: the agent of a CNI plugin (Calico, Cilium) and `kube-proxy`.
+- **Logs**: a collector that reads the log files of all containers on the node.
+- **Monitoring**: an agent that exports the metrics of the node.
+- **Storage**: the node part of a CSI driver.
+
+Your cluster already runs some DaemonSets:
+
+```bash
+kubectl get daemonsets -A
+```
+
+```text
+NAMESPACE     NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kube-system   kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   12d
+```
+
+A DaemonSet has no `replicas` field. `DESIRED` is the number of nodes that must run the Pod. The controller calculates it from the nodes in the cluster.
+
+```mermaid A DaemonSet runs one Pod on every node that matches
+flowchart TD
+    ds["DaemonSet node-agent"]
+    subgraph cp1["Node cp1 (control plane)"]
+        pod0["Pod node-agent-7xk2p"]
+    end
+    subgraph worker1["Node worker1"]
+        pod1["Pod node-agent-b9d4m"]
+    end
+    subgraph worker2["Node worker2"]
+        pod2["Pod node-agent-q5w8z"]
+    end
+    subgraph worker3["New node worker3"]
+        pod3["Pod created automatically"]
+    end
+    ds --> pod0
+    ds --> pod1
+    ds --> pod2
+    ds --> pod3
+```
+
+## Manifest
+
+A DaemonSet looks like a Deployment without `replicas` and `strategy`. This example runs a small agent that counts the entries in the `/var/log` directory of its node.
+
+```yaml title="node-agent-daemonset.yaml" {2,16-19}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  labels:
+    app: node-agent
+spec:
+  selector:
+    matchLabels:
+      app: node-agent
+  template:
+    metadata:
+      labels:
+        app: node-agent
+    spec:
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: agent
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - while true; do echo "node=$NODE_NAME logfiles=$(ls /host/var/log | wc -l)"; sleep 30; done
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: 50m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        volumeMounts:
+        - name: varlog
+          mountPath: /host/var/log
+          readOnly: true
+      volumes:
+      - name: varlog
+        hostPath:
+          path: /var/log
+```
+
+The important fields:
+
+- `selector` must match the labels of the Pod template. You cannot change it after the DaemonSet is created.
+- The `restartPolicy` of the template must be `Always`, which is the default.
+- `tolerations` lets the Pods run on tainted nodes. This example tolerates the taint of control plane nodes.
+- A node agent often reads files of the node through a `hostPath` volume. See [Volumes](/learn/kubernetes/storage/volumes) for the risks of `hostPath`.
+- Set `resources`. The Pod runs on every node, so its requests are taken from every node.
+
+Create the DaemonSet and check where the Pods run:
+
+```bash
+kubectl apply -f node-agent-daemonset.yaml
+kubectl get daemonset node-agent
+kubectl get pods -l app=node-agent -o wide
+```
+
+<Callout type="exam">
+`kubectl create` has no generator for a DaemonSet. Generate a Deployment with `kubectl create deployment node-agent --image=busybox:1.36 --dry-run=client -o yaml`, then change `kind` to `DaemonSet` and delete `replicas`, `strategy`, and `status`. This is faster than writing the manifest by hand.
+</Callout>
+
+## How DaemonSet Pods are scheduled
+
+The DaemonSet controller decides **which** nodes need a Pod. It creates one Pod for each of these nodes and adds a node affinity rule that matches exactly one node:
+
+```yaml
+nodeAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    nodeSelectorTerms:
+    - matchFields:
+      - key: metadata.name
+        operator: In
+        values:
+        - worker1
+```
+
+The default scheduler then binds the Pod to that node. Because the normal scheduler does the work, the normal rules apply:
+
+- **Resources**: if the node has no room for the requests of the Pod, the Pod stays `Pending`. The scheduler can preempt Pods with a lower priority. Give an important agent a high `priorityClassName`. See [Topology, priority, and preemption](/learn/kubernetes/scheduling/topology-priority-and-preemption).
+- **Taints**: a taint without a matching toleration keeps the Pod away from the node.
+
+The controller adds these tolerations to every DaemonSet Pod:
+
+| Toleration key | Effect | Result |
+| --- | --- | --- |
+| `node.kubernetes.io/not-ready` | `NoExecute` | The Pod is not evicted from a node that is not ready. |
+| `node.kubernetes.io/unreachable` | `NoExecute` | The Pod is not evicted from a node that the control plane cannot reach. |
+| `node.kubernetes.io/disk-pressure` | `NoSchedule` | The Pod can run on a node with disk pressure. |
+| `node.kubernetes.io/memory-pressure` | `NoSchedule` | The Pod can run on a node with memory pressure. |
+| `node.kubernetes.io/pid-pressure` | `NoSchedule` | The Pod can run on a node with process ID pressure. |
+| `node.kubernetes.io/unschedulable` | `NoSchedule` | The Pod can run on a cordoned node. |
+| `node.kubernetes.io/network-unavailable` | `NoSchedule` | Only for Pods with `hostNetwork: true`. The Pod can start before the node network is ready. |
+
+These tolerations explain two things. A network plugin can start on a node that is not ready yet, and the node becomes ready because of it. And `kubectl cordon` does not stop DaemonSet Pods, which is why `kubectl drain` needs the flag `--ignore-daemonsets`.
+
+### Run on control plane nodes
+
+The taint `node-role.kubernetes.io/control-plane:NoSchedule` of control plane nodes is **not** in the list above. Without a toleration for it, the DaemonSet runs on worker nodes only. Add the toleration from the example manifest (the highlighted lines) to cover control plane nodes too.
+
+<Callout type="note">
+A toleration with only `operator: Exists` and no `key` matches every taint. `kube-proxy` and most network plugins use it, because they must run on every node in every state. Use it only for agents that really need it.
+</Callout>
+
+The lesson [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations) explains the syntax.
+
+### Run on some nodes only
+
+Add a `nodeSelector` or a node affinity rule to the Pod template. The controller then creates Pods only on the nodes that match.
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl patch daemonset node-agent -p '{"spec":{"template":{"spec":{"nodeSelector":{"disktype":"ssd"}}}}}'
+kubectl get pods -l app=node-agent -o wide
+```
+
+The DaemonSet follows the node labels. When you add the label to another node, that node gets a Pod. When you remove the label, the Pod is deleted. See [Node selection](/learn/kubernetes/scheduling/node-selection) for labels and affinity.
+
+## Updates and rollbacks
+
+A change in the Pod template starts a rollout. The field `spec.updateStrategy.type` has two values:
+
+| Type | Behavior |
+| --- | --- |
+| `RollingUpdate` (default) | The controller replaces the Pods node by node. |
+| `OnDelete` | The controller creates a new Pod only after you delete the old Pod yourself. |
+
+Two fields under `rollingUpdate` control the speed:
+
+- `maxUnavailable` (default 1): how many nodes can be without a running Pod during the update. The value is a number or a percentage.
+- `maxSurge` (default 0): how many nodes can run the old and the new Pod at the same time. With the default 0, the controller deletes the old Pod first and then creates the new one, so the node has no agent for a short time. With `maxSurge: 1` and `maxUnavailable: 0`, the new Pod starts before the old one is deleted.
+
+The two fields cannot both be 0.
+
+The rollout commands are the same as for a Deployment:
+
+```bash
+kubectl set image daemonset/node-agent agent=busybox:1.37
+kubectl rollout status daemonset/node-agent
+kubectl rollout history daemonset/node-agent
+kubectl rollout undo daemonset/node-agent
+kubectl rollout restart daemonset/node-agent
+```
+
+When a rollout does not finish, look for the node where the new Pod is not Ready: `kubectl get pods -l app=node-agent -o wide`. The usual causes are a wrong image and a node that has no free resources.
+
+## DaemonSet, Deployment, or static Pod
+
+| | DaemonSet | Deployment | Static Pod |
+| --- | --- | --- | --- |
+| Who manages the Pods | DaemonSet controller, through the API | Deployment controller, through the API | The kubelet of one node, from a manifest file |
+| Number of Pods | One for each matching node | The value of `replicas` | One, on the node that has the file |
+| Placement | Every node that passes the node selector and the taints | Any node that the scheduler picks | Fixed to one node |
+| Works without the API server | No | No | Yes |
+| Update | `kubectl`, rolling update and rollback | `kubectl`, rolling update and rollback | Edit the file on the node |
+| Typical use | Node agents: network, logs, monitoring | Stateless applications | Control plane components of a kubeadm cluster |
+
+Use a Deployment when the number of replicas matters and the node does not. Use a DaemonSet when every node needs the Pod. Static Pods are for software that must start before the API server exists. See [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) for static Pods.
+
+## Practice
+
+<Lab title="Run a DaemonSet on all nodes, including the control plane">
+
+Use a cluster with a control plane node and at least one worker, for example a multi-node [kind](/learn/kubernetes/cluster-setup/kind) cluster.
+
+1. In the namespace `demo`, create a DaemonSet `node-probe` with the image `busybox:1.36` and the command `sleep 3600`.
+2. One Pod must run on **every** node, including the control plane nodes.
+3. Update the image to `busybox:1.37` and wait for the rollout. Then roll back to the first version.
+
+<Solution>
+
+Generate a Deployment manifest as a starting point:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment node-probe -n demo --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > node-probe.yaml
+```
+
+Edit the file: change `kind`, delete `replicas`, `strategy`, and `status`, and add the toleration.
+
+```yaml title="node-probe.yaml" {2,17-20}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-probe
+  namespace: demo
+  labels:
+    app: node-probe
+spec:
+  selector:
+    matchLabels:
+      app: node-probe
+  template:
+    metadata:
+      labels:
+        app: node-probe
+    spec:
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: busybox
+        image: busybox:1.36
+        command: ["sleep", "3600"]
+```
+
+Apply it and compare the number of Pods with the number of nodes:
+
+```bash
+kubectl apply -f node-probe.yaml
+kubectl get nodes
+kubectl get daemonset node-probe -n demo
+kubectl get pods -n demo -l app=node-probe -o wide
+```
+
+`DESIRED` and `READY` must be equal to the number of nodes, and the `NODE` column must show each node once. If the control plane node is missing, check its taints and compare them with the toleration:
+
+```bash
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'
+```
+
+Update the image, wait, and roll back:
+
+```bash
+kubectl set image daemonset/node-probe -n demo busybox=busybox:1.37
+kubectl rollout status daemonset/node-probe -n demo
+kubectl rollout undo daemonset/node-probe -n demo
+kubectl rollout status daemonset/node-probe -n demo
+kubectl get daemonset node-probe -n demo -o wide
+```
+
+The `IMAGES` column shows `busybox:1.36` again. Clean up:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A DaemonSet runs one Pod on every eligible node and follows the nodes that join and leave the cluster. It has no `replicas` field.
+- The controller picks the nodes and sets a node affinity for each Pod. The default scheduler binds the Pods, so requests, taints, and priority apply.
+- DaemonSet Pods tolerate the not-ready, unreachable, pressure, and unschedulable taints automatically. The control plane taint needs your own toleration.
+- `nodeSelector` or node affinity in the template limits the DaemonSet to some nodes.
+- `RollingUpdate` with `maxUnavailable` and `maxSurge` replaces the Pods node by node. `kubectl rollout` works as for a Deployment.

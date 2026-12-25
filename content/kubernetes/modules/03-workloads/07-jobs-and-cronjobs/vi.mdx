@@ -1,0 +1,376 @@
+---
+title: Job và CronJob
+description: Chạy những công việc phải kết thúc. Job chạy Pod cho tới khi đủ số Pod thành công, còn CronJob tạo Job theo lịch.
+---
+
+Deployment giữ cho các Pod chạy mãi không có điểm dừng. Có những công việc chỉ cần chạy một lần rồi dừng: database migration, tạo báo cáo, backup. **Job** tạo Pod và bảo đảm đủ số Pod mong muốn kết thúc thành công. **CronJob** tạo một Job mới tại mỗi thời điểm trong lịch chạy.
+
+## Các object liên hệ với nhau ra sao
+
+```mermaid CronJob tạo Job, mỗi Job tạo Pod
+flowchart LR
+    cj["CronJob report<br/>schedule: */5 * * * *"]
+    cj -->|"12:00"| job1["Job report-29970000"]
+    cj -->|"12:05"| job2["Job report-29970005"]
+    job1 --> pod1["Pod report-29970000-x7k2p<br/>Completed"]
+    job2 --> pod2["Pod report-29970005-b9d4m<br/>Error"]
+    job2 --> pod3["Pod report-29970005-q5w8z<br/>Completed (thử lại)"]
+```
+
+Mỗi controller có một nhiệm vụ:
+
+- **CronJob controller** tạo một Job object khi tới giờ theo lịch. Nó không đụng tới Pod.
+- **Job controller** tạo Pod và đếm số Pod thành công. Khi một Pod thất bại, nó tạo Pod mới, cho tới khi Job hoàn tất hoặc chạm giới hạn số lần thất bại.
+- Một Pod được tính là thành công khi mọi container của nó thoát với exit code 0.
+
+Pod của một Job đã kết thúc không bị xóa, nên bạn vẫn đọc được log của chúng. Chúng tồn tại cho tới khi bạn xóa Job hoặc cơ chế dọn dẹp tự động xóa Job.
+
+## Manifest của Job
+
+```yaml title="job.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hello
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hello
+        image: busybox:1.36
+        command: ["sh", "-c", "echo Processing; sleep 5; echo Done"]
+```
+
+Chỉ có `template` là bắt buộc. Các field còn lại có giá trị mặc định như sau:
+
+| Field | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `completions` | 1 | Số Pod phải kết thúc thành công. |
+| `parallelism` | 1 | Số Pod tối đa chạy cùng lúc. |
+| `backoffLimit` | 6 | Số lần thử lại trước khi Job bị đánh dấu là thất bại. |
+| `activeDeadlineSeconds` | không đặt | Giới hạn thời gian cho cả Job, tính bằng giây. |
+| `ttlSecondsAfterFinished` | không đặt | Số giây kể từ khi Job kết thúc cho tới khi Job cùng các Pod của nó bị xóa. |
+| `suspend` | `false` | Khi là `true`, Job không chạy Pod nào. |
+
+Hai quy tắc cho Pod template:
+
+- `restartPolicy` phải là `Never` hoặc `OnFailure`. Giá trị mặc định `Always` của Pod không được chấp nhận, nên bạn bắt buộc phải khai báo field này.
+- Đừng viết `selector`. Job controller tự gắn label `batch.kubernetes.io/job-name` vào các Pod của nó và chọn Pod theo label đó.
+
+Chạy Job rồi xem kết quả:
+
+```bash
+kubectl apply -f job.yaml
+kubectl wait --for=condition=complete job/hello --timeout=60s
+kubectl get job hello
+kubectl get pods -l batch.kubernetes.io/job-name=hello
+kubectl logs job/hello
+```
+
+```text
+NAME    STATUS     COMPLETIONS   DURATION   AGE
+hello   Complete   1/1           9s         15s
+```
+
+Bạn cũng có thể tạo Job mà không cần file. Mọi thứ đứng sau `--` là lệnh của container:
+
+```bash
+kubectl create job hello --image=busybox:1.36 -- sh -c "echo Processing; sleep 5; echo Done"
+```
+
+Bạn không sửa được các container trong Pod template của Job sau khi đã tạo. Muốn chạy lại Job với cấu hình khác, hãy xóa rồi tạo lại, ví dụ bằng `kubectl replace --force -f job.yaml`.
+
+## Completions và parallelism
+
+Hai field này kết hợp lại thành ba kiểu chạy:
+
+| Kiểu | `completions` | `parallelism` | Job hoàn tất khi |
+| --- | --- | --- | --- |
+| Một Pod | không đặt | không đặt | Một Pod thành công. |
+| Số lần hoàn tất cố định | N | từ 1 đến N | Đã có N Pod thành công. Cùng lúc chỉ có tối đa `parallelism` Pod chạy. |
+| Work queue | không đặt | P | Các Pod lấy việc từ một queue. Khi một Pod thành công, không Pod mới nào được tạo nữa. Job hoàn tất khi mọi Pod đã dừng. |
+
+Với `completions: 6` và `parallelism: 2`, controller chạy mỗi lần hai Pod cho tới khi đủ sáu Pod thành công. Số Pod đang chạy không bao giờ vượt quá số lần hoàn tất còn thiếu.
+
+### Indexed Job
+
+Với `completionMode: Indexed`, mỗi Pod nhận một số từ 0 đến `completions - 1`. Job hoàn tất khi mỗi index có một Pod thành công. Pod biết index của mình qua ba nơi:
+
+- environment variable `JOB_COMPLETION_INDEX`,
+- annotation và label `batch.kubernetes.io/job-completion-index`,
+- hostname của nó, có dạng `<tên job>-<index>`.
+
+Hãy dùng Indexed Job khi mỗi Pod phải xử lý một phần dữ liệu cố định và khác nhau, ví dụ file 0, file 1 và file 2. Mode mặc định là `NonIndexed`.
+
+## Khi Pod thất bại
+
+`restartPolicy` quyết định ai thử lại:
+
+- `OnFailure`: kubelet restart container bị lỗi **ngay trong Pod đó**. Pod vẫn ở trên node của nó.
+- `Never`: Pod chuyển sang phase `Failed`, và Job controller tạo một **Pod mới**. Các Pod thất bại vẫn còn, nên bạn đọc được log của chúng.
+
+Cả hai cách đều tính vào `backoffLimit`. Sau mỗi lần thất bại, controller chờ lâu hơn: 10 giây, 20 giây, 40 giây và cứ thế tăng dần, tối đa mười phút. Khi chạm giới hạn, Job nhận condition `Failed` và các Pod đang chạy của nó bị dừng.
+
+Với `OnFailure`, Pod đang chạy Job bị dừng khi chạm backoff limit. Điều này khiến việc tìm nguyên nhân thất bại khó hơn. Hãy dùng `restartPolicy: Never` trong lúc debug một Job.
+
+`activeDeadlineSeconds` giới hạn thời gian của cả Job, tính cả mọi lần thử lại. Khi hết thời gian, controller dừng mọi Pod đang chạy và Job thất bại với reason `DeadlineExceeded`. Giới hạn này mạnh hơn `backoffLimit`: sau deadline không Pod mới nào được start, kể cả khi vẫn còn lượt thử lại. Job đã thất bại không bao giờ tự chạy lại.
+
+<Callout type="warning" title="Hai field trùng tên">
+`activeDeadlineSeconds` có cả trong `spec` của Job lẫn trong `spec` của Pod thuộc template. Trong `spec` của Job, nó giới hạn cả Job. Trong `spec` của Pod, nó giới hạn riêng từng Pod. Hãy kiểm tra indentation khi task yêu cầu giới hạn thời gian của Job.
+</Callout>
+
+### Pod failure policy
+
+Mặc định, mỗi lần Pod thất bại được tính là một lần thử lại. Với `podFailurePolicy`, Job phản ứng khác nhau tùy loại lỗi. Field này đã stable từ v1.31 và yêu cầu `restartPolicy: Never`.
+
+```yaml title="job-failure-policy.yaml" {8-17}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: import
+spec:
+  completions: 4
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+    - action: FailJob
+      onExitCodes:
+        containerName: main
+        operator: In
+        values: [42]
+    - action: Ignore
+      onPodConditions:
+      - type: DisruptionTarget
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sh", "-c", "echo Importing; sleep 5"]
+```
+
+Các rule được xét theo thứ tự, và rule khớp đầu tiên sẽ được áp dụng. Ở đây exit code 42 nghĩa là một bug mà chạy lại cũng không sửa được, nên cả Job thất bại ngay (`FailJob`). Pod bị gỡ bỏ do một disruption, chẳng hạn khi drain node, được thay thế mà không mất lượt thử lại nào (`Ignore`). Hai action còn lại là `Count` (hành vi mặc định) và `FailIndex` dành cho Indexed Job.
+
+## Dọn dẹp và suspend
+
+Job đã kết thúc vẫn nằm lại trong cluster. Có ba cách xóa chúng:
+
+- `kubectl delete job hello` xóa Job cùng các Pod của nó.
+- `ttlSecondsAfterFinished` tự động xóa Job cùng các Pod sau số giây đã khai báo. Với giá trị 0, Job bị xóa ngay khi kết thúc.
+- CronJob tự xóa các Job cũ, xem phần history limit bên dưới.
+
+`spec.suspend: true` tạm dừng một Job. Controller dừng các Pod đang chạy và không tạo Pod mới cho tới khi bạn đặt field này về `false`. Thời hạn của `activeDeadlineSeconds` được tính lại từ đầu khi Job chạy tiếp.
+
+```bash
+kubectl patch job hello --type=strategic -p '{"spec":{"suspend":true}}'
+kubectl patch job hello --type=strategic -p '{"spec":{"suspend":false}}'
+```
+
+## Manifest của CronJob
+
+```yaml title="cronjob.yaml" {6-11}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+spec:
+  schedule: "*/5 * * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date; echo Report created"]
+```
+
+CronJob có ba tầng `spec`. `spec` của CronJob chứa lịch chạy. `jobTemplate.spec` là `spec` của Job. `template.spec` nằm trong đó là `spec` của Pod. Hãy đặt mỗi field vào đúng tầng.
+
+### Cú pháp schedule
+
+Schedule gồm năm trường, cách nhau bằng dấu cách:
+
+| Vị trí | Trường | Giá trị |
+| --- | --- | --- |
+| 1 | Phút | 0 đến 59 |
+| 2 | Giờ | 0 đến 23 |
+| 3 | Ngày trong tháng | 1 đến 31 |
+| 4 | Tháng | 1 đến 12 |
+| 5 | Ngày trong tuần | 0 đến 6, trong đó 0 là Chủ nhật, hoặc `sun`, `mon`, `tue`, `wed`, `thu`, `fri`, `sat` |
+
+Dấu `*` nghĩa là mọi giá trị. `*/5` nghĩa là cứ 5 giá trị thì lấy một, `1-5` là một khoảng và `1,15` là một danh sách.
+
+| Schedule | Ý nghĩa |
+| --- | --- |
+| `*/5 * * * *` | Mỗi 5 phút |
+| `0 * * * *` | Mỗi giờ, vào phút 0 |
+| `30 2 * * *` | Mỗi ngày lúc 02:30 |
+| `0 8 * * 1-5` | Thứ Hai đến thứ Sáu lúc 08:00 |
+| `0 0 1 * *` | Ngày đầu tiên của mỗi tháng lúc 00:00 |
+| `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` | Dạng viết tắt cho các lịch thường gặp |
+
+Nếu không có `timeZone`, schedule được tính theo time zone cục bộ của `kube-controller-manager`. Hãy đặt `timeZone` bằng một tên trong IANA time zone database, ví dụ `"Etc/UTC"` hoặc `"Asia/Ho_Chi_Minh"`. Tiền tố `TZ=` hoặc `CRON_TZ=` đặt trong `schedule` sẽ bị từ chối.
+
+### Các field điều khiển lần chạy
+
+| Field | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `concurrencyPolicy` | `Allow` | Xử lý thế nào khi tới giờ chạy kế tiếp mà Job trước vẫn đang chạy. `Allow` vẫn start Job mới. `Forbid` bỏ qua Job mới. `Replace` dừng Job đang chạy rồi start Job mới. |
+| `startingDeadlineSeconds` | không đặt | Số giây tối đa mà Job được phép start trễ so với giờ theo lịch. Quá deadline thì lần chạy này bị bỏ qua. |
+| `successfulJobsHistoryLimit` | 3 | Số Job thành công được giữ lại. |
+| `failedJobsHistoryLimit` | 1 | Số Job thất bại được giữ lại. |
+| `suspend` | `false` | Khi là `true`, không Job mới nào được tạo. Job đang chạy vẫn chạy tiếp. |
+
+Những chi tiết hay gây lỗi:
+
+- CronJob controller kiểm tra các schedule mỗi 10 giây. `startingDeadlineSeconds` nhỏ hơn 10 có thể khiến Job không bao giờ start.
+- Tên CronJob dài tối đa 52 ký tự, vì controller thêm một hậu tố để tạo tên Job.
+- Trong vài trường hợp hiếm, một thời điểm theo lịch tạo ra hai Job hoặc không tạo Job nào. Hãy viết công việc sao cho chạy hai lần vẫn an toàn.
+- Thay đổi trong CronJob chỉ áp dụng cho Job mới. Job đang chạy giữ cấu hình cũ.
+
+### Các lệnh
+
+```bash
+kubectl create cronjob report --image=busybox:1.36 --schedule="*/5 * * * *" -- sh -c "date; echo Report created"
+kubectl get cronjob report
+kubectl get jobs --watch
+kubectl create job report-manual --from=cronjob/report
+kubectl patch cronjob report -p '{"spec":{"suspend":true}}'
+```
+
+```text
+NAME     SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+report   */5 * * * *   <none>     False     0        2m10s           12m
+```
+
+`kubectl create job --from=cronjob/report` tạo ngay một Job từ template của CronJob. Hãy dùng lệnh này để test CronJob mà không phải chờ tới giờ theo lịch.
+
+<Callout type="exam">
+Hãy bắt đầu từ generator rồi thêm các field còn thiếu: `kubectl create job NAME --image=... --dry-run=client -o yaml -- COMMAND` và `kubectl create cronjob NAME --image=... --schedule="..." --dry-run=client -o yaml -- COMMAND`. Generator không có flag cho `completions`, `parallelism`, `backoffLimit` và các deadline. Tìm đúng tầng bằng `kubectl explain cronjob.spec.jobTemplate.spec`. Sau khi apply một CronJob, hãy chạy `kubectl create job test --from=cronjob/NAME` để chứng minh nó hoạt động.
+</Callout>
+
+## Thực hành
+
+<Lab title="Job chạy song song và CronJob có deadline">
+
+Hãy làm việc trong namespace `batch`.
+
+1. Tạo Job `crunch` dùng image `busybox:1.36` và lệnh `sh -c 'echo working on $HOSTNAME; sleep 10'`. Phải có sáu Pod kết thúc thành công, mỗi lần chạy ba Pod. Job được thử lại tối đa 3 lần và phải tự động bị xóa sau 120 giây kể từ khi kết thúc.
+2. Tạo CronJob `heartbeat` chạy `date` bằng image `busybox:1.36` mỗi 2 phút. Hai lần chạy không bao giờ được chồng lên nhau. Lần chạy nào không start được trong vòng 30 giây kể từ giờ theo lịch thì bị bỏ qua. Mỗi Job phải bị dừng nếu chạy lâu hơn 20 giây. Giữ lại 2 Job thành công và 2 Job thất bại.
+3. Start ngay một lần chạy của `heartbeat` mà không chờ lịch, rồi đọc log của nó.
+
+<Solution>
+
+Sinh manifest cho Job:
+
+```bash
+kubectl create namespace batch
+kubectl create job crunch -n batch --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'echo working on $HOSTNAME; sleep 10' > crunch.yaml
+```
+
+Thêm bốn field dưới `spec`:
+
+```yaml title="crunch.yaml" {7-10}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: crunch
+  namespace: batch
+spec:
+  completions: 6
+  parallelism: 3
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 120
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: crunch
+        image: busybox:1.36
+        command: ["sh", "-c", "echo working on $HOSTNAME; sleep 10"]
+```
+
+```bash
+kubectl apply -f crunch.yaml
+kubectl get pods -n batch -l batch.kubernetes.io/job-name=crunch
+kubectl wait -n batch --for=condition=complete job/crunch --timeout=120s
+kubectl get job crunch -n batch
+```
+
+Trong lúc Job chạy, tối đa ba Pod ở trạng thái `Running`. Khi kết thúc, cột `COMPLETIONS` hiện `6/6`.
+
+Sinh manifest cho CronJob:
+
+```bash
+kubectl create cronjob heartbeat -n batch --image=busybox:1.36 --schedule="*/2 * * * *" --dry-run=client -o yaml -- date > heartbeat.yaml
+```
+
+Thêm các field của CronJob dưới `spec` đầu tiên và giới hạn thời gian dưới `jobTemplate.spec`:
+
+```yaml title="heartbeat.yaml" {8-11,14}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: heartbeat
+  namespace: batch
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 20
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: heartbeat
+            image: busybox:1.36
+            command: ["date"]
+```
+
+Apply manifest, start một lần chạy bằng tay rồi đọc log:
+
+```bash
+kubectl apply -f heartbeat.yaml
+kubectl create job heartbeat-now -n batch --from=cronjob/heartbeat
+kubectl wait -n batch --for=condition=complete job/heartbeat-now --timeout=60s
+kubectl logs -n batch job/heartbeat-now
+kubectl get cronjob,job -n batch
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace batch
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Job chạy Pod cho tới khi có `completions` Pod thành công, cùng lúc tối đa `parallelism` Pod.
+- `restartPolicy` phải là `Never` (tạo Pod mới sau khi thất bại) hoặc `OnFailure` (restart container trong cùng Pod). `backoffLimit` giới hạn số lần thử lại, còn `activeDeadlineSeconds` giới hạn tổng thời gian.
+- `ttlSecondsAfterFinished` xóa các Job đã kết thúc. `suspend` tạm dừng một Job hoặc một CronJob.
+- CronJob tạo Job từ `jobTemplate` theo một lịch cron. `concurrencyPolicy`, `startingDeadlineSeconds` và các history limit điều khiển các lần chạy.
+- `kubectl create job NAME --from=cronjob/NAME` start ngay một lần chạy của CronJob.
