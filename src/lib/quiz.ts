@@ -9,8 +9,12 @@ export type QuizItem = {
   explanation: string
   lessonTitle: string
   lessonUrl: string
-  moduleSlug: string
+  moduleId: string
   exams: string[]
+}
+
+export function toModuleId(trackId: string, moduleSlug: string): string {
+  return `${trackId}/${moduleSlug}`
 }
 
 export function toQuizItem(question: Question, locale: Locale): QuizItem {
@@ -22,7 +26,7 @@ export function toQuizItem(question: Question, locale: Locale): QuizItem {
     explanation: question.explanation[locale],
     lessonTitle: question.lessonTitle[locale],
     lessonUrl: `/${locale}${question.lessonPath}`,
-    moduleSlug: question.moduleSlug,
+    moduleId: toModuleId(question.trackId, question.moduleSlug),
     exams: question.exams,
   }
 }

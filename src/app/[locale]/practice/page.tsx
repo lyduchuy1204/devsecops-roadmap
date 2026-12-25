@@ -6,11 +6,12 @@ import { Suspense } from "react"
 import { PracticeFromUrl } from "@/components/practice/PracticeFromUrl"
 import { PracticeRunner } from "@/components/practice/PracticeRunner"
 import { PageHeader } from "@/components/ui/PageHeader"
-import { getExams, getTrackQuestions, getTracks } from "@/lib/content"
+import { getExams, getLessonQuestions, getTracks, type Module, type Track } from "@/lib/content"
 import { getDictionary } from "@/lib/dictionary"
-import { isLocale } from "@/lib/i18n"
+import { isLocale, type Locale } from "@/lib/i18n"
 import { pageMetadata } from "@/lib/metadata"
-import { toQuizItem } from "@/lib/quiz"
+import type { ModuleOption } from "@/lib/practice"
+import { toModuleId } from "@/lib/quiz"
 
 export async function generateMetadata({ params }: PageProps<"/[locale]/practice">): Promise<Metadata> {
   const { locale } = await params
@@ -19,21 +20,31 @@ export async function generateMetadata({ params }: PageProps<"/[locale]/practice
   return pageMetadata({ locale, path: "/practice", title: dict.practice.title, description: dict.practice.subtitle })
 }
 
+function toModuleOption(track: Track, courseModule: Module, examIds: string[], locale: Locale): ModuleOption {
+  const questions = courseModule.lessons.flatMap((lesson) => getLessonQuestions(track, lesson))
+  return {
+    value: toModuleId(track.id, courseModule.slug),
+    label: `${String(courseModule.number).padStart(2, "0")} · ${courseModule.title[locale]}`,
+    total: questions.length,
+    examTotals: Object.fromEntries(
+      examIds.map((examId) => [examId, questions.filter((question) => question.exams.includes(examId)).length]),
+    ),
+  }
+}
+
 export default async function PracticePage({ params }: PageProps<"/[locale]/practice">) {
   const { locale } = await params
   if (!isLocale(locale)) notFound()
 
   const dict = getDictionary(locale)
-  const tracks = getTracks()
+  const exams = getExams()
+  const examIds = exams.map((exam) => exam.id)
 
   const runnerProps = {
-    items: tracks.flatMap((track) => getTrackQuestions(track)).map((question) => toQuizItem(question, locale)),
-    exams: getExams().map((exam) => ({ value: exam.id, label: `${exam.shortName} · ${exam.name}` })),
-    modules: tracks.flatMap((track) =>
-      track.modules.map((courseModule) => ({
-        value: courseModule.slug,
-        label: `${String(courseModule.number).padStart(2, "0")} · ${courseModule.title[locale]}`,
-      })),
+    locale,
+    exams: exams.map((exam) => ({ value: exam.id, label: `${exam.shortName} · ${exam.name}` })),
+    modules: getTracks().flatMap((track) =>
+      track.modules.map((courseModule) => toModuleOption(track, courseModule, examIds, locale)),
     ),
     labels: dict.practice,
     quizLabels: dict.quiz,
