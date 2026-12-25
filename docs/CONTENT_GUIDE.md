@@ -247,6 +247,15 @@ kind: Deployment
 
 Leave a blank line after an opening component tag and before a closing tag when the content has Markdown (lists, code blocks, headings). See the examples above.
 
+## Course covers
+
+Every course in `content/roadmap.json` has a cover image in `public/images/courses/<track>.svg`. The home page and the roadmap show it.
+
+- Size: `viewBox="0 0 320 180"`. Fill the whole area with one background color.
+- Colors: ink `#17183b`, navy `#2a2b86`, indigo `#5153c9`, light lavender `#dfe0f7`, gold `#fcaf16`, and white.
+- Draw one simple picture of the topic with shapes. Do not use text, product logos, photos, or scripts.
+- Choose a background color that is different from the courses next to it on the roadmap.
+
 ## Lesson structure
 
 A lesson about a Kubernetes resource usually has these sections:

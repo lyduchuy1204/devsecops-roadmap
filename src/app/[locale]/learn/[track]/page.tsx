@@ -8,6 +8,7 @@ import { ModuleList } from "@/components/course/ModuleList"
 import { Badge, ExamBadge } from "@/components/ui/Badge"
 import { PageHeader } from "@/components/ui/PageHeader"
 import { getExams, getTrack, getTracks, lessonPath } from "@/lib/content"
+import { courseHours } from "@/lib/courses"
 import { getDictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
 import { isLocale } from "@/lib/i18n"
@@ -40,7 +41,6 @@ export default async function CoursePage({ params }: Props) {
 
   const dict = getDictionary(locale)
   const exams = getExams().filter((exam) => exam.trackId === track.id)
-  const hours = Math.max(1, Math.round(track.minutes / 60))
   const modules = track.modules.map((courseModule) => ({
     slug: courseModule.slug,
     number: courseModule.number,
@@ -67,7 +67,7 @@ export default async function CoursePage({ params }: Props) {
           </Badge>
           <Badge tone="primary">
             <Clock className="size-3.5" />
-            {format(dict.course.duration, { hours })}
+            {format(dict.course.duration, { hours: courseHours(track) })}
           </Badge>
           {track.version ? (
             <Badge tone="accent">

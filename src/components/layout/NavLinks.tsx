@@ -30,7 +30,7 @@ export function NavLinks({ items, orientation = "row", onNavigate }: Props) {
               onClick={onNavigate}
               aria-current={current ? "page" : active ? "true" : undefined}
               className={clsx(
-                "flex h-10 items-center rounded-lg px-3 text-sm font-semibold transition-colors",
+                "flex h-10 items-center rounded-lg px-3 text-sm font-semibold whitespace-nowrap transition-colors",
                 active ? "bg-primary-soft text-fg" : "text-muted hover:bg-bg-soft hover:text-fg",
               )}
             >

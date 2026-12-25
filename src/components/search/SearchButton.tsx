@@ -50,11 +50,11 @@ export function SearchButton({ locale, labels, buttonLabel }: Props) {
         onFocus={preload}
         aria-haspopup="dialog"
         aria-label={buttonLabel}
-        className="flex h-10 min-w-10 items-center justify-center gap-2 rounded-lg border border-border-control bg-surface px-2.5 text-sm text-muted transition-colors hover:border-primary hover:text-fg md:w-56"
+        className="flex h-10 min-w-10 items-center justify-center gap-2.5 rounded-full border border-border-control bg-bg-soft px-2.5 text-sm text-muted transition-colors hover:border-primary hover:text-fg md:w-full md:px-4"
       >
         <Search className="size-4 shrink-0" />
-        <span className="hidden flex-1 text-left md:block">{buttonLabel}</span>
-        <kbd className="hidden rounded border border-border bg-bg-soft px-1.5 font-mono text-[0.65rem] font-semibold md:block">
+        <span className="hidden flex-1 truncate text-left md:block">{buttonLabel}</span>
+        <kbd className="hidden rounded border border-border bg-surface px-1.5 font-mono text-[0.65rem] font-semibold md:block">
           Ctrl K
         </kbd>
       </button>

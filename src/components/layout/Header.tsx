@@ -1,5 +1,6 @@
 import Link from "next/link"
 
+import { CourseMenu } from "@/components/layout/CourseMenu"
 import { HeaderContainer } from "@/components/layout/HeaderContainer"
 import { LocaleSwitch } from "@/components/layout/LocaleSwitch"
 import { MobileMenu } from "@/components/layout/MobileMenu"
@@ -8,6 +9,7 @@ import { ThemeToggle } from "@/components/layout/ThemeToggle"
 import { SearchButton } from "@/components/search/SearchButton"
 import { GitHubIcon, Logo } from "@/components/ui/Logo"
 import { siteConfig } from "@/config/site"
+import { getOpenTracks, getStages } from "@/lib/courses"
 import type { Dictionary } from "@/lib/dictionary"
 import type { Locale } from "@/lib/i18n"
 
@@ -19,11 +21,24 @@ type Props = {
 export function Header({ locale, dict }: Props) {
   const items: NavItem[] = [
     { href: `/${locale}/roadmap`, label: dict.nav.roadmap },
-    { href: `/${locale}/learn/kubernetes`, label: dict.nav.kubernetes },
     { href: `/${locale}/exams`, label: dict.nav.exams },
     { href: `/${locale}/practice`, label: dict.nav.practice },
     { href: `/${locale}/contribute`, label: dict.nav.contribute },
   ]
+
+  const openCourses = getOpenTracks().map((track) => ({
+    href: `/${locale}/learn/${track.id}`,
+    label: track.title[locale],
+  }))
+  const stages = getStages().map((stage) => ({
+    id: stage.id,
+    title: stage.title[locale],
+    courses: stage.courses.map((course) => ({
+      id: course.id,
+      title: course.title[locale],
+      href: course.track ? `/${locale}/learn/${course.id}` : null,
+    })),
+  }))
 
   const localeSwitch = <LocaleSwitch locale={locale} label={dict.nav.language} />
 
@@ -39,12 +54,25 @@ export function Header({ locale, dict }: Props) {
           <span className="hidden text-[0.95rem] sm:block">{siteConfig.name}</span>
         </Link>
 
-        <nav className="ml-4 hidden lg:block" aria-label={dict.nav.main}>
+        <div className="hidden xl:block">
+          <CourseMenu
+            label={dict.nav.courses}
+            roadmapHref={`/${locale}/roadmap`}
+            roadmapLabel={dict.home.viewRoadmap}
+            openLabel={dict.roadmap.available}
+            stages={stages}
+          />
+        </div>
+
+        <div className="flex min-w-0 flex-1 justify-end">
+          <SearchButton locale={locale} labels={dict.search} buttonLabel={dict.nav.search} />
+        </div>
+
+        <nav className="hidden xl:block" aria-label={dict.nav.main}>
           <NavLinks items={items} />
         </nav>
 
-        <div className="ml-auto flex items-center gap-1.5">
-          <SearchButton locale={locale} labels={dict.search} buttonLabel={dict.nav.search} />
+        <div className="flex shrink-0 items-center gap-1.5">
           <div className="hidden sm:block">{localeSwitch}</div>
           <ThemeToggle label={dict.nav.theme} />
           <a
@@ -57,7 +85,12 @@ export function Header({ locale, dict }: Props) {
           >
             <GitHubIcon className="size-[1.15rem]" />
           </a>
-          <MobileMenu items={items} label={dict.nav.main} openLabel={dict.nav.openMenu} closeLabel={dict.nav.closeMenu}>
+          <MobileMenu
+            items={[...openCourses, ...items]}
+            label={dict.nav.main}
+            openLabel={dict.nav.openMenu}
+            closeLabel={dict.nav.closeMenu}
+          >
             <div className="sm:hidden">{localeSwitch}</div>
             <a
               href={siteConfig.repoUrl}

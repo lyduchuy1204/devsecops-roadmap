@@ -29,7 +29,7 @@
 ## Table of contents
 
 - [About](#about)
-- [Kubernetes track](#kubernetes-track)
+- [Kubernetes course](#kubernetes-course)
 - [Features](#features)
 - [Built with](#built-with)
 - [Getting started](#getting-started)
@@ -42,7 +42,7 @@
 
 ## About
 
-DevSecOps Roadmap is a website and a shared knowledge base. It is split into **tracks**. A track is a full course with lessons, architecture diagrams, hands-on labs, and practice questions.
+DevSecOps Roadmap is a catalog of free courses, ordered in five stages from Linux to security. Every course has lessons, architecture diagrams, hands-on labs, and practice questions. The Kubernetes course is open. The other courses are planned and need writers.
 
 Each lesson follows the same rules:
 
@@ -52,9 +52,9 @@ Each lesson follows the same rules:
 
 ![A lesson with an official Kubernetes diagram](docs/images/lesson.png)
 
-## Kubernetes track
+## Kubernetes course
 
-The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 70 lessons.
+The course covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 70 lessons.
 
 | Module | Topics |
 | --- | --- |
@@ -73,6 +73,7 @@ The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CK
 
 ## Features
 
+- **Course catalog.** Browse courses by topic, continue where you stopped, and see what is planned.
 - **Two languages.** One button switches the page between English and Vietnamese.
 - **Diagrams.** Official diagrams from kubernetes.io and our own drawings in one clear style, with a full screen view.
 - **Labs.** Exam style tasks with a solution you open when you are ready.
@@ -132,14 +133,14 @@ Open <http://localhost:3000>.
 ```text
 .
 ├── content/                  Learning content
-│   ├── roadmap.json          Stages and tracks of the roadmap
+│   ├── roadmap.json          Stages and courses of the roadmap
 │   └── kubernetes/
 │       ├── track.json
 │       ├── exams/            Exam domains mapped to lessons, and mock exams
 │       └── modules/          Modules and lessons
 ├── docs/                     Guides for contributors
 ├── labs/                     Clusters and scripts for the mock exams
-├── public/images/            Images used in lessons
+├── public/images/            Course covers and images used in lessons
 ├── scripts/                  Content validation and image download
 └── src/
     ├── app/[locale]/         Pages
@@ -162,11 +163,11 @@ A lesson is a folder with four files: `en.mdx`, `vi.mdx`, `meta.json`, and `quiz
 - [x] Mock exams for CKA
 - [ ] Mock exams for CKAD
 
-The full plan is in [content/roadmap.json](content/roadmap.json). Open an [issue](https://github.com/lyduchuy1204/devsecops-roadmap/issues) to propose a track or offer to write one.
+The full plan is in [content/roadmap.json](content/roadmap.json). Open an [issue](https://github.com/lyduchuy1204/devsecops-roadmap/issues) to propose a course or offer to write one.
 
 ## Contributing
 
-Fixes, translations, questions, and new tracks are welcome.
+Fixes, translations, questions, and new courses are welcome.
 
 1. Fork the repository and create a branch: `git checkout -b fix/pods-lesson-typo`
 2. Make your change. Follow the [content guide](docs/CONTENT_GUIDE.md) for lessons.

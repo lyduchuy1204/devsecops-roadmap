@@ -84,6 +84,10 @@ function checkRoadmap(contentDir, tracks, report) {
   const file = path.join(contentDir, "roadmap.json")
   const roadmap = readJson(file, roadmapSchema, report)
   for (const track of roadmap?.stages.flatMap((stage) => stage.tracks) ?? []) {
+    const cover = `public/images/courses/${track.id}.svg`
+    if (!existsSync(path.join(contentDir, "..", cover))) {
+      report.error(file, `track "${track.id}" needs a cover image: ${cover}`)
+    }
     if (track.status === "available" && !tracks.has(track.id)) {
       report.error(file, `track "${track.id}" is available but content/${track.id} does not exist`)
     }

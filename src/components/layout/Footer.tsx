@@ -2,6 +2,7 @@ import Link from "next/link"
 
 import { Logo } from "@/components/ui/Logo"
 import { siteConfig } from "@/config/site"
+import { getOpenTracks } from "@/lib/courses"
 import type { Dictionary } from "@/lib/dictionary"
 import type { Locale } from "@/lib/i18n"
 
@@ -32,7 +33,7 @@ function ExternalLink({ href, children }: ExternalLinkProps) {
 export function Footer({ locale, dict }: Props) {
   const learn = [
     { href: `/${locale}/roadmap`, label: dict.nav.roadmap },
-    { href: `/${locale}/learn/kubernetes`, label: dict.nav.kubernetes },
+    ...getOpenTracks().map((track) => ({ href: `/${locale}/learn/${track.id}`, label: track.title[locale] })),
     { href: `/${locale}/exams`, label: dict.nav.exams },
     { href: `/${locale}/practice`, label: dict.nav.practice },
   ]
