@@ -14,14 +14,14 @@ Every node has labels. The kubelet sets a standard set:
 | `kubernetes.io/hostname` | Host name of the node. Often the same as the node name, but not always. |
 | `kubernetes.io/os` | Operating system, for example `linux`. |
 | `kubernetes.io/arch` | CPU architecture, for example `amd64` or `arm64`. |
-| `topology.kubernetes.io/zone` | Zone of the node. Set when a cloud provider is used, or by you. |
-| `topology.kubernetes.io/region` | Region of the node. Set when a cloud provider is used, or by you. |
+| `topology.kubernetes.io/zone` | Zone of the node. A zone is a group of machines that can fail together, for example one data center. Set when a cloud provider is used, or by you. |
+| `topology.kubernetes.io/region` | Region of the node, a geographic area with several zones. Set in the same way as the zone. |
 | `node.kubernetes.io/instance-type` | Machine type, if the kubelet knows it. |
 
-kubeadm also adds `node-role.kubernetes.io/control-plane` to control plane nodes. You add your own labels with `kubectl label`:
+kubeadm also adds `node-role.kubernetes.io/control-plane` to control plane nodes. You add your own labels with `kubectl label`. The commands of this lesson use the node names of the kind cluster. On the kubeadm cluster, write `worker1` for `kind-worker` and `worker2` for `kind-worker2`:
 
 ```bash
-kubectl label node worker1 disktype=ssd
+kubectl label node kind-worker disktype=ssd
 kubectl get nodes --show-labels
 kubectl get nodes -L disktype
 kubectl get nodes -l disktype=ssd
@@ -30,8 +30,8 @@ kubectl get nodes -l disktype=ssd
 `-L` adds a column with the value of the label, and `-l` selects nodes. To change a value, add `--overwrite`. To remove a label, put a hyphen after the key:
 
 ```bash
-kubectl label node worker1 disktype=nvme --overwrite
-kubectl label node worker1 disktype-
+kubectl label node kind-worker disktype=nvme --overwrite
+kubectl label node kind-worker disktype-
 ```
 
 ## nodeSelector
@@ -195,21 +195,22 @@ The field names are long and easy to get wrong. If the task only says "schedule 
 
 ## Practice
 
-<Lab title="Place Pods with a node label and with anti-affinity">
+<Lab title="Place Pods with node labels, node affinity, and anti-affinity">
 
-Use a cluster with one control plane node and the workers `worker1` and `worker2`.
+Use your practice cluster with the workers `kind-worker` and `kind-worker2`.
 
-1. Label `worker1` with `disktype=ssd`.
+1. Label `kind-worker` with `disktype=ssd`.
 2. Create a Pod named `fast` with the image `nginx:1.29` that can run only on nodes with the label `disktype=ssd`.
-3. Create a Deployment named `api` with 2 replicas of `nginx:1.29`. Two replicas must never run on the same node.
-4. Scale `api` to 3 replicas and explain what you see.
+3. Create a Pod named `fast-zone` with the image `nginx:1.29`. It can run only on nodes where `disktype` is `ssd` or `nvme`. Among these nodes, the scheduler prefers the zone `zone-a`.
+4. Create a Deployment named `api` with 2 replicas of `nginx:1.29`. Two replicas must never run on the same node.
+5. Scale `api` to 3 replicas and explain what you see.
 
 <Solution>
 
 Label the node and check:
 
 ```bash
-kubectl label node worker1 disktype=ssd
+kubectl label node kind-worker disktype=ssd
 kubectl get nodes -L disktype
 ```
 
@@ -239,7 +240,42 @@ kubectl apply -f fast.yaml
 kubectl get pod fast -o wide
 ```
 
-The `NODE` column shows `worker1`.
+The `NODE` column shows `kind-worker`.
+
+A `nodeSelector` accepts only one value for each label. The condition "`ssd` or `nvme`" needs node affinity with the operator `In`:
+
+```yaml title="fast-zone.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast-zone
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: disktype
+                operator: In
+                values: ["ssd", "nvme"]
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 50
+          preference:
+            matchExpressions:
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values: ["zone-a"]
+  containers:
+    - name: fast-zone
+      image: nginx:1.29
+```
+
+```bash
+kubectl apply -f fast-zone.yaml
+kubectl get pod fast-zone -o wide
+```
+
+This Pod also runs on `kind-worker`. No node has a zone label, but a preferred rule never blocks a Pod.
 
 Generate the Deployment manifest:
 
@@ -281,7 +317,7 @@ kubectl apply -f api.yaml
 kubectl get pods -l app=api -o wide
 ```
 
-One Pod runs on `worker1` and one on `worker2`.
+One Pod runs on `kind-worker` and one on `kind-worker2`.
 
 Scale to 3 replicas:
 
@@ -296,9 +332,9 @@ The third Pod stays `Pending`. Each worker already runs an `api` Pod, so the ant
 Clean up:
 
 ```bash
-kubectl delete pod fast
+kubectl delete pod fast fast-zone
 kubectl delete deployment api
-kubectl label node worker1 disktype-
+kubectl label node kind-worker disktype-
 ```
 
 </Solution>

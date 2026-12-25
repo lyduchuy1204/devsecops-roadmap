@@ -204,9 +204,22 @@ The other files in `/usr/share/nginx/html` stay in place.
 A container that mounts a ConfigMap with `subPath` never receives later changes of the ConfigMap. The file keeps the content from the time the container started.
 </Callout>
 
+### The same fields in a Deployment
+
+In a Deployment, the Pod is described under `spec.template.spec`. There, `env`, `envFrom`, and `volumeMounts` are inside the container, and `volumes` is next to `containers`. Add them to an existing Deployment with `kubectl edit deployment NAME`. This changes the Pod template, so the Deployment replaces its Pods by itself.
+
 ## What happens when the ConfigMap changes
 
-Change a ConfigMap with `kubectl edit configmap web-config` or apply a changed manifest. Running Pods react in different ways:
+Change a ConfigMap with `kubectl edit configmap web-config` or apply a changed manifest. When the new content is in a file, `kubectl create configmap` fails with `AlreadyExists`, because the ConfigMap is already there. Let this command generate a manifest from the file, and send the manifest to `kubectl replace`:
+
+```bash
+echo 'cache.enabled=false' > app.properties
+kubectl create configmap web-files --from-file=app.properties --dry-run=client -o yaml | kubectl replace -f -
+```
+
+`-f -` reads the manifest from the pipe. This replaces all data of the ConfigMap, so name every key that you want to keep. It works in the same way with `kubectl create secret`.
+
+Running Pods react to a change in different ways:
 
 | How the container uses the key | Does it see the new value without a restart? |
 | --- | --- |
@@ -217,11 +230,11 @@ Change a ConfigMap with `kubectl edit configmap web-config` or apply a changed m
 
 For a volume, the delay can be as long as the kubelet sync period (one minute by default) plus the delay of the kubelet cache. The kubelet writes the new files to a new directory and switches a symbolic link, so the application never sees a half-written file. The application still has to read the file again.
 
-To make a Deployment read new environment values, restart its Pods, for example with `kubectl rollout restart deployment/web`. See [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets).
+A change of the ConfigMap does not start a rollout. To make a Deployment read new environment values, restart its Pods with `kubectl rollout restart deployment/web`. See [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets).
 
 ## Immutable ConfigMaps
 
-Set `immutable: true` at the top level of the manifest to lock a ConfigMap:
+To lock a ConfigMap that is already in the cluster, run `kubectl patch configmap NAME -p '{"immutable":true}'`. For a new ConfigMap, set `immutable: true` at the top level of the manifest:
 
 ```yaml title="web-config-v1.yaml"
 apiVersion: v1
@@ -256,21 +269,29 @@ Do not write a ConfigMap by hand. Create it with `kubectl create configmap`, and
 
 ## Practice
 
-<Lab title="Create two ConfigMaps and use them in a Pod">
+<Lab title="Create two ConfigMaps and use them in a Pod and in a Deployment">
 
-Work in a new namespace `demo`.
+Create the start state:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo create deployment api --image=nginx:1.29
+```
+
+The tasks in the namespace `demo`:
 
 1. Create a ConfigMap `app-settings` with the keys `LOG_LEVEL=debug` and `APP_PORT=8080`.
 2. Create a file `index.html` with the text `Hello from a ConfigMap`. Create a ConfigMap `web-content` from this file.
 3. Create a Pod `web` with the image `nginx:1.29`. The container has an environment variable `LOG_LEVEL` that takes its value from the key `LOG_LEVEL` of `app-settings`. The ConfigMap `web-content` is mounted at `/usr/share/nginx/html`.
 4. Change `LOG_LEVEL` to `info` and the text of the page to `Updated page`. Do not restart the Pod. Which of the two changes does the container see?
+5. Give the container of the existing Deployment `api` all keys of `app-settings` as environment variables. Then change the key `APP_PORT` to `9090`, and make the Pods of `api` use the new value.
+6. Lock `app-settings`, so that nobody can change it. Then the Deployment `api` needs `LOG_LEVEL=warn`. Do not delete `app-settings`.
 
 <Solution>
 
-Create the namespace and the two ConfigMaps:
+Create the two ConfigMaps:
 
 ```bash
-kubectl create namespace demo
 kubectl -n demo create configmap app-settings --from-literal=LOG_LEVEL=debug --from-literal=APP_PORT=8080
 echo "Hello from a ConfigMap" > index.html
 kubectl -n demo create configmap web-content --from-file=index.html
@@ -327,7 +348,7 @@ Hello from a ConfigMap
 Change both ConfigMaps:
 
 ```bash
-kubectl -n demo patch configmap app-settings --type merge -p '{"data":{"LOG_LEVEL":"info"}}'
+kubectl -n demo patch configmap app-settings -p '{"data":{"LOG_LEVEL":"info"}}'
 echo "Updated page" > index.html
 kubectl -n demo create configmap web-content --from-file=index.html --dry-run=client -o yaml | kubectl -n demo replace -f -
 ```
@@ -346,6 +367,71 @@ kubectl replace --force -f web.yaml
 kubectl -n demo wait --for=condition=Ready pod/web --timeout=120s
 kubectl -n demo exec web -- printenv LOG_LEVEL
 ```
+
+For task 5, open the Deployment in the editor and add `envFrom` to the container:
+
+```bash
+kubectl -n demo edit deployment api
+```
+
+```yaml {7-9}
+spec:
+  template:
+    spec:
+      containers:
+      - image: nginx:1.29
+        name: nginx
+        envFrom:
+        - configMapRef:
+            name: app-settings
+```
+
+The Deployment starts a rollout. Check the values, change the ConfigMap, and restart the Pods:
+
+```bash
+kubectl -n demo rollout status deployment api
+kubectl -n demo exec deployment/api -- printenv LOG_LEVEL APP_PORT
+kubectl -n demo patch configmap app-settings -p '{"data":{"APP_PORT":"9090"}}'
+kubectl -n demo rollout restart deployment api
+kubectl -n demo rollout status deployment api
+kubectl -n demo exec deployment/api -- printenv LOG_LEVEL APP_PORT
+```
+
+```text
+info
+8080
+...
+info
+9090
+```
+
+For task 6, lock the ConfigMap and try a change:
+
+```bash
+kubectl -n demo patch configmap app-settings -p '{"immutable":true}'
+kubectl -n demo patch configmap app-settings -p '{"data":{"LOG_LEVEL":"warn"}}'
+```
+
+```text
+configmap/app-settings patched
+The ConfigMap "app-settings" is invalid: data: Forbidden: field is immutable when `immutable` is set
+```
+
+The data is locked, so create a second ConfigMap and change the name under `envFrom` to `app-settings-v2`:
+
+```bash
+kubectl -n demo create configmap app-settings-v2 --from-literal=LOG_LEVEL=warn --from-literal=APP_PORT=9090
+kubectl -n demo edit deployment api
+```
+
+The Pod template changed, so the rollout starts by itself:
+
+```bash
+kubectl -n demo rollout status deployment api
+kubectl -n demo exec deployment/api -- printenv LOG_LEVEL APP_PORT
+```
+
+The output is `warn` and `9090`.
 
 Clean up. The last two commands delete the examples of this lesson in the namespace `default`:
 

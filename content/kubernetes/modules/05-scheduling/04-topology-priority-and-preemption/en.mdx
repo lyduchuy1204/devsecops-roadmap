@@ -3,7 +3,7 @@ title: Topology, Priority, and Preemption
 description: Spread Pods across zones and nodes, give important Pods a higher priority, and protect running Pods during a drain with a PodDisruptionBudget.
 ---
 
-The earlier lessons chose a node for one Pod. This lesson looks at a group of Pods and at the whole cluster. You will spread replicas across zones, decide which Pods win when the cluster is full, and limit how many Pods a drain can remove at the same time.
+The earlier lessons chose a node for one Pod. This lesson looks at a group of Pods and at the whole cluster. You will spread replicas across zones, decide which Pods win when the cluster is full, and limit how many Pods a drain can remove at the same time. These are three separate tools. For the CKA, first learn PriorityClass and the drain with a PodDisruptionBudget, then `topologySpreadConstraints`.
 
 ## Spread Pods across zones and nodes
 
@@ -54,9 +54,24 @@ The scheduler knows only the zones that it finds in the node labels. If no node 
 | `topologyKey` | The node label that defines the domains. Nodes without this label are skipped. |
 | `whenUnsatisfiable` | `DoNotSchedule` (the default) keeps the Pod Pending. `ScheduleAnyway` still schedules it and only prefers nodes with a lower skew. |
 | `labelSelector` | Which Pods are counted. Usually the labels of the Pod itself. Only Pods in the same namespace count. |
-| `minDomains` | Optional, only with `DoNotSchedule`. If fewer eligible domains exist, the smallest count is treated as 0. |
+| `minDomains` | The smallest number of domains you need. Optional, only with `DoNotSchedule`. Example: you set `minDomains: 3`, but there are only 2 zones. The scheduler then acts as if a third zone had 0 Pods, so each zone gets at most `maxSkew` Pods. |
 | `matchLabelKeys` | Optional list of Pod label keys, such as `pod-template-hash`, so that each Deployment revision is counted alone. |
 | `nodeAffinityPolicy`, `nodeTaintsPolicy` | Whether node affinity and taints decide which nodes are counted. The defaults are `Honor` and `Ignore`. |
+
+<Callout type="warning" title="The control plane node counts too">
+With `topologyKey: kubernetes.io/hostname`, every node is a domain, also the control plane node. By default, a constraint ignores taints. So the control plane node is a domain that always has 0 Pods. With `maxSkew: 1` and `DoNotSchedule`, each worker then gets only 1 Pod, and all other Pods stay `Pending`. Set `nodeTaintsPolicy: Honor`, and the scheduler does not count nodes with a taint that the Pod does not tolerate.
+</Callout>
+
+```yaml {5}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    nodeTaintsPolicy: Honor
+    labelSelector:
+      matchLabels:
+        app: web
+```
 
 You can list several constraints, for example one for zones and one for nodes. A node must pass all of them. If you set no constraint, the scheduler applies built-in defaults with `ScheduleAnyway`, so Pods of a Deployment already tend to spread a little.
 
@@ -97,23 +112,38 @@ kubectl get priorityclasses
 kubectl get pod -n kube-system -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
 ```
 
+In a Deployment, `priorityClassName` belongs in the Pod template. Running Pods keep their old priority. When you change the template, the Deployment replaces them with new Pods that have the new priority:
+
+```bash
+kubectl apply -f high-priority.yaml
+kubectl create deployment api --image=nginx:1.29
+kubectl patch deployment api -p '{"spec":{"template":{"spec":{"priorityClassName":"high-priority"}}}}'
+kubectl rollout status deployment api
+kubectl get pods -l app=api -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl get priorityclasses --sort-by=.value
+kubectl delete deployment api
+kubectl delete priorityclass high-priority
+```
+
+`--sort-by=.value` puts the highest value last. Look there when a task asks for a value above or below an existing class.
+
 ## Preemption
 
-If a Pod with a higher priority cannot be scheduled, the scheduler tries **preemption**: it looks for a node where removing Pods with a lower priority would make room.
+If a Pod with a higher priority cannot be scheduled, the scheduler tries **preemption**: it looks for a node where removing Pods with a lower priority would make room. The diagram calls the new Pod "Pod P". The Pods that must leave are the *victims*.
 
 <Diagram name="preemption" />
 
 Some details matter in practice:
 
-- The victims shut down gracefully. P waits until they are gone, so it is not scheduled at once.
-- P is not always placed on the nominated node. If another node becomes free first, the scheduler may use that node.
+- The victims shut down gracefully. Pod P waits until they are gone, so it is not scheduled at once.
+- The scheduler writes the chosen node into `status.nominatedNodeName` of Pod P. This is only the planned node. If another node becomes free first, the scheduler may place Pod P on that other node.
 - The scheduler tries to choose victims that do not break a PodDisruptionBudget, but this is not guaranteed.
 - It removes Pods from one node only. QoS class does not matter, only priority.
 
-After a preemption, check the status of the Pod and the events. Replace `P` with the name of your Pod:
+After a preemption, check the status of the new Pod and the events:
 
 ```bash
-kubectl get pod P -o jsonpath='{.status.nominatedNodeName}'
+kubectl get pod <pod-name> -o jsonpath='{.status.nominatedNodeName}'
 kubectl get events --field-selector reason=Preempted
 ```
 
@@ -144,7 +174,7 @@ kubectl create pdb web-pdb --selector=app=web --min-available=3
 kubectl get pdb web-pdb
 ```
 
-The column `ALLOWED DISRUPTIONS` tells you how many matching Pods can be evicted right now. With five healthy replicas and `minAvailable: 3`, it shows 2. If no Pod matches the selector, it shows 0.
+The column `ALLOWED DISRUPTIONS` tells you how many matching Pods can be evicted right now. With five healthy replicas and `minAvailable: 3`, it shows 2. Your cluster has no healthy Pod that matches the selector now, so you see 0.
 
 A PDB only works through the **Eviction API**. `kubectl drain` uses this API. When an eviction would break the budget, the API server answers with HTTP 429 and the drain retries until the budget allows it. A direct `kubectl delete pod` does not use the Eviction API, so it ignores the PDB. Scaling a Deployment down also ignores it.
 
@@ -165,7 +195,7 @@ kubectl delete pdb web-pdb
 | Taint-based eviction | The control plane, when a node gets a `NoExecute` taint that the Pod does not tolerate | No | Yes |
 | Node-pressure eviction | The kubelet, when memory, disk, or PIDs run low | No | Not always |
 
-Node-pressure eviction protects the node itself. The kubelet ignores the PDB and, with hard thresholds, does not wait for the grace period. Requests and limits from [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits) help the kubelet pick the right Pods.
+Node-pressure eviction protects the node itself. The kubelet ignores the PDB. When the node reaches a **hard threshold**, the kubelet kills Pods at once and does not wait for the grace period. A hard threshold is a limit in the kubelet configuration. On Linux, the default for memory is less than `100Mi` available. Requests and limits from [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits) help the kubelet pick the right Pods.
 
 <Callout type="exam">
 Know the fast commands: `kubectl create priorityclass NAME --value=1000 --description="..."` (add `--global-default` or `--preemption-policy=Never` when asked) and `kubectl create pdb NAME --selector=app=x --min-available=1`. Use `kubectl explain pod.spec.topologySpreadConstraints` to recall the field names. A drain that hangs with "Cannot evict pod" points to a PDB.
@@ -175,21 +205,26 @@ Know the fast commands: `kubectl create priorityclass NAME --value=1000 --descri
 
 <Lab title="Spread, prioritize, and protect a Deployment">
 
-Use a cluster with the nodes `cp1`, `worker1`, and `worker2`.
+Use your practice cluster with the nodes `kind-control-plane`, `kind-worker`, and `kind-worker2`. Create the Deployment `stock` that you change in the last task:
 
-1. Put `worker1` in the zone `zone-a` and `worker2` in the zone `zone-b` with the label `topology.kubernetes.io/zone`.
+```bash
+kubectl create deployment stock --image=nginx:1.29 --replicas=4
+```
+
+1. Put `kind-worker` in the zone `zone-a` and `kind-worker2` in the zone `zone-b` with the label `topology.kubernetes.io/zone`.
 2. Create a PriorityClass named `shop-high` with the value `100000`. It must not be the global default.
-3. Create a Deployment named `shop` with 4 replicas of `nginx:1.29` that uses `shop-high`. The replicas must spread evenly across the zones, and a Pod that cannot keep the spread must stay Pending.
+3. Create a Deployment named `shop` with 4 replicas of `nginx:1.29` that uses `shop-high`. The number of Pods in the two zones must not differ by more than 1. A Pod that would break this rule must stay `Pending`.
 4. Create a PodDisruptionBudget named `shop-pdb` that keeps at least 3 `shop` Pods available. Check how many Pods a drain could evict now.
 5. Scale `shop` to 3 replicas and check the PDB again.
+6. Change the existing Deployment `stock`. Its Pods use `shop-high` too. The number of Pods on two nodes must not differ by more than 1, and a Pod that would break this rule must stay `Pending`. All 4 Pods must run.
 
 <Solution>
 
 Label the nodes and create the class:
 
 ```bash
-kubectl label node worker1 topology.kubernetes.io/zone=zone-a
-kubectl label node worker2 topology.kubernetes.io/zone=zone-b
+kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
+kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
 kubectl create priorityclass shop-high --value=100000 --description="Shop services"
 ```
 
@@ -228,7 +263,7 @@ kubectl get pods -l app=shop -o wide
 kubectl get pods -l app=shop -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
 ```
 
-Two Pods run on `worker1` and two on `worker2`. The node `cp1` has no zone label, so the constraint skips it. Every Pod shows the priority 100000.
+Two Pods run on `kind-worker` and two on `kind-worker2`. The node `kind-control-plane` has no zone label, so the constraint skips it. Every Pod shows the priority 100000.
 
 Create the PDB and check it:
 
@@ -244,15 +279,159 @@ kubectl scale deployment shop --replicas=3
 kubectl get pdb shop-pdb
 ```
 
-The scale down is not blocked, because scaling does not use the Eviction API. Now `ALLOWED DISRUPTIONS` is 0, so a drain of `worker1` or `worker2` would wait until you add replicas or change the PDB.
+The scale down is not blocked, because scaling does not use the Eviction API. Now `ALLOWED DISRUPTIONS` is 0, so a drain of `kind-worker` or `kind-worker2` would wait until you add replicas or change the PDB.
+
+For the last task, both fields belong in the Pod template of the existing Deployment:
+
+```bash
+kubectl edit deployment stock
+```
+
+```yaml
+  template:
+    spec:
+      priorityClassName: shop-high
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app: stock
+```
+
+```bash
+kubectl rollout status deployment stock
+kubectl get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PRIORITY:.spec.priority
+```
+
+Two Pods run on each worker, and all of them have the priority 100000. An old Pod with the priority 0 can stay in the list for some seconds. Two lines are easy to forget:
+
+- Without `nodeTaintsPolicy: Honor`, the control plane node counts as a domain with 0 Pods, and two Pods stay `Pending`.
+- Without `matchLabelKeys`, the scheduler also counts the old Pods during the rollout. The new Pods can then end up uneven when the old ones are gone.
 
 Clean up:
 
 ```bash
 kubectl delete pdb shop-pdb
-kubectl delete deployment shop
+kubectl delete deployment shop stock
 kubectl delete priorityclass shop-high
-kubectl label node worker1 worker2 topology.kubernetes.io/zone-
+kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Let an urgent Pod take the place of another Pod">
+
+In this lab two Pods want the same node, but only one fits. Each requests about 60 percent of the CPU of `kind-worker`. The files use `2400m` for a node with 4 CPUs. Change the number when your node has more or fewer CPUs.
+
+1. Read the allocatable CPU of `kind-worker`. Create the PriorityClasses `low` with the value 1000 and `urgent` with the value 100000. Create a third class `urgent-wait` with the value 100000 that never removes other Pods.
+2. Create a Deployment `filler` with one replica of `nginx:1.29`. It uses the class `low`, runs on `kind-worker`, and requests 60 percent of the CPU.
+3. Create a Pod `pay` with the same image, node, and request, and with the class `urgent`. What happens to the Pod of `filler`? Find the event.
+4. Delete `pay` and wait until `filler` runs again. Create `pay` with the class `urgent-wait`. What is different now?
+
+<Solution>
+
+```bash
+kubectl get node kind-worker -o jsonpath='{.status.allocatable.cpu}{"\n"}'
+kubectl create priorityclass low --value=1000
+kubectl create priorityclass urgent --value=100000
+kubectl create priorityclass urgent-wait --value=100000 --preemption-policy=Never
+```
+
+```yaml title="filler.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: filler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: filler
+  template:
+    metadata:
+      labels:
+        app: filler
+    spec:
+      priorityClassName: low
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
+      containers:
+      - name: nginx
+        image: nginx:1.29
+        resources:
+          requests:
+            cpu: 2400m
+```
+
+```yaml title="pay.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pay
+spec:
+  priorityClassName: urgent
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker
+  containers:
+  - name: nginx
+    image: nginx:1.29
+    resources:
+      requests:
+        cpu: 2400m
+```
+
+Create the Deployment first, and then the urgent Pod:
+
+```bash
+kubectl apply -f filler.yaml
+kubectl rollout status deployment filler
+kubectl apply -f pay.yaml
+kubectl wait --for=condition=Ready pod/pay --timeout=90s
+kubectl get pods
+kubectl get events --field-selector reason=Preempted
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   0/1     Pending   0          36s
+pay                       1/1     Running   0          36s
+LAST SEEN   TYPE     REASON      OBJECT                        MESSAGE
+36s         Normal   Preempted   pod/filler-559b9d6fdc-ptxc4   Preempted by pod 2af8508a-805d-4549-9ab2-7c6a7b4009ae on node kind-worker
+```
+
+The scheduler removed the Pod of `filler`. The Deployment created a new Pod at once, but it has the lower priority and no room, so it stays `Pending`. `pay` runs.
+
+For the last task, change the class and create the Pod again:
+
+```bash
+kubectl delete pod pay
+kubectl rollout status deployment filler
+sed -i 's/priorityClassName: urgent/priorityClassName: urgent-wait/' pay.yaml
+kubectl apply -f pay.yaml
+kubectl get pods
+kubectl describe pod pay | grep FailedScheduling
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   1/1     Running   0          42s
+pay                       0/1     Pending   0          5s
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). preemption: not eligible due to preemptionPolicy=Never.
+```
+
+Now `pay` waits, although its priority is higher. `preemptionPolicy: Never` only puts it first in the queue. Clean up:
+
+```bash
+kubectl delete pod pay
+kubectl delete deployment filler
+kubectl delete priorityclass low urgent urgent-wait
 ```
 
 </Solution>

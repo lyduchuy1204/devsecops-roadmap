@@ -22,6 +22,14 @@ Workload điển hình là database (PostgreSQL, MySQL), etcd, Kafka và ZooKeep
 | DNS name cho từng Pod | Không | Có, thông qua headless Service |
 | Tạo và scale | Mọi Pod cùng lúc | Từng Pod một, theo thứ tự |
 
+Ba từ về storage xuất hiện nhiều lần trong bài này:
+
+- **PersistentVolume** (PV) là một phần storage nằm ngoài Pod, nên dữ liệu còn lại khi Pod bị xóa.
+- **PersistentVolumeClaim** (PVC) là yêu cầu xin một PV: cần bao nhiêu dung lượng và mount theo cách nào. Pod mount PVC như mount một volume. Access mode `ReadWriteOnce` nghĩa là mỗi lúc chỉ một node mount được volume.
+- **StorageClass** cho cluster biết cách tạo PV cho một PVC mới. Việc tự tạo PV này gọi là dynamic provisioning. `kubectl get storageclass` cho thấy class nào là mặc định.
+
+Module Storage giải thích kỹ các từ này trong bài [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims) và [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+
 ## Cách hoạt động
 
 <Diagram name="stable-identity" />
@@ -30,11 +38,15 @@ Danh tính của một Pod thuộc StatefulSet gồm ba phần:
 
 - **Ordinal index**. Với N replica, các Pod được đánh số từ 0 đến N-1. Tên Pod có dạng `<tên statefulset>-<ordinal>`. Controller còn gắn thêm hai label `apps.kubernetes.io/pod-index` và `statefulset.kubernetes.io/pod-name` vào mỗi Pod.
 - **Network identity**. Hostname của Pod chính là tên Pod. Headless Service cấp cho mỗi Pod một DNS record riêng.
-- **Storage**. Với mỗi phần tử trong `volumeClaimTemplates`, controller tạo một PersistentVolumeClaim (PVC) cho từng Pod. Tên PVC có dạng `<tên template>-<tên pod>`.
+- **Storage**. Với mỗi phần tử trong `volumeClaimTemplates`, controller tạo một PVC cho từng Pod. Tên PVC có dạng `<tên template>-<tên pod>`.
 
 Khi `web-1` bị xóa, controller tạo một Pod mới vẫn mang tên `web-1`. Pod mới mount lại đúng PVC `www-web-1` nên thấy lại dữ liệu cũ.
 
-Khi node hỏng thì khác. Pod trên node đó nằm ở `Terminating`, và controller không tạo `web-1` mới, vì hai Pod có cùng danh tính có thể làm hỏng dữ liệu. Pod mới chỉ xuất hiện khi node hoạt động trở lại, khi bạn xóa Node object, hoặc khi bạn xóa Pod với `--grace-period=0 --force`. Chỉ dùng cách xóa này khi bạn chắc chắn node cũ đã tắt. Xem [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
+Khi node hỏng thì khác. Pod trên node đó nằm ở `Terminating`, và controller không tạo `web-1` mới, vì hai Pod có cùng danh tính có thể làm hỏng dữ liệu. Pod mới chỉ xuất hiện trong các trường hợp sau:
+
+- Node hoạt động trở lại.
+- Bạn xóa Node object.
+- Bạn xóa Pod với `--grace-period=0 --force`. Chỉ làm như vậy khi bạn chắc chắn node cũ đã tắt. Xem [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
 
 ## Manifest
 
@@ -96,7 +108,7 @@ Các field quan trọng:
 - `serviceName` là tên của headless Service cấp DNS name cho các Pod.
 - `selector` phải khớp với các label trong `template.metadata.labels`, giống Deployment.
 - `volumeClaimTemplates` là danh sách các PVC template. `name` của template (`www`) chính là tên volume bạn dùng trong `volumeMounts`. Đừng khai báo thêm mục `volumes` cho nó.
-- Template không có `storageClassName` nên các PVC dùng StorageClass mặc định. Cluster phải cấp volume bằng dynamic provisioning, hoặc quản trị viên phải tạo sẵn các PersistentVolume phù hợp. Xem bài [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims) và [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+- Template không có `storageClassName` nên các PVC dùng StorageClass mặc định. Nếu cluster không có StorageClass mặc định, quản trị viên phải tạo sẵn các PersistentVolume phù hợp.
 
 Tạo các object rồi theo dõi các Pod start:
 
@@ -129,7 +141,7 @@ persistentvolumeclaim/www-web-2
 ```
 
 <Callout type="exam">
-`kubectl create` không có generator cho StatefulSet. Hãy copy ví dụ ở trang StatefulSet trong tài liệu Kubernetes, hoặc sinh một Deployment bằng `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` rồi sửa lại: đổi thành `kind: StatefulSet`, thêm `serviceName`, bỏ `strategy`. Luôn kiểm tra headless Service đã tồn tại và tên của nó trùng với `serviceName`.
+`kubectl create` không có generator cho StatefulSet. Hãy copy ví dụ ở trang StatefulSet trong tài liệu Kubernetes, hoặc sinh một Deployment bằng `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` rồi sửa lại: đổi thành `kind: StatefulSet`, thêm `serviceName`, bỏ `strategy`. Luôn kiểm tra headless Service đã tồn tại và tên của nó trùng với `serviceName`. Cách nhanh nhất để tạo nó là `kubectl create service clusterip web --clusterip=None --tcp=80`. Service này có selector `app=web`.
 </Callout>
 
 ## DNS name ổn định
@@ -147,8 +159,6 @@ Thử phân giải một tên từ một Pod tạm:
 ```bash
 kubectl run dns-test --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-0.web.default.svc.cluster.local
 ```
-
-kubectl còn in ra các thông báo về phiên terminal, và output có thể xuất hiện hai lần. Bạn có thể bỏ qua điều này.
 
 Khi tra tên của Service là `web.default.svc.cluster.local`, DNS trả về IP address của mọi Pod đang Ready. IP address của Pod thay đổi mỗi lần Pod được tạo lại, còn DNS name thì không. Vì vậy client phải dùng tên chứ không dùng IP address. Bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) giải thích kỹ các record này.
 
@@ -254,7 +264,7 @@ StatefulSet cung cấp tên, storage và thứ tự ổn định. Nó không bi�
 
 <Lab title="Chạy StatefulSet 3 replica và kiểm tra dữ liệu còn nguyên">
 
-Cluster cần có StorageClass mặc định. kind và minikube đều có sẵn. Hãy làm việc trong namespace `demo`.
+Cluster cần có StorageClass mặc định. Kiểm tra bằng `kubectl get storageclass`. kind và minikube đều có sẵn. Hãy làm việc trong namespace `demo`.
 
 1. Tạo headless Service `web` và StatefulSet `web` gồm 3 replica chạy `nginx:1.30`. Mỗi Pod có một volume 1Gi riêng, mount tại `/usr/share/nginx/html`.
 2. Trong từng Pod, ghi hostname của Pod vào `/usr/share/nginx/html/index.html`.

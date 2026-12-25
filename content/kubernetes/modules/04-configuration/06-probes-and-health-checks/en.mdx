@@ -34,6 +34,16 @@ Each probe uses exactly one of four handlers:
 - `httpGet` uses `scheme: HTTP` by default. With `scheme: HTTPS`, the kubelet does not verify the certificate. Add request headers with `httpHeaders`.
 - `exec` starts a new process for each check. On nodes with many Pods and short periods this costs CPU, so prefer `httpGet` or `tcpSocket` when the application has a port.
 
+An `exec` probe looks like this. Each word of the command is one item:
+
+```yaml
+livenessProbe:
+  exec:
+    command: ["cat", "/tmp/healthy"]
+  initialDelaySeconds: 5
+  periodSeconds: 5
+```
+
 ## A Deployment with three probes
 
 ```yaml title="web.yaml"
@@ -104,7 +114,7 @@ Two numbers follow from these fields:
 
 ## Readiness and Service endpoints
 
-A Pod has the condition `Ready` when all its containers are ready. The EndpointSlice controller watches this condition. When a Pod is not ready, its address stays in the EndpointSlice of each matching Service, but with `ready: false`, and the Service sends no traffic to it. How a Service uses EndpointSlices is in [Services](/learn/kubernetes/services-networking/services).
+A Pod has the condition `Ready` when all its containers are ready. The EndpointSlice controller watches this condition. When a Pod is not ready, its address stays in the EndpointSlice of each matching Service, but with `ready: false`, and the Service sends no traffic to it. `kubectl describe service NAME` lists only the ready addresses in the line `Endpoints`. How a Service uses EndpointSlices is in [Services](/learn/kubernetes/services-networking/services).
 
 A container with a readiness probe starts as not ready. It becomes ready after the first successful probe. You see the result in the `READY` column:
 
@@ -121,11 +131,20 @@ web-6d5c7f9b8c-9jw7d   0/1     Running   0          2m
 web-6d5c7f9b8c-tq5mn   1/1     Running   0          2m
 ```
 
-`Running` with `0/1` points to the readiness probe. A growing `RESTARTS` number points to the liveness or startup probe. The events of the Pod in `kubectl describe pod` say which probe failed and why:
+`Running` with `0/1` usually points to the readiness probe. A growing `RESTARTS` number can come from the liveness or startup probe, but also from an application that exits or is `OOMKilled`. The events of the Pod in `kubectl describe pod` say which probe failed and why:
 
 ```text
 Warning  Unhealthy  4s (x6 over 29s)  kubelet  spec.containers{web}: Readiness probe failed: HTTP probe failed with statuscode: 403
 ```
+
+When a liveness probe fails, you see two events:
+
+```text
+Normal   Killing    10s (x2 over 20s)  kubelet  spec.containers{shop}: Container shop failed liveness probe, will be restarted
+Warning  Unhealthy  5s (x5 over 25s)   kubelet  spec.containers{shop}: Liveness probe failed: Get "http://10.244.1.12:8080/": dial tcp 10.244.1.12:8080: connect: connection refused
+```
+
+Compare the port and the path of the probe with the port and the path that the application serves. Here the probe calls port 8080, but nginx listens on port 80. Repair the probe in the Deployment with `kubectl edit deployment NAME`. Do not delete the probe to stop the restarts.
 
 Readiness also controls rollouts. A Deployment counts a new Pod as available only when it is `Ready`, so a rolling update stops when new Pods never pass their readiness probe. See [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets).
 
@@ -196,11 +215,10 @@ kubectl expose deployment web --port=80 --target-port=http
 kubectl rollout status deployment web
 ```
 
-List the endpoints of the Service with their `ready` value. All three show `true`:
+The line `Endpoints` of the Service shows three addresses:
 
 ```bash
-kubectl get endpointslices -l kubernetes.io/service-name=web \
-  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+kubectl describe service web
 ```
 
 Break the readiness probe in one Pod. Without `index.html`, nginx answers `/` with status 403:
@@ -215,11 +233,17 @@ Wait 10 seconds and look at the Pod, its events, and the endpoints:
 ```bash
 kubectl get pods -l app=web -o wide
 kubectl describe pod "$POD"
+kubectl describe service web
 kubectl get endpointslices -l kubernetes.io/service-name=web \
   -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
 ```
 
-The Pod shows `0/1 Running` with 0 restarts. The events contain `Readiness probe failed: HTTP probe failed with statuscode: 403`. The endpoint with the IP of this Pod has `false`. The liveness probe still passes, because the port is open, so the container is not restarted. The Service keeps working with the two other Pods. kubectl also prints messages about the terminal session, which you can ignore:
+- The Pod shows `0/1 Running` with 0 restarts. The liveness probe still passes, because the port is open.
+- The events contain `Readiness probe failed: HTTP probe failed with statuscode: 403`.
+- In `kubectl describe service`, the line `Endpoints` lists only the ready addresses, so two are left. This is the fastest check.
+- The EndpointSlice still has all three addresses. The last command prints the value `ready` for each one. The address of this Pod has `false`.
+
+The Service keeps working with the two other Pods:
 
 ```bash
 kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web
@@ -235,11 +259,75 @@ kubectl get pods -l app=web
 
 If the liveness probe also used `httpGet` on `/`, the kubelet would restart the container after 3 failures. The new container starts from the image with a fresh `index.html`, so the restart would hide the problem.
 
-Clean up:
+Clean up. The last command deletes the example Pod `hooks`, if you created it:
 
 ```bash
 kubectl delete service web
 kubectl delete deployment web
+kubectl delete pod hooks --ignore-not-found
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Repair a Deployment that restarts again and again">
+
+Create the start state, and wait 30 seconds:
+
+```yaml title="shop.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shop
+  template:
+    metadata:
+      labels:
+        app: shop
+    spec:
+      containers:
+      - name: shop
+        image: nginx:1.28
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 8080
+          periodSeconds: 5
+          failureThreshold: 2
+```
+
+```bash
+kubectl apply -f shop.yaml
+```
+
+The container of the Deployment `shop` restarts again and again, but nginx has no problem. Find the reason and repair the existing Deployment. The container must keep a liveness probe on the path `/`.
+
+<Solution>
+
+The number of `RESTARTS` grows, and after some time the status is `CrashLoopBackOff`. The events name the probe and the port:
+
+```bash
+kubectl get pods -l app=shop
+kubectl describe pod -l app=shop
+```
+
+`Liveness probe failed` with `connection refused` on port 8080 means that nothing listens on this port. nginx listens on port 80. Change the port of the probe to `80`:
+
+```bash
+kubectl edit deployment shop
+kubectl rollout status deployment shop
+kubectl get pods -l app=shop
+```
+
+The new Pod stays at 0 restarts. Clean up:
+
+```bash
+kubectl delete deployment shop
 ```
 
 </Solution>

@@ -113,7 +113,7 @@ data:
   password: ZGVtby1wYXNzd29yZA==
 ```
 
-Encode một giá trị bằng `echo -n 'app' | base64`. Đừng quên `-n`: nếu thiếu, value sẽ kết thúc bằng một ký tự xuống dòng và việc đăng nhập sẽ thất bại mà không rõ lý do.
+Encode một giá trị bằng `echo -n 'app' | base64`. Đừng quên `-n`: nếu thiếu, value sẽ kết thúc bằng một ký tự xuống dòng và việc đăng nhập sẽ thất bại mà không rõ lý do. Với value dài như certificate, hãy dùng `base64 -w0 tls.crt`. Lệnh này in cả value trên một dòng. Mặc định, `base64` trên Linux xuống dòng sau mỗi 76 ký tự.
 
 `stringData` là field chỉ ghi. Khi đọc Secret từ API, bạn chỉ thấy `data`. Nếu một key có ở cả hai field, giá trị trong `stringData` thắng.
 
@@ -182,7 +182,7 @@ spec:
 - Loại volume là `secret`, và field chứa tên Secret là `secretName`. Volume `configMap` thì dùng `name`. Nhầm lẫn hai field này là lỗi hay gặp.
 - Mỗi key trở thành một file: `/etc/db/username` và `/etc/db/password`. Dùng `items` để chọn key và đặt đường dẫn file.
 - File có mode `0644`. `defaultMode: 0400` chỉ cho owner đọc. Bạn cũng có thể đặt `mode` trên từng item. Trong YAML, bạn viết được mode ở dạng octal. Trong JSON, bạn phải viết giá trị thập phân (`256` cho `0400`).
-- File thuộc về root. Với mode chặt như `0400`, container chạy bằng user khác cần `fsGroup` trong `securityContext` của Pod mới đọc được, xem bài [Security Context](/learn/kubernetes/security/security-contexts).
+- File thuộc về root. Với mode chặt như `0400`, container chạy bằng user khác không đọc được. Field `fsGroup` trong `securityContext` của Pod giải quyết việc này: nó gán các file cho một group của container. Xem bài [Security Context](/learn/kubernetes/security/security-contexts).
 
 ```bash
 kubectl apply -f db-client.yaml
@@ -208,7 +208,7 @@ Giống ConfigMap, Secret có thể có `immutable: true` ở cấp cao nhất. 
 
 ## Encryption at rest
 
-Phần này quan trọng với cluster administrator và với kỳ thi CKA. Mặc định, Secret nằm trong etcd ở dạng text base64 không mã hóa. Để mã hóa, hãy đưa cho `kube-apiserver` một file `EncryptionConfiguration`:
+Phần này dành cho cluster administrator. Curriculum CKA không nêu encryption at rest, nhưng đây là bài tập tốt cho một kỹ năng cần khi thi: sửa static Pod manifest của API server. Mặc định, Secret nằm trong etcd ở dạng text base64 không mã hóa. Để mã hóa, hãy đưa cho `kube-apiserver` một file `EncryptionConfiguration`:
 
 ```yaml title="/etc/kubernetes/enc/enc.yaml"
 apiVersion: apiserver.config.k8s.io/v1
@@ -227,10 +227,34 @@ resources:
 - Tạo key bằng `head -c 32 /dev/urandom | base64`.
 - Provider **đầu tiên** trong list dùng để mã hóa dữ liệu ghi mới. Khi đọc, API server thử lần lượt mọi provider trong list.
 - `identity` nghĩa là không mã hóa. Ở đây nó đứng cuối list, nhờ vậy API server vẫn đọc được các Secret chưa được mã hóa.
-- Start `kube-apiserver` với `--encryption-provider-config=/etc/kubernetes/enc/enc.yaml`. Trên cluster dựng bằng kubeadm, hãy sửa `/etc/kubernetes/manifests/kube-apiserver.yaml`: thêm flag này, thêm một volume `hostPath` cho thư mục chứa file và mount volume đó. Sau đó kubelet tự restart API server.
-- Chỉ dữ liệu ghi từ lúc này trở đi mới được mã hóa. Hãy ghi lại các Secret đang có bằng `kubectl get secrets --all-namespaces -o json | kubectl replace -f -`.
 
-Một value đã mã hóa trong etcd bắt đầu bằng `k8s:enc:`. Key trong file này nằm trên đĩa của control plane node, vì vậy hãy bảo vệ file này. Mọi control plane node cần cùng một file. Nếu mất key, không ai đọc lại được các Secret đã mã hóa, nên hãy giữ một bản sao ở nơi an toàn, nhưng không để cạnh bản backup etcd. Muốn bảo vệ mạnh hơn, hãy dùng provider `kms` để giữ key trong một key management service bên ngoài. Các bước đầy đủ có trong trang [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
+API server phải tìm thấy file này. Trên cluster dựng bằng kubeadm, hãy lưu một bản sao của `/etc/kubernetes/manifests/kube-apiserver.yaml` ở ngoài thư mục đó. Sau đó thêm ba phần vào manifest: flag, mount và một volume `hostPath` cho thư mục chứa file:
+
+```yaml title="kube-apiserver.yaml (phần cần thêm)"
+spec:
+  containers:
+  - command:
+    - kube-apiserver
+    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml
+    volumeMounts:
+    - name: enc
+      mountPath: /etc/kubernetes/enc
+      readOnly: true
+  volumes:
+  - name: enc
+    hostPath:
+      path: /etc/kubernetes/enc
+      type: DirectoryOrCreate
+```
+
+Kubelet thấy thay đổi và restart API server. Trong tối đa khoảng một phút, `kubectl` không nhận được trả lời. Chỉ dữ liệu ghi từ lúc này trở đi mới được mã hóa, vì vậy hãy ghi lại các Secret đang có: `kubectl get secrets --all-namespaces -o json | kubectl replace -f -`.
+
+- Value đã mã hóa trong etcd bắt đầu bằng `k8s:enc:`.
+- Key nằm trên đĩa của control plane node, vì vậy hãy bảo vệ file này. Mọi control plane node cần cùng một file.
+- Nếu mất key, không ai đọc lại được các Secret đã mã hóa. Hãy giữ một bản sao ở nơi an toàn, nhưng không để cạnh bản backup etcd.
+- Provider `kms` giữ key trong một key management service bên ngoài.
+
+Các bước đầy đủ có trong trang [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
 
 <Callout type="exam">
 Task thường yêu cầu đọc một value của Secret rồi lưu vào file: `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d > /path/file`. Hãy tạo Secret bằng `kubectl create secret generic|tls|docker-registry`, và thêm `--dry-run=client -o yaml` khi bạn cần manifest. Trong Pod, hãy nhớ `secretKeyRef` cho một variable, `secretRef` dưới `envFrom` và `secretName` trong volume.
@@ -238,28 +262,38 @@ Task thường yêu cầu đọc một value của Secret rồi lưu vào file: 
 
 ## Thực hành
 
-<Lab title="Tạo một Secret generic, một TLS Secret và dùng chúng trong Pod">
+<Lab title="Tạo một Secret generic, một TLS Secret và dùng chúng trong một Deployment có sẵn">
 
-Làm việc trong một namespace mới tên `demo`.
+Tạo trạng thái ban đầu:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo create deployment reader --image=busybox:1.36 -- sleep 3600
+```
+
+Các yêu cầu trong namespace `demo`:
 
 1. Tạo Secret `api-cred` có các key `username=api` và `password=demo-password`.
-2. Tạo một self-signed certificate cho `web.example.com` rồi lưu nó vào TLS Secret `web-tls`.
-3. Tạo Pod `secret-reader` dùng image `busybox:1.36` và chạy `sleep 3600`. Environment variable `API_USER` lấy giá trị từ key `username` của `api-cred`. Secret `web-tls` được mount read-only tại `/etc/tls`, và chỉ owner đọc được các file.
+2. Tạo một self-signed certificate bằng lệnh sau, rồi lưu certificate và key vào TLS Secret `web-tls`:
+
+   ```bash
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
+   ```
+
+3. Sửa Deployment `reader` có sẵn. Environment variable `API_USER` lấy giá trị từ key `username` của `api-cred`. Secret `web-tls` được mount read-only tại `/etc/tls`, và chỉ owner đọc được các file.
 4. Đọc password từ Secret object rồi ghi giá trị đã decode vào `/tmp/password.txt`.
 
 <Solution>
 
-Tạo namespace và Secret generic:
+Tạo Secret generic:
 
 ```bash
-kubectl create namespace demo
 kubectl -n demo create secret generic api-cred --from-literal=username=api --from-literal=password='demo-password'
 ```
 
-Tạo certificate và TLS Secret:
+Chạy lệnh `openssl` trong đề bài, rồi tạo TLS Secret từ hai file:
 
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
 kubectl -n demo create secret tls web-tls --cert=tls.crt --key=tls.key
 kubectl -n demo get secrets
 ```
@@ -270,49 +304,38 @@ api-cred   Opaque              2      40s
 web-tls    kubernetes.io/tls   2      5s
 ```
 
-Sinh một Pod manifest, rồi thêm `env`, `volumeMounts` và `volumes`:
+Thêm `env`, `volumeMounts` và `volumes` bằng `kubectl -n demo edit deployment reader`, hoặc lưu các dòng sau vào một file:
 
-```bash
-kubectl -n demo run secret-reader --image=busybox:1.36 --dry-run=client -o yaml --command -- sleep 3600 > secret-reader.yaml
-```
-
-```yaml title="secret-reader.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: secret-reader
-  namespace: demo
-  labels:
-    run: secret-reader
+```yaml title="reader-secrets.yaml"
 spec:
-  containers:
-  - name: secret-reader
-    image: busybox:1.36
-    command: ["sleep", "3600"]
-    env:
-    - name: API_USER
-      valueFrom:
-        secretKeyRef:
-          name: api-cred
-          key: username
-    volumeMounts:
-    - name: tls
-      mountPath: /etc/tls
-      readOnly: true
-  volumes:
-  - name: tls
-    secret:
-      secretName: web-tls
-      defaultMode: 0400
+  template:
+    spec:
+      containers:
+      - name: busybox
+        env:
+        - name: API_USER
+          valueFrom:
+            secretKeyRef:
+              name: api-cred
+              key: username
+        volumeMounts:
+        - name: tls
+          mountPath: /etc/tls
+          readOnly: true
+      volumes:
+      - name: tls
+        secret:
+          secretName: web-tls
+          defaultMode: 0400
 ```
 
-Tạo Pod và kiểm tra:
+Nếu dùng file, hãy chạy patch. Sau đó kiểm tra Pod mới:
 
 ```bash
-kubectl apply -f secret-reader.yaml
-kubectl -n demo wait --for=condition=Ready pod/secret-reader --timeout=120s
-kubectl -n demo exec secret-reader -- printenv API_USER
-kubectl -n demo exec secret-reader -- ls -lL /etc/tls
+kubectl -n demo patch deployment reader --patch-file reader-secrets.yaml
+kubectl -n demo rollout status deployment reader
+kubectl -n demo exec deployment/reader -- printenv API_USER
+kubectl -n demo exec deployment/reader -- ls -lL /etc/tls
 ```
 
 ```text

@@ -12,7 +12,7 @@ A deployment strategy is the way you replace the old version of an application w
 
 Both are a setting in `.spec.strategy` of one Deployment. The lesson [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets) explains the fields and the rollback commands.
 
-Neither strategy lets you test the new version with real traffic before all users get it. Blue/green and canary solve this. Both use a fact about Services: a Service sends traffic to every ready Pod that matches its label selector, no matter which Deployment created the Pod. See [Services](/learn/kubernetes/services-networking/services).
+Neither strategy lets you check the new version before it gets the traffic of your users. With blue/green, you check the new version separately and then switch the traffic. With canary, only a small part of the real traffic goes to the new version. Blue/green and canary use the same fact about Services: a Service sends traffic to every ready Pod that matches its label selector, no matter which Deployment created the Pod. See [Services](/learn/kubernetes/services-networking/services).
 
 ## Blue/green
 
@@ -100,7 +100,7 @@ kubectl rollout status deployment/web-green
 kubectl get pods -l app=web -L version
 ```
 
-Green runs, but it gets no traffic from the Service `web`.
+`-L version` adds a column with the value of the label `version`. Green runs, but it gets no traffic from the Service `web`.
 
 ### Test green before the switch
 
@@ -111,7 +111,7 @@ kubectl expose deployment web-green --name=web-green-test --port=80
 kubectl get endpointslices -l kubernetes.io/service-name=web-green-test
 ```
 
-Then send a request from a temporary Pod. The option `-T 5` stops `wget` after 5 seconds without an answer:
+Then send a request from a [temporary Pod](/learn/kubernetes/workloads/pods). The option `-T 5` stops `wget` after 5 seconds without an answer:
 
 ```bash
 kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -T 5 -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
@@ -121,9 +121,7 @@ kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -T 
 nginx/1.30
 ```
 
-The command reads the `Server` header of the response, which holds the nginx version. If it prints no version, `kube-proxy` on the node does not know the new Service yet. Run the command again.
-
-`kubectl run -it` also prints messages about the terminal session: the session is recorded in the container logs, and you can press Enter to see a prompt. When the container ends very fast, you see `couldn't attach to pod/tmp`, and kubectl prints the output from the logs. You can ignore these messages here.
+`wget -S` prints the response headers to standard error, and `2>&1` sends them into the pipe. `grep -o` keeps only the nginx version from the `Server` header. If the command prints no version, `kube-proxy` on the node does not know the new Service yet. Run the command again.
 
 ### Switch the Service
 
@@ -255,7 +253,7 @@ kubectl get pods -l app=shop -L track
 
 Each Deployment must have the `track` label in its own selector. Without it, the selectors overlap and the two Deployments can conflict.
 
-Send 20 requests and count the versions that answer:
+Send 20 requests and count the versions that answer. The `for` loop sends the requests, and `sort | uniq -c` counts equal lines:
 
 ```bash
 kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
@@ -286,7 +284,7 @@ kubectl delete deployment shop-canary
 
 Or abort: do not promote, and delete the canary with `kubectl delete deployment shop-canary`. Stable takes all traffic again.
 
-While the canary runs, watch it: `kubectl logs -l app=shop,track=canary --prefix`, the restart count of its Pods, and the error rate in your monitoring.
+While the canary runs, watch it: `kubectl logs -l app=shop,track=canary --prefix` (`--prefix` writes the Pod name before each log line), the restart count of its Pods, and the error rate in your monitoring.
 
 ## Limits of a canary by replica count
 

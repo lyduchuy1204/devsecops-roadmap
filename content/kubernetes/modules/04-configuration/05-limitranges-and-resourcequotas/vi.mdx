@@ -120,11 +120,11 @@ Các key trong `spec.hard` thuộc ba nhóm:
 
 | Nhóm | Key | Tính gì |
 | --- | --- | --- |
-| Compute | `requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory` | Tổng của mọi Pod chưa ở terminal state. `cpu` và `memory` có nghĩa giống `requests.cpu` và `requests.memory` |
-| Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | Tổng storage request của mọi claim, số lượng claim, và con số tương tự tính riêng cho một StorageClass |
+| Compute | `requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory` | Tổng của mọi Pod chưa kết thúc. Pod có phase `Succeeded` hoặc `Failed` không được tính. `cpu` và `memory` có nghĩa giống `requests.cpu` và `requests.memory` |
+| Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | Tổng storage request của mọi claim, số lượng claim, và con số tương tự tính riêng cho một StorageClass (một loại storage) |
 | Object count | `count/<resource>.<group>`, ví dụ `count/deployments.apps`, `count/jobs.batch`, `count/secrets` | Số object thuộc kind đó. Một số kind có dạng viết ngắn: `pods`, `services`, `configmaps`, `secrets`, `services.nodeports`, `services.loadbalancers` |
 
-`kubectl create quota` tạo ResourceQuota mà không cần manifest. Hai lệnh đầu tạo một Deployment để có Pod cho quota tính. Các Pod này nhận giá trị mặc định của LimitRange:
+`kubectl create quota` tạo ResourceQuota mà không cần manifest. Lệnh thứ ba dưới đây tạo một quota cùng tên với `quota.yaml` ở trên. Nếu bạn đã apply file đó, hãy chạy `kubectl delete quota team-quota -n team-a` trước. Hai lệnh đầu tạo một Deployment để có Pod cho quota tính. Các Pod này nhận giá trị mặc định của LimitRange:
 
 ```bash
 kubectl create deployment web -n team-a --image=nginx:1.28 --replicas=2
@@ -159,6 +159,8 @@ Vì vậy, compute quota và LimitRange có giá trị mặc định nên đi c�
 
 ### Scope
 
+Curriculum CKA không nêu phần này. Nếu bạn chỉ thi CKA, bạn có thể đọc sau.
+
 Quota có `scopes` chỉ tính những Pod khớp với scope. `BestEffort` và `NotBestEffort` chọn theo QoS class. `Terminating` và `NotTerminating` chọn Pod có và không có `activeDeadlineSeconds`. `PriorityClass` chọn theo priority class thông qua `scopeSelector`.
 
 ```bash
@@ -179,10 +181,10 @@ kubectl describe replicaset -n team-a -l app=web --show-events=true
 Warning  FailedCreate  8s  replicaset-controller  Error creating: pods "web-5c8d6fb9d7-k2n8x" is forbidden: exceeded quota: team-quota, requested: limits.cpu=500m, used: limits.cpu=4, limited: limits.cpu=4
 ```
 
-`kubectl describe deployment` hiện condition `ReplicaFailure` với reason `FailedCreate`. Rolling update cũng cần chỗ trống, vì các Pod tạo thêm theo `maxSurge` cũng được tính vào quota.
+Sau một lần cập nhật, Deployment có vài ReplicaSet. `kubectl describe` ẩn phần event khi tìm thấy nhiều object, còn `--show-events=true` hiện phần này. `kubectl describe deployment` hiện condition `ReplicaFailure` với reason `FailedCreate`. Rolling update cũng cần chỗ trống, vì các Pod tạo thêm theo `maxSurge` cũng được tính vào quota.
 
 <Callout type="exam">
-Khi đề bài nói một Deployment có ít Pod hơn số replica mà `kubectl get pods` không cho thấy gì sai, hãy kiểm tra quota bằng `kubectl describe quota -n <namespace>` và xem event của ReplicaSet. Với LimitRange, hãy copy manifest từ trang "Limit Ranges" trong tài liệu Kubernetes. Với quota, `kubectl create quota` nhanh hơn viết YAML.
+Khi đề bài nói một Deployment có ít Pod hơn số replica mà `kubectl get pods` không cho thấy gì sai, hãy kiểm tra quota bằng `kubectl describe quota -n <namespace>`. Sau đó đọc event bằng `kubectl get events -n <namespace> --field-selector reason=FailedCreate`. Với LimitRange, hãy copy manifest từ trang "Limit Ranges" trong tài liệu Kubernetes. Với quota, `kubectl create quota` nhanh hơn viết YAML.
 </Callout>
 
 ## Thực hành
@@ -196,7 +198,7 @@ Tạo các thành phần sau:
 3. LimitRange `defaults` trong `team-b`: mỗi container nhận request mặc định là 100m CPU và 128Mi memory, limit mặc định là 200m CPU và 256Mi memory. Không container nào được có limit cao hơn 500m CPU hoặc 512Mi memory.
 4. Deployment `web` trong `team-b` với image `nginx:1.28` và 3 replica. Không đặt `resources` trong Deployment.
 
-Sau đó scale `web` lên 8 replica. Có bao nhiêu Pod chạy, và quy tắc nào chặn các Pod còn lại?
+Sau đó scale `web` lên 8 replica. Có bao nhiêu Pod chạy, và quy tắc nào chặn các Pod còn lại? Cuối cùng, làm cho cả 8 Pod chạy. Không đổi LimitRange và không đổi resource của các Pod.
 
 <Solution>
 
@@ -271,7 +273,29 @@ kubectl describe replicaset -n team-b -l app=web --show-events=true
 
 Deployment hiện `5/8`. Event của ReplicaSet có dòng `exceeded quota: team-quota, requested: pods=1, used: pods=5, limited: pods=5`. Năm Pod request tổng cộng 500m CPU và 640Mi memory, nên các key compute vẫn còn chỗ. Key `pods` chặn Pod thứ sáu.
 
-Dọn dẹp. Namespace `team-a` là từ các ví dụ của bài này:
+Tám Pod cần `800m` CPU request, `1Gi` memory request, `1600m` CPU limit và `2Gi` memory limit. Các giá trị này vẫn nằm trong quota. Chỉ key `pods` là không đủ, vì vậy hãy đổi key này. ReplicaSet sẽ thử lại sau, với khoảng chờ tăng dần. Nếu không muốn chờ, hãy scale về 5 rồi scale lại lên 8:
+
+```bash
+kubectl patch quota team-quota -n team-b -p '{"spec":{"hard":{"pods":"8"}}}'
+kubectl scale deployment web -n team-b --replicas=5
+kubectl scale deployment web -n team-b --replicas=8
+kubectl rollout status deployment web -n team-b
+kubectl describe quota team-quota -n team-b
+```
+
+```text
+Name:            team-quota
+Namespace:       team-b
+Resource         Used   Hard
+--------         ----   ----
+limits.cpu       1600m  2
+limits.memory    2Gi    2Gi
+pods             8      8
+requests.cpu     800m   1
+requests.memory  1Gi    1Gi
+```
+
+Dọn dẹp. Lệnh thứ hai xóa namespace `team-a` của các ví dụ trong bài:
 
 ```bash
 kubectl delete namespace team-b

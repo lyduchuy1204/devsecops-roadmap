@@ -52,7 +52,9 @@ cmd-demo
 /root
 ```
 
-Both fields are lists of strings. Each item is one argument. `command: ["sleep 3600"]` is wrong, because the runtime looks for a program with the name `sleep 3600`. Write `command: ["sleep", "3600"]`. You can also write the list in block style, one `- item` on each line.
+`kubectl wait --for=jsonpath=...` waits until a field of the object has the value that you write. Here the field `status.phase` becomes `Succeeded` when the command is done.
+
+`command` and `args` are both lists of strings. Each item is one argument. `command: ["sleep 3600"]` is wrong, because the runtime looks for a program with the name `sleep 3600`. Write `command: ["sleep", "3600"]`. You can also write the list in block style, one `- item` on each line.
 
 You cannot change `command` and `args` after the Pod is created.
 
@@ -163,6 +165,8 @@ The rules:
 
 ## Downward API
 
+The CKA curriculum does not name this part. If you take only the CKA, you can read it later.
+
 A container sometimes needs facts about itself: the Pod name for a log line, the node name, its memory limit. The **Downward API** gives these values to the container without a call to the API server. It has two forms: environment variables and files in a `downwardAPI` volume.
 
 `fieldRef` reads a field of the Pod:
@@ -182,6 +186,58 @@ A container sometimes needs facts about itself: the Pod name for a log line, the
 - If the container has no CPU or memory limit, the kubelet gives the allocatable amount of the node.
 
 Requests and limits are the topic of [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+This Pod uses both references as variables, and a volume with one file:
+
+```yaml title="downward-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: downward-demo
+  labels:
+    app: demo
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c", "echo ip=$POD_IP cpu=$CPU_REQUEST; cat /etc/info/app; echo; sleep 3600"]
+    resources:
+      requests:
+        cpu: 100m
+    env:
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
+    - name: CPU_REQUEST
+      valueFrom:
+        resourceFieldRef:
+          resource: requests.cpu
+          divisor: 1m
+    volumeMounts:
+    - name: info
+      mountPath: /etc/info
+  volumes:
+  - name: info
+    downwardAPI:
+      items:
+      - path: app
+        fieldRef:
+          fieldPath: metadata.labels['app']
+```
+
+```bash
+kubectl apply -f downward-demo.yaml
+kubectl wait --for=condition=Ready pod/downward-demo --timeout=120s
+kubectl logs downward-demo
+```
+
+```text
+ip=10.244.1.7 cpu=100
+demo
+```
+
+Under `valueFrom`, a variable has a `fieldRef` or a `resourceFieldRef`. In the volume, each item creates one file: `path` is the file name, and `fieldRef` gives the content.
 
 Files in a `downwardAPI` volume follow changes, for example when you add a label to the Pod. Environment variables keep the value from the start of the container.
 
@@ -222,7 +278,99 @@ Generate the Pod with `kubectl run NAME --image=IMAGE --dry-run=client -o yaml -
 
 ## Practice
 
+<Lab title="Repair the command of an existing Deployment">
+
+Create the start state:
+
+```yaml title="worker.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+      - name: worker
+        image: busybox:1.36
+        command: ["while true; do echo $GREETING; sleep 5; done"]
+```
+
+```bash
+kubectl apply -f worker.yaml
+```
+
+The Pod of the Deployment `worker` does not run.
+
+1. Find the reason.
+2. Repair the Deployment, so that the container runs the loop.
+3. The container must print `hello` every 5 seconds. Set the variable for this without an editor.
+
+<Solution>
+
+Look at the Pod and its events:
+
+```bash
+kubectl get pods -l app=worker
+kubectl describe pod -l app=worker
+```
+
+```text
+NAME                      READY   STATUS              RESTARTS     AGE
+worker-66f7679668-tjqcw   0/1     RunContainerError   2 (3s ago)   15s
+...
+exec: "while true; do echo $GREETING; sleep 5; done": executable file not found in $PATH
+```
+
+The whole script is one item of `command`, so the runtime looks for a program with this name. The script also needs a shell for `while` and `$GREETING`. Set the variable, then open the Deployment:
+
+```bash
+kubectl set env deployment/worker GREETING=hello
+```
+
+```bash
+kubectl edit deployment worker
+```
+
+```yaml
+command: ["sh", "-c", "while true; do echo $GREETING; sleep 5; done"]
+```
+
+In the editor, the list is in block style, one `- item` on each line. Replace the whole list with the line above, or write the three items in block style. Then check the result:
+
+```bash
+kubectl rollout status deployment/worker
+kubectl logs deployment/worker
+```
+
+```text
+hello
+```
+
+Clean up. The commands from the second one on delete the examples of this lesson:
+
+```bash
+kubectl delete deployment worker
+kubectl delete pod cmd-demo env-demo args-demo command-demo shell-demo downward-demo --ignore-not-found
+kubectl delete deployment web --ignore-not-found
+kubectl delete configmap web-config --ignore-not-found
+kubectl delete secret db-cred --ignore-not-found
+```
+
+</Solution>
+
+</Lab>
+
 <Lab title="A Pod that prints its own name, node, and limits">
+
+This lab uses the Downward API. If you prepare only for the CKA and did not read that section yet, you can do this lab later.
 
 Create a Pod `whoami` in the `default` namespace:
 
@@ -300,10 +448,10 @@ kubectl logs whoami
 ```
 
 ```text
-pod=whoami node=worker1 cpu=250m mem=64Mi
+pod=whoami node=kind-worker cpu=250m mem=64Mi
 ```
 
-The node name is different on your cluster. Check the labels file:
+The node name can be different on your cluster. Check the labels file:
 
 ```bash
 kubectl exec whoami -- cat /etc/podinfo/labels
@@ -326,14 +474,10 @@ Wait about a minute and read the file again. The file has the new label, but a v
 kubectl exec whoami -- cat /etc/podinfo/labels
 ```
 
-Clean up. The other commands delete the examples of this lesson:
+Clean up:
 
 ```bash
 kubectl delete pod whoami
-kubectl delete pod cmd-demo env-demo args-demo command-demo shell-demo --ignore-not-found
-kubectl delete deployment web
-kubectl delete configmap web-config
-kubectl delete secret db-cred
 ```
 
 </Solution>

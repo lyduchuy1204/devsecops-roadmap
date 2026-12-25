@@ -77,7 +77,9 @@ kubectl wait --for=condition=Ready pod/web --timeout=120s
     Restart Count:  4
 ```
 
-`OOMKilled` with exit code 137 means that the limit is too low for the application, or that the application leaks memory. Compare the limit with real usage from `kubectl top pod`, see [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+`OOMKilled` means that the limit is too low for the application, or that the application leaks memory. Read the `Reason`, not only the exit code. 137 only says that the process got the signal `KILL`. A container that is stopped after a failed liveness probe can also end with 137, but then the reason is `Error`.
+
+Compare the limit with real usage from `kubectl top pod`, see [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
 
 ## QoS classes
 
@@ -93,7 +95,13 @@ Kubernetes gives every Pod a Quality of Service (QoS) class when the Pod is crea
 kubectl get pod web -o jsonpath='{.status.qosClass}'
 ```
 
-When a node runs low on memory or disk, the kubelet evicts Pods to protect the node. It starts with Pods that use more than their requests, and ranks them by Pod priority and by how far they are above the request. A `BestEffort` Pod has no request, so it is always above it. `Guaranteed` Pods, and `Burstable` Pods that stay below their requests, go last. When all Pods have the same priority, the usual order is `BestEffort`, then `Burstable`, then `Guaranteed`. The kubelet does not use the QoS class for this decision, so a `Burstable` Pod with a low priority that uses more than its request can go before a `BestEffort` Pod with a higher priority.
+When a node runs low on memory or disk, the kubelet evicts Pods to protect the node. It ranks the Pods in this order:
+
+1. Pods that use more than their requests go first. A `BestEffort` Pod has no request, so it is always in this group.
+2. In this group, Pods with a lower priority go first. The [priority](/learn/kubernetes/scheduling/topology-priority-and-preemption) is a number that says how important a Pod is.
+3. With the same priority, the Pod that is furthest above its request goes first.
+
+`Guaranteed` Pods, and `Burstable` Pods that stay below their requests, go last. The kubelet does not read the QoS class for this decision. The class only gives you a prediction: when all Pods have the same priority, the usual order is `BestEffort`, `Burstable`, `Guaranteed`.
 
 ## Why a Pod stays Pending
 
@@ -106,10 +114,10 @@ Events:
   Warning  FailedScheduling  12s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
 ```
 
-`Insufficient cpu` means that the CPU request of the Pod is larger than the free part of allocatable on these nodes. The nodes can be almost idle: only requests count. Check what is already reserved on a node. Replace `worker1` with the name of one of your nodes:
+`Insufficient cpu` means that the CPU request of the Pod is larger than the free part of allocatable on these nodes. The nodes can be almost idle: only requests count. Check what is already reserved on a node. Replace `kind-worker` if your nodes have other names:
 
 ```bash
-kubectl describe node worker1
+kubectl describe node kind-worker
 ```
 
 ```text
@@ -140,6 +148,18 @@ kubectl rollout status deployment api
 ```
 
 Add `-c <container>` to change one container only.
+
+### Divide a node between several replicas
+
+A task can say that all replicas of a Deployment must run on one node, with equal requests, and that a reserve must stay free. You calculate the request from the node. This example has 3 replicas and a node with `2` CPU and `4005968Ki` memory allocatable:
+
+1. Scale the Deployment to 0. Then its own Pods do not count in `Allocated resources` of the node.
+2. Subtract the requests of the other Pods. Here they have `250m` CPU and `140Mi` memory. CPU: `2000m - 250m = 1750m`. Memory: `4005968Ki / 1024` is about `3912Mi`, so `3772Mi` are free.
+3. Keep 10% of this as a reserve. `1575m` CPU and `3394Mi` memory are left.
+4. Divide by the number of replicas and round down. Each Pod gets `500m` CPU and `1100Mi` memory. If a Pod has several containers, divide this amount between them.
+5. Change the requests with `kubectl set resources` and scale the Deployment back to 3.
+
+The scale to 0 has a second reason: a rolling update needs room for one more Pod, and a full node has no room. The application is down during this time, so do it only when the task allows it.
 
 ### In-place Pod resize
 
@@ -205,7 +225,7 @@ metadata:
   name: api
   namespace: demo
 spec:
-  replicas: 2
+  replicas: 3
   selector:
     matchLabels:
       app: api
@@ -214,6 +234,8 @@ spec:
       labels:
         app: api
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
       containers:
       - name: api
         image: nginx:1.28
@@ -244,11 +266,13 @@ spec:
 kubectl apply -f lab.yaml
 ```
 
+Because of its `nodeSelector`, the Deployment `api` runs only on the node `kind-worker`. If your node has another name, change the value.
+
 The image `polinux/stress` is also used in the Kubernetes documentation. It exists only for amd64. If your nodes use arm64, for example a local cluster on a Mac with Apple silicon, change the container `cache`: use the image `busybox:1.37`, the command `["sh", "-c", "dd if=/dev/zero bs=250M count=1 | sleep 3600"]`, and no `args`.
 
 Tasks:
 
-1. The Pods of Deployment `api` do not start. Find the reason. Change the Deployment so that the container requests 100m CPU and 64Mi memory, with limits of 200m CPU and 128Mi memory. Both replicas must be `Running`.
+1. The Pods of Deployment `api` do not start. Find the reason. All 3 replicas must run on the node `kind-worker`. Divide the free CPU and memory of this node equally between them and keep about 10% as a reserve. Do not set limits.
 2. Pod `cache` restarts again and again. Find the reason. The application needs 250 MB of memory. Make the Pod run without restarts, with a memory request and a memory limit of 300Mi.
 3. Which QoS class does each Pod have at the end?
 
@@ -261,12 +285,48 @@ kubectl -n demo get pods
 kubectl -n demo describe pod -l app=api --show-events=true
 ```
 
-The Pods are `Pending` and the event says `Insufficient cpu`. The container requests `cpu: "100"`, which is 100 cores, not 100m. No node has that much. Fix the Deployment:
+The second command finds three Pods, so it needs `--show-events=true`. Without this flag, `kubectl describe` hides the events when it finds more than one object.
+
+The Pods are `Pending` and the event says `Insufficient cpu`. The container requests `cpu: "100"`, which is 100 cores, not 100m. No node has that much. Scale to 0 and read the numbers of the node:
 
 ```bash
-kubectl -n demo set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
-kubectl -n demo rollout status deployment api
+kubectl -n demo scale deployment api --replicas=0
+kubectl describe node kind-worker
 ```
+
+```text
+Allocatable:
+  cpu:                4
+  memory:             16366480Ki
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests    Limits
+  --------           --------    ------
+  cpu                200m (5%)   200m (5%)
+  memory             114Mi (0%)  128Mi (0%)
+```
+
+The other Pods on this node are the network plugin and a Pod of this lesson. The calculation:
+
+| | CPU | Memory |
+| --- | --- | --- |
+| Allocatable | `4000m` | `16366480Ki / 1024 = 15982Mi` |
+| Requests of the other Pods | `200m` | `114Mi` |
+| Free | `3800m` | `15868Mi` |
+| Free, minus a reserve of 10% | `3420m` | `14281Mi` |
+| Divided by 3 replicas | `1140m` | `4760Mi` |
+
+Round down, set the requests, and scale back to 3:
+
+```bash
+kubectl -n demo set resources deployment api --requests=cpu=1000m,memory=4700Mi
+kubectl -n demo scale deployment api --replicas=3
+kubectl -n demo rollout status deployment api
+kubectl -n demo get pods -l app=api -o wide
+```
+
+All three Pods are `Running` on `kind-worker`. Your node has other numbers, so your requests are different.
 
 **Task 2.** Check the state of the container:
 
@@ -293,7 +353,7 @@ The Pod is `Running` and the restart count stays at 0.
 kubectl -n demo get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
 ```
 
-All Pods are `Burstable`. The `api` Pods have requests lower than limits. Pod `cache` has a memory request equal to its limit, but no CPU request and limit, so it is not `Guaranteed`.
+All Pods are `Burstable`. The `api` Pods have requests and no limits. Pod `cache` has a memory request equal to its limit, but no CPU request and limit, so it is not `Guaranteed`.
 
 Clean up. The last two commands delete the examples of this lesson in the namespace `default`:
 
@@ -311,6 +371,7 @@ kubectl delete deployment api --ignore-not-found
 
 - Requests are for scheduling: the sum of requests on a node cannot be larger than its allocatable resources. Limits are enforced on the node.
 - Above the CPU limit a container is throttled. Above the memory limit it is `OOMKilled` (exit code 137).
-- The QoS class (`Guaranteed`, `Burstable`, `BestEffort`) comes from requests and limits and tells you which Pods the kubelet evicts first under node pressure.
+- The QoS class (`Guaranteed`, `Burstable`, `BestEffort`) comes from requests and limits. When memory runs out, the kubelet looks at the usage above the request and at the priority, not at the class. The class only helps you to predict the order.
 - `Pending` with `Insufficient cpu` or `Insufficient memory` is about requests, not about real usage. Check `Allocated resources` in `kubectl describe node`.
+- To fill one node with equal replicas: allocatable minus the other requests, minus the reserve, divided by the number of replicas.
 - Change a workload with `kubectl set resources`. A running Pod can be resized in place through the `resize` subresource.

@@ -23,30 +23,30 @@ Một taint gồm key, value (không bắt buộc) và effect, viết dưới d�
 
 ## Thêm, xem và gỡ taint
 
-Thêm taint bằng `kubectl taint`:
+Thêm taint bằng `kubectl taint`. Các lệnh trong bài dùng tên node của cluster kind. Trên cluster kubeadm, hãy viết `cp1`, `worker1` và `worker2` thay cho `kind-control-plane`, `kind-worker` và `kind-worker2`:
 
 ```bash
-kubectl taint nodes worker2 team=data:NoSchedule
+kubectl taint nodes kind-worker2 team=data:NoSchedule
 ```
 
 Xem taint của một node hoặc của mọi node:
 
 ```bash
-kubectl describe node worker2 | grep -A3 Taints
+kubectl describe node kind-worker2 | grep -A3 Taints
 kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
 ```
 
 Để gỡ một taint, viết lại taint đó kèm dấu gạch ngang ở cuối:
 
 ```bash
-kubectl taint nodes worker2 team=data:NoSchedule-
+kubectl taint nodes kind-worker2 team=data:NoSchedule-
 ```
 
 Value của taint là tùy chọn. Để gỡ mọi taint có cùng một key, chỉ cần viết key kèm dấu gạch ngang:
 
 ```bash
-kubectl taint nodes worker2 maintenance:NoSchedule
-kubectl taint nodes worker2 maintenance-
+kubectl taint nodes kind-worker2 maintenance:NoSchedule
+kubectl taint nodes kind-worker2 maintenance-
 ```
 
 Nếu node không có taint nào mang key này, lệnh cuối in ra `error: taint "maintenance" not found`. Một node có thể có nhiều taint, kể cả các taint cùng key nhưng khác effect.
@@ -79,6 +79,8 @@ Toleration khớp với taint khi key và effect giống nhau, đồng thời đ
 | `Equal` (mặc định) | hai value bằng nhau |
 | `Exists` | taint có key này. Không đặt `value`. |
 
+Với Deployment, StatefulSet hoặc DaemonSet, danh sách này nằm trong Pod template, tại `spec.template.spec.tolerations`. Khi bạn thêm toleration ở đó, controller thay các Pod bằng một rollout.
+
 Hai trường hợp đặc biệt giúp bạn gõ ít hơn:
 
 - Toleration không khai báo `effect` thì khớp với mọi effect của key đó.
@@ -102,10 +104,10 @@ tolerations:
     tolerationSeconds: 600
 ```
 
-Không có `tolerationSeconds` thì Pod tolerate taint `NoExecute` ở lại node mà không bị giới hạn thời gian.
+Pod nào tolerate taint `NoExecute` mà không đặt `tolerationSeconds` thì được ở lại node vô thời hạn.
 
 <Callout type="warning" title="NoExecute gỡ cả Pod đang chạy">
-Khi bạn thêm một taint `NoExecute`, mọi Pod đang ở trên node mà không tolerate taint đó đều bị evict ngay lập tức. Hãy dùng `NoSchedule` nếu bạn chỉ muốn chặn Pod mới. Để dọn sạch một node trước khi bảo trì theo cách có kiểm soát, hãy dùng `kubectl drain`, được trình bày trong bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+Khi bạn thêm một taint `NoExecute`, mọi Pod đang ở trên node mà không tolerate taint đó đều bị evict ngay lập tức. Hãy dùng `NoSchedule` nếu bạn chỉ muốn chặn Pod mới. Để chuyển hết Pod khỏi một node trước khi bảo trì, hãy dùng `kubectl drain` như trong bài [Upgrade cluster](/learn/kubernetes/cluster-setup/cluster-upgrade). Drain evict Pod một cách có kiểm soát.
 </Callout>
 
 ## Taint của control plane
@@ -130,13 +132,13 @@ tolerations:
 Trên cluster chỉ có một node mà node đó cũng phải chạy workload, bạn có thể gỡ taint:
 
 ```bash
-kubectl taint nodes cp1 node-role.kubernetes.io/control-plane:NoSchedule-
+kubectl taint nodes kind-control-plane node-role.kubernetes.io/control-plane:NoSchedule-
 ```
 
 Trên cluster có worker node, hãy giữ taint này. Bài lab ở cuối bài cần đến nó. Nếu bạn đã gỡ taint, hãy đặt lại:
 
 ```bash
-kubectl taint nodes cp1 node-role.kubernetes.io/control-plane:NoSchedule
+kubectl taint nodes kind-control-plane node-role.kubernetes.io/control-plane:NoSchedule
 ```
 
 ## Taint do cluster tự thêm
@@ -159,7 +161,7 @@ Từ bảng này suy ra ba hành vi.
 
 **Pod của DaemonSet ở lại.** Pod của DaemonSet được gắn toleration cho `not-ready` và `unreachable` mà không giới hạn thời gian, nên chúng không bị evict khi node chưa ready. Chúng cũng tolerate các taint về pressure và taint `unschedulable`.
 
-**Cordon là một taint.** `kubectl cordon worker1` đặt `spec.unschedulable: true` trên node, và node controller thêm taint `node.kubernetes.io/unschedulable:NoSchedule`. `kubectl get nodes` hiển thị `SchedulingDisabled`. Pod đang chạy không bị ảnh hưởng. `kubectl uncordon worker1` gỡ taint này.
+**Cordon là một taint.** `kubectl cordon kind-worker` đặt `spec.unschedulable: true` trên node, và node controller thêm taint `node.kubernetes.io/unschedulable:NoSchedule`. `kubectl get nodes` hiển thị `SchedulingDisabled`. Pod đang chạy không bị ảnh hưởng. `kubectl uncordon kind-worker` gỡ taint này.
 
 ## Node dành riêng: taint kết hợp node affinity
 
@@ -188,24 +190,56 @@ Khi một Pod đang `Pending`, trước tiên hãy đọc event `FailedSchedulin
 
 <Lab title="Dành riêng một node cho một team và chạy Pod trên control plane">
 
-Dùng một cluster có các node `cp1`, `worker1` và `worker2`.
+Dùng cluster luyện tập với các node `kind-control-plane`, `kind-worker` và `kind-worker2`.
 
-1. Dành riêng `worker2` cho team `data`. Pod không có toleration không được schedule lên node này.
-2. Tạo một Pod tên `data-job` với image `busybox:1.36` và command `sleep 3600`. Pod phải chạy trên `worker2` và không chạy trên node nào khác.
+1. Dành riêng `kind-worker2` cho team `data`. Pod không có toleration không được schedule lên node này.
+2. Tạo một Pod tên `data-job` với image `busybox:1.36` và command `sleep 3600`. Pod phải chạy trên `kind-worker2` và không chạy trên node nào khác.
 3. Tạo một Pod tên `web` với image `nginx:1.29`, không có toleration. Kiểm tra Pod chạy ở đâu.
-4. Tạo một Pod tên `cp-tool` với image `busybox:1.36` và command `sleep 3600`, chạy trên `cp1`.
+4. Tạo một Pod tên `cp-tool` với image `busybox:1.36` và command `sleep 3600`, chạy trên `kind-control-plane`.
+5. Apply manifest dưới đây. Pod của Deployment `report` phải chạy trên `kind-worker2`, nhưng nó ở mãi trạng thái `Pending`. Tìm mọi nguyên nhân rồi sửa Deployment. Container cần `100m` CPU. Không được thay đổi node nào.
+
+```yaml title="report.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report
+  template:
+    metadata:
+      labels:
+        app: report
+    spec:
+      nodeSelector:
+        team: data
+      tolerations:
+        - key: team
+          operator: Equal
+          value: date
+          effect: NoSchedule
+      containers:
+        - name: report
+          image: busybox:1.36
+          command: ["sleep", "3600"]
+          resources:
+            requests:
+              cpu: "100"
+```
 
 <Solution>
 
 Đặt taint và gắn label cho node:
 
 ```bash
-kubectl taint nodes worker2 team=data:NoSchedule
-kubectl label node worker2 team=data
-kubectl describe node worker2 | grep -A3 Taints
+kubectl taint nodes kind-worker2 team=data:NoSchedule
+kubectl label node kind-worker2 team=data
+kubectl describe node kind-worker2 | grep -A3 Taints
 ```
 
-Pod `data-job` cần toleration để được phép vào `worker2` và cần `nodeSelector` để không chạy trên node khác:
+Pod `data-job` cần toleration để được phép vào `kind-worker2` và cần `nodeSelector` để không chạy trên node khác:
 
 ```yaml title="data-job.yaml"
 apiVersion: v1
@@ -232,12 +266,12 @@ kubectl run web --image=nginx:1.29
 kubectl get pods -o wide
 ```
 
-`data-job` chạy trên `worker2`. `web` chạy trên `worker1`, vì `worker2` và `cp1` đều có taint mà `web` không tolerate.
+`data-job` chạy trên `kind-worker2`. `web` chạy trên `kind-worker`, vì `kind-worker2` và `kind-control-plane` đều có taint mà `web` không tolerate.
 
 Kiểm tra taint của control plane node rồi tạo Pod thứ ba:
 
 ```bash
-kubectl describe node cp1 | grep -A3 Taints
+kubectl describe node kind-control-plane | grep -A3 Taints
 ```
 
 ```yaml title="cp-tool.yaml"
@@ -263,14 +297,51 @@ kubectl apply -f cp-tool.yaml
 kubectl get pod cp-tool -o wide
 ```
 
-Cột `NODE` hiển thị `cp1`. Trên cluster dựng bằng kubeadm, label `node-role.kubernetes.io/control-plane` có value rỗng, nên `nodeSelector` dùng chuỗi rỗng.
+Cột `NODE` hiển thị `kind-control-plane`. Trên cluster dựng bằng kubeadm, label `node-role.kubernetes.io/control-plane` có value rỗng, nên `nodeSelector` dùng chuỗi rỗng.
+
+Với task cuối, hãy tạo Deployment. Đọc event của Pod và taint của node:
+
+```bash
+kubectl apply -f report.yaml
+kubectl get pods -l app=report
+kubectl describe pod -l app=report | grep -A5 Events
+kubectl describe node kind-worker2 | grep -A3 Taints
+```
+
+```text
+Warning  FailedScheduling  2s  default-scheduler  0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 2 node(s) had untolerated taint(s). preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Một node không khớp `nodeSelector`, và hai node có taint mà Pod không tolerate. `kind-worker2` có đúng label, vậy toleration phải bị sai. Value của toleration là `date`, còn value của taint là `data`. Sửa value này dưới `spec.template.spec` rồi đọc lại các event:
+
+```bash
+kubectl edit deployment report
+kubectl get pods -l app=report
+kubectl get events --field-selector reason=FailedScheduling | grep report
+```
+
+```text
+2s          Warning   FailedScheduling   pod/report-85df7c9f45-l9wbx   0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+4s          Warning   FailedScheduling   pod/report-d8bcb7c7c-5b5dm    0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 2 node(s) had untolerated taint(s). preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Pod cũ còn ở lại cho tới khi Pod mới ready, nên bạn thấy hai event. Với Pod mới, chỉ còn taint của control plane node chặn nó. Giờ message nêu vấn đề tiếp theo của `kind-worker2`: `Insufficient cpu`. Request là `100`, tức là 100 CPU. Đổi thành `100m`:
+
+```bash
+kubectl edit deployment report
+kubectl rollout status deployment report
+kubectl get pods -l app=report -o wide
+```
+
+Pod chạy trên `kind-worker2`.
 
 Dọn dẹp:
 
 ```bash
 kubectl delete pod data-job web cp-tool
-kubectl taint nodes worker2 team=data:NoSchedule-
-kubectl label node worker2 team-
+kubectl delete deployment report
+kubectl taint nodes kind-worker2 team=data:NoSchedule-
+kubectl label node kind-worker2 team-
 ```
 
 </Solution>

@@ -70,16 +70,26 @@ kubectl create deployment web --image=nginx:1.29 --replicas=3 --port=80
 kubectl get deployments,replicasets,pods -l app=web
 ```
 
-`kubectl create deployment` đặt label `app=web` cho Deployment và các Pod của nó, và đặt tên container theo image: `nginx`. Thêm `--dry-run=client -o yaml` để nhận manifest thay vì tạo object.
+`kubectl create deployment` đặt label `app=web` cho Deployment và các Pod của nó, và đặt tên container theo image: `nginx`. Thêm `--dry-run=client -o yaml` để nhận manifest thay vì tạo object. Khi các Pod đã ready, output tương tự như sau:
 
 ```text
 NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/web   3/3     3            3           30s
+deployment.apps/web   3/3     3            3           13s
+
+NAME                            DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-c5748c689   3         3         3       13s
+
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-c5748c689-2b4p6   1/1     Running   0          12s
+pod/web-c5748c689-ckvlt   1/1     Running   0          12s
+pod/web-c5748c689-cs5q8   1/1     Running   0          13s
 ```
 
 - `READY`: số Pod ready trên số Pod mong muốn.
 - `UP-TO-DATE`: số Pod đã dùng Pod template hiện tại.
 - `AVAILABLE`: số Pod đã ready trong ít nhất `minReadySeconds`.
+
+Sau lần cập nhật đầu tiên, lệnh này hiện hai ReplicaSet. ReplicaSet cũ có `DESIRED` bằng 0.
 
 Đổi số replica:
 
@@ -87,7 +97,9 @@ deployment.apps/web   3/3     3            3           30s
 kubectl scale deployment web --replicas=5
 ```
 
-Scale chỉ đổi kích thước của ReplicaSet hiện tại. Thao tác này không khởi động rollout và không tạo revision. Nếu sau đó bạn chạy `kubectl apply` với manifest ghi `replicas: 3`, Deployment quay về 3. Khi HorizontalPodAutoscaler điều khiển Deployment, hãy bỏ `replicas` khỏi manifest. Xem bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+Scale chỉ đổi kích thước của ReplicaSet hiện tại. Thao tác này không khởi động rollout và không tạo revision. Nếu sau đó bạn chạy `kubectl apply` với manifest ghi `replicas: 3`, Deployment quay về 3.
+
+HorizontalPodAutoscaler là object tự đổi `replicas` theo tải. Khi object này điều khiển Deployment, hãy bỏ `replicas` khỏi manifest. Xem bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
 
 ## Rolling update
 
@@ -141,7 +153,7 @@ Hai field quyết định tốc độ và mức an toàn của việc cập nh�
 Giá trị của cả hai là một số hoặc một tỷ lệ phần trăm của `replicas`. Hai field không được cùng bằng 0.
 
 - Với 4 replica và giá trị mặc định, cả hai đều bằng 1. Trong lúc cập nhật, luôn có ít nhất 3 Pod available và tối đa 5 Pod chạy.
-- Với 3 replica và giá trị mặc định, `maxSurge` là 1 và `maxUnavailable` là 0. Trong lúc cập nhật, luôn có 3 Pod available và tối đa 4 Pod chạy.
+- Với 3 replica và giá trị mặc định, 25% của 3 là 0,75. `maxSurge` được làm tròn lên thành 1, `maxUnavailable` được làm tròn xuống thành 0. Trong lúc cập nhật, luôn có 3 Pod available và tối đa 4 Pod chạy.
 - `maxSurge: 1` cùng `maxUnavailable: 0` không bao giờ làm giảm năng lực phục vụ. Cách này cần có đủ chỗ cho thêm một Pod.
 
 Các con số này không tính những Pod đang dừng. Trước khi chúng dừng hẳn, bạn có thể thấy nhiều Pod hơn `replicas` cộng `maxSurge`.
@@ -213,7 +225,7 @@ kubectl rollout restart deployment/web
 
 Rollout dừng lại khi các Pod mới không ready, ví dụ vì sai tag image, readiness probe thất bại hoặc vướng ResourceQuota. Các Pod cũ vẫn chạy trong giới hạn của `maxUnavailable`, nên ứng dụng thường vẫn hoạt động.
 
-Sau `progressDeadlineSeconds` không có tiến triển, Deployment nhận condition `Progressing` với status `False` và reason `ProgressDeadlineExceeded`. Khi đó `kubectl rollout status` kết thúc với lỗi. Kubernetes **không** tự rollback. Bạn là người quyết định: sửa template, hoặc chạy `kubectl rollout undo`.
+Sau `progressDeadlineSeconds` không có tiến triển, Deployment nhận condition `Progressing` với status `False` và reason `ProgressDeadlineExceeded`. Khi đó `kubectl rollout status` kết thúc với lỗi. Nếu không muốn chờ lâu như vậy, hãy thêm `--timeout=30s` vào lệnh này. Kubernetes **không** tự rollback. Bạn là người quyết định: sửa template, hoặc chạy `kubectl rollout undo`.
 
 ```bash
 kubectl describe deployment web
@@ -249,6 +261,18 @@ spec:
 
 Với `Recreate`, Deployment dừng mọi Pod cũ trước rồi mới tạo Pod mới. Ứng dụng ngừng hoạt động giữa hai bước này. Dùng nó khi hai phiên bản không bao giờ được chạy cùng lúc, ví dụ khi cả hai ghi vào cùng một dữ liệu theo những cách không tương thích với nhau. Bài [Deployment Strategy](/learn/kubernetes/workloads/deployment-strategies) so sánh nó với rolling update, blue/green và canary.
 
+Một Deployment có sẵn với strategy mặc định luôn chứa block `rollingUpdate`, vì API server tự điền các giá trị mặc định. Nếu bạn chỉ đổi `type`, API server từ chối thay đổi:
+
+```text
+The Deployment "web" is invalid: spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate'
+```
+
+Trong `kubectl edit`, hãy đổi `type` thành `Recreate` và xóa cả block `rollingUpdate`. Lệnh sau làm cả hai việc. Trong patch, giá trị `null` xóa một field:
+
+```bash
+kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
 <Callout type="exam">
 Bạn sẽ làm nhanh các task về rollout khi thuộc năm lệnh: `kubectl set image`, `kubectl rollout status`, `kubectl rollout history`, `kubectl rollout undo --to-revision=N` và `kubectl scale`. Với `set image`, bạn cần tên container. Lấy nó bằng `kubectl get deployment web -o jsonpath='{.spec.template.spec.containers[*].name}'`. Sau khi rollback, hãy kiểm tra image trong Deployment trước khi làm tiếp.
 </Callout>
@@ -267,6 +291,7 @@ Làm việc trong namespace `demo`.
 2. Cập nhật image lên `nginx:1.30`. Ghi change cause là `update to nginx 1.30`.
 3. Cập nhật image lên `nginx:1.300`, image không tồn tại, với change cause `update to nginx 1.300`. Tìm xem còn bao nhiêu Pod đang phục vụ traffic.
 4. Rollback về revision chạy `nginx:1.29`. Kiểm tra cả 4 Pod đều chạy image này.
+5. Từ giờ, hai phiên bản của `web` không bao giờ được chạy cùng lúc. Hãy sửa Deployment đang có, rồi cập nhật image lên `nginx:1.30` một lần nữa.
 
 <Solution>
 
@@ -321,26 +346,26 @@ Cập nhật image:
 
 ```bash
 kubectl set image deployment/web nginx=nginx:1.30 -n demo
-kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.30" --overwrite
+kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.30"
 kubectl rollout status deployment/web -n demo
 ```
 
-Cập nhật sang image hỏng. Đặt timeout cho `rollout status`, vì rollout này không bao giờ xong:
+Cập nhật sang image hỏng. Rollout này không bao giờ xong, vì vậy hãy đặt timeout cho `rollout status`:
 
 ```bash
 kubectl set image deployment/web nginx=nginx:1.300 -n demo
-kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.300" --overwrite
+kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.300"
 kubectl rollout status deployment/web -n demo --timeout=30s
 kubectl get pods -n demo -l app=web
 ```
 
 ```text
-NAME                   READY   STATUS             RESTARTS   AGE
-web-6b7f8d9c5d-2xkqp   1/1     Running            0          3m
-web-6b7f8d9c5d-8ltzn   1/1     Running            0          3m
-web-6b7f8d9c5d-hw5vd   1/1     Running            0          3m
-web-6b7f8d9c5d-rj7mc   1/1     Running            0          3m
-web-85c4bd9f67-5p9ws   0/1     ImagePullBackOff   0          40s
+NAME                   READY   STATUS         RESTARTS   AGE
+web-5f6bdcdb7f-bf5h4   1/1     Running        0          32s
+web-5f6bdcdb7f-gr92j   1/1     Running        0          31s
+web-5f6bdcdb7f-h5pzx   1/1     Running        0          32s
+web-5f6bdcdb7f-lm4s2   1/1     Running        0          32s
+web-65744d4f9-q28nl    0/1     ErrImagePull   0          31s
 ```
 
 Bốn Pod chạy `nginx:1.30` vẫn phục vụ traffic. Với `maxUnavailable: 0`, Deployment không loại bỏ Pod cũ trước khi có Pod mới ready, mà Pod mới duy nhất lại không bao giờ ready.
@@ -373,6 +398,25 @@ kubectl get pods -n demo -l app=web -o custom-columns='NAME:.metadata.name,IMAGE
 
 Deployment hiện `nginx:1.29`, và 4 Pod chạy image này. Nếu danh sách còn Pod chạy `nginx:1.30`, các Pod đó đang dừng và biến mất sau vài giây. Trong lịch sử, revision 1 giờ đã trở thành revision 4.
 
+Đổi strategy, xóa block `rollingUpdate` rồi cập nhật image:
+
+```bash
+kubectl patch deployment web -n demo -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/web nginx=nginx:1.30 -n demo
+kubectl get pods -n demo -l app=web
+kubectl rollout status deployment/web -n demo
+```
+
+```text
+NAME                  READY   STATUS        RESTARTS   AGE
+web-c5748c689-6dg4l   1/1     Terminating   0          7s
+web-c5748c689-rvz4d   1/1     Terminating   0          6s
+web-c5748c689-t4d56   1/1     Terminating   0          7s
+web-c5748c689-z66kz   1/1     Terminating   0          6s
+```
+
+Mọi Pod cũ dừng cùng lúc. Sau đó Deployment mới tạo các Pod mới.
+
 Dọn dẹp. Lệnh thứ hai xóa Deployment ví dụ của bài này trong namespace `default`:
 
 ```bash
@@ -388,6 +432,6 @@ kubectl delete deployment web --ignore-not-found
 
 - Deployment sở hữu ReplicaSet, còn ReplicaSet giữ cho đúng số Pod mong muốn luôn chạy. Bạn sửa Deployment, không bao giờ sửa ReplicaSet của nó.
 - Chỉ việc đổi Pod template mới khởi động rollout và tạo revision. Scale thì không.
-- `maxSurge` và `maxUnavailable` (cả hai mặc định 25%) điều khiển rolling update. `Recreate` dừng mọi Pod cũ trước và gây downtime.
+- `maxSurge` và `maxUnavailable` (cả hai mặc định 25%) điều khiển rolling update. `Recreate` dừng mọi Pod cũ trước và gây downtime. Để đổi một Deployment đang có sang `Recreate`, hãy xóa cả block `rollingUpdate`.
 - `kubectl rollout status`, `history`, `undo`, `pause`, `resume` và `restart` quản lý rollout. Lịch sử nằm trong các ReplicaSet cũ, với số lượng do `revisionHistoryLimit` giới hạn.
 - Rollout bị kẹt được báo sau `progressDeadlineSeconds`, nhưng Kubernetes không tự rollback.

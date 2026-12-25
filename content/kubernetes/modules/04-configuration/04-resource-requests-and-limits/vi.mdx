@@ -77,7 +77,9 @@ kubectl wait --for=condition=Ready pod/web --timeout=120s
     Restart Count:  4
 ```
 
-`OOMKilled` kèm exit code 137 nghĩa là limit quá thấp so với ứng dụng, hoặc ứng dụng bị memory leak. Hãy so limit với mức dùng thực tế lấy từ `kubectl top pod`, xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+`OOMKilled` nghĩa là limit quá thấp so với ứng dụng, hoặc ứng dụng bị memory leak. Hãy đọc `Reason`, đừng chỉ đọc exit code. 137 chỉ cho biết process nhận signal `KILL`. Một container bị dừng vì liveness probe thất bại cũng có thể kết thúc với 137, nhưng khi đó reason là `Error`.
+
+Hãy so limit với mức dùng thực tế lấy từ `kubectl top pod`, xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
 
 ## QoS class
 
@@ -93,7 +95,13 @@ Kubernetes gán cho mỗi Pod một Quality of Service (QoS) class khi Pod đư�
 kubectl get pod web -o jsonpath='{.status.qosClass}'
 ```
 
-Khi node sắp hết memory hoặc đĩa, kubelet evict Pod để bảo vệ node. Kubelet bắt đầu từ những Pod dùng nhiều hơn request, và xếp hạng chúng theo Pod priority và theo mức vượt request. Pod `BestEffort` không có request nên lúc nào cũng vượt. Pod `Guaranteed`, cùng với những Pod `Burstable` dùng dưới mức request, bị evict sau cùng. Khi mọi Pod có cùng priority, thứ tự thường gặp là `BestEffort`, rồi `Burstable`, rồi `Guaranteed`. Kubelet không dùng QoS class để quyết định, nên một Pod `Burstable` có priority thấp và dùng vượt request có thể bị evict trước một Pod `BestEffort` có priority cao hơn.
+Khi node sắp hết memory hoặc đĩa, kubelet evict Pod để bảo vệ node. Nó xếp hạng các Pod theo thứ tự sau:
+
+1. Pod dùng nhiều hơn request đi trước. Pod `BestEffort` không có request nên luôn thuộc nhóm này.
+2. Trong nhóm đó, Pod có priority thấp hơn đi trước. [Priority](/learn/kubernetes/scheduling/topology-priority-and-preemption) là một con số cho biết Pod quan trọng tới mức nào.
+3. Khi priority bằng nhau, Pod vượt request nhiều nhất đi trước.
+
+Pod `Guaranteed`, cùng với những Pod `Burstable` dùng dưới mức request, bị evict sau cùng. Kubelet không đọc QoS class khi quyết định. Class chỉ cho bạn một dự đoán: khi mọi Pod có cùng priority, thứ tự thường gặp là `BestEffort`, `Burstable`, `Guaranteed`.
 
 ## Vì sao Pod cứ Pending
 
@@ -106,10 +114,10 @@ Events:
   Warning  FailedScheduling  12s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
 ```
 
-`Insufficient cpu` nghĩa là CPU request của Pod lớn hơn phần allocatable còn trống trên các node này. Các node có thể gần như đang rảnh, vì scheduler chỉ tính request. Hãy kiểm tra lượng tài nguyên đã bị giữ chỗ trên một node. Thay `worker1` bằng tên một node của bạn:
+`Insufficient cpu` nghĩa là CPU request của Pod lớn hơn phần allocatable còn trống trên các node này. Các node có thể gần như đang rảnh, vì scheduler chỉ tính request. Hãy kiểm tra lượng tài nguyên đã bị giữ chỗ trên một node. Thay `kind-worker` nếu node của bạn có tên khác:
 
 ```bash
-kubectl describe node worker1
+kubectl describe node kind-worker
 ```
 
 ```text
@@ -140,6 +148,18 @@ kubectl rollout status deployment api
 ```
 
 Thêm `-c <container>` nếu chỉ muốn sửa một container.
+
+### Chia tài nguyên của một node cho nhiều replica
+
+Đề bài có thể yêu cầu mọi replica của một Deployment chạy trên cùng một node, với request bằng nhau, và vẫn còn một phần dự phòng. Bạn tính request từ tài nguyên của node. Ví dụ này có 3 replica và một node có allocatable là `2` CPU và `4005968Ki` memory:
+
+1. Scale Deployment về 0. Khi đó các Pod của chính nó không bị tính trong `Allocated resources` của node.
+2. Trừ đi request của các Pod khác. Ở đây chúng có `250m` CPU và `140Mi` memory. CPU: `2000m - 250m = 1750m`. Memory: `4005968Ki / 1024` là khoảng `3912Mi`, vậy còn trống `3772Mi`.
+3. Giữ lại 10% của phần này để dự phòng. Còn `1575m` CPU và `3394Mi` memory.
+4. Chia cho số replica rồi làm tròn xuống. Mỗi Pod nhận `500m` CPU và `1100Mi` memory. Nếu Pod có nhiều container, chia tiếp con số này cho các container.
+5. Đổi request bằng `kubectl set resources` rồi scale Deployment trở lại 3.
+
+Scale về 0 còn một lý do nữa: rolling update cần chỗ cho thêm một Pod, mà node đầy thì không còn chỗ. Ứng dụng ngừng hoạt động trong lúc này, nên chỉ làm như vậy khi đề bài cho phép.
 
 ### In-place Pod resize
 
@@ -205,7 +225,7 @@ metadata:
   name: api
   namespace: demo
 spec:
-  replicas: 2
+  replicas: 3
   selector:
     matchLabels:
       app: api
@@ -214,6 +234,8 @@ spec:
       labels:
         app: api
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
       containers:
       - name: api
         image: nginx:1.28
@@ -244,11 +266,13 @@ spec:
 kubectl apply -f lab.yaml
 ```
 
+Vì có `nodeSelector`, Deployment `api` chỉ chạy trên node `kind-worker`. Nếu node của bạn có tên khác, hãy đổi giá trị này.
+
 Image `polinux/stress` cũng được dùng trong tài liệu Kubernetes. Image này chỉ có bản amd64. Nếu node của bạn dùng arm64, ví dụ cluster local trên máy Mac dùng Apple silicon, hãy sửa container `cache`: dùng image `busybox:1.37`, command `["sh", "-c", "dd if=/dev/zero bs=250M count=1 | sleep 3600"]` và bỏ `args`.
 
 Nhiệm vụ:
 
-1. Các Pod của Deployment `api` không start được. Tìm lý do. Sửa Deployment để container request 100m CPU và 64Mi memory, limit là 200m CPU và 128Mi memory. Cả hai replica phải ở trạng thái `Running`.
+1. Các Pod của Deployment `api` không start được. Tìm lý do. Cả 3 replica phải chạy trên node `kind-worker`. Chia đều CPU và memory còn trống của node này cho chúng, và giữ lại khoảng 10% để dự phòng. Không đặt limit.
 2. Pod `cache` restart liên tục. Tìm lý do. Ứng dụng cần 250 MB memory. Làm cho Pod chạy mà không restart nữa, với memory request và memory limit đều là 300Mi.
 3. Cuối cùng mỗi Pod thuộc QoS class nào?
 
@@ -261,12 +285,48 @@ kubectl -n demo get pods
 kubectl -n demo describe pod -l app=api --show-events=true
 ```
 
-Các Pod đang `Pending` và event ghi `Insufficient cpu`. Container request `cpu: "100"`, tức 100 core chứ không phải 100m. Không node nào có nhiều CPU như vậy. Sửa Deployment:
+Lệnh thứ hai tìm thấy ba Pod nên cần `--show-events=true`. Nếu thiếu flag này, `kubectl describe` ẩn phần event khi tìm thấy nhiều object.
+
+Các Pod đang `Pending` và event ghi `Insufficient cpu`. Container request `cpu: "100"`, tức 100 core chứ không phải 100m. Không node nào có nhiều CPU như vậy. Scale về 0 rồi đọc các con số của node:
 
 ```bash
-kubectl -n demo set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
-kubectl -n demo rollout status deployment api
+kubectl -n demo scale deployment api --replicas=0
+kubectl describe node kind-worker
 ```
+
+```text
+Allocatable:
+  cpu:                4
+  memory:             16366480Ki
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests    Limits
+  --------           --------    ------
+  cpu                200m (5%)   200m (5%)
+  memory             114Mi (0%)  128Mi (0%)
+```
+
+Các Pod khác trên node này là network plugin và một Pod ví dụ của bài. Phép tính:
+
+| | CPU | Memory |
+| --- | --- | --- |
+| Allocatable | `4000m` | `16366480Ki / 1024 = 15982Mi` |
+| Request của các Pod khác | `200m` | `114Mi` |
+| Còn trống | `3800m` | `15868Mi` |
+| Còn trống, sau khi trừ 10% dự phòng | `3420m` | `14281Mi` |
+| Chia cho 3 replica | `1140m` | `4760Mi` |
+
+Làm tròn xuống, đặt request rồi scale trở lại 3:
+
+```bash
+kubectl -n demo set resources deployment api --requests=cpu=1000m,memory=4700Mi
+kubectl -n demo scale deployment api --replicas=3
+kubectl -n demo rollout status deployment api
+kubectl -n demo get pods -l app=api -o wide
+```
+
+Cả ba Pod đều `Running` trên `kind-worker`. Node của bạn có các con số khác, nên request của bạn cũng khác.
 
 **Nhiệm vụ 2.** Kiểm tra state của container:
 
@@ -293,7 +353,7 @@ Pod ở trạng thái `Running` và restart count vẫn là 0.
 kubectl -n demo get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
 ```
 
-Tất cả các Pod đều là `Burstable`. Các Pod `api` có request thấp hơn limit. Pod `cache` có memory request bằng limit, nhưng không có request và limit cho CPU nên không phải `Guaranteed`.
+Tất cả các Pod đều là `Burstable`. Các Pod `api` có request và không có limit. Pod `cache` có memory request bằng limit, nhưng không có request và limit cho CPU nên không phải `Guaranteed`.
 
 Dọn dẹp. Hai lệnh cuối xóa các ví dụ của bài này trong namespace `default`:
 
@@ -311,6 +371,7 @@ kubectl delete deployment api --ignore-not-found
 
 - Request dùng cho scheduling: tổng request trên một node không được lớn hơn tài nguyên allocatable của node. Limit được áp dụng ngay trên node.
 - Vượt CPU limit thì container bị throttle. Vượt memory limit thì container bị `OOMKilled` (exit code 137).
-- QoS class (`Guaranteed`, `Burstable`, `BestEffort`) được suy ra từ request và limit. Nó cho bạn biết khi node thiếu tài nguyên thì kubelet evict Pod nào trước.
+- QoS class (`Guaranteed`, `Burstable`, `BestEffort`) được suy ra từ request và limit. Khi node thiếu memory, kubelet xét mức dùng vượt request và priority, không xét class. Class chỉ giúp bạn dự đoán thứ tự.
 - `Pending` kèm `Insufficient cpu` hoặc `Insufficient memory` liên quan tới request chứ không liên quan tới mức dùng thực tế. Hãy xem `Allocated resources` trong `kubectl describe node`.
+- Để chia đều một node cho các replica: lấy allocatable trừ request của các Pod khác, trừ phần dự phòng, rồi chia cho số replica.
 - Sửa một workload bằng `kubectl set resources`. Một Pod đang chạy có thể được resize tại chỗ qua subresource `resize`.

@@ -52,7 +52,9 @@ cmd-demo
 /root
 ```
 
-Cả hai field đều là list các chuỗi. Mỗi phần tử là một argument. `command: ["sleep 3600"]` là sai, vì runtime sẽ đi tìm một chương trình có tên `sleep 3600`. Hãy viết `command: ["sleep", "3600"]`. Bạn cũng có thể viết list theo kiểu block, mỗi dòng một `- item`.
+`kubectl wait --for=jsonpath=...` chờ tới khi một field của object có đúng giá trị bạn ghi. Ở đây field `status.phase` chuyển sang `Succeeded` khi lệnh chạy xong.
+
+`command` và `args` đều là list các chuỗi. Mỗi phần tử là một argument. `command: ["sleep 3600"]` là sai, vì runtime sẽ đi tìm một chương trình có tên `sleep 3600`. Hãy viết `command: ["sleep", "3600"]`. Bạn cũng có thể viết list theo kiểu block, mỗi dòng một `- item`.
 
 Bạn không đổi được `command` và `args` sau khi Pod đã được tạo.
 
@@ -163,6 +165,8 @@ Các quy tắc:
 
 ## Downward API
 
+Curriculum CKA không nêu phần này. Nếu bạn chỉ thi CKA, bạn có thể đọc sau.
+
 Đôi khi container cần biết thông tin về chính nó: tên Pod để ghi log, tên node, memory limit của nó. **Downward API** đưa các giá trị này cho container mà không cần gọi API server. Nó có hai dạng: environment variable và file trong volume `downwardAPI`.
 
 `fieldRef` đọc một field của Pod:
@@ -182,6 +186,58 @@ Các quy tắc:
 - Nếu container không có CPU limit hoặc memory limit, kubelet trả về lượng allocatable của node.
 
 Request và limit là chủ đề của bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+Pod sau dùng cả hai loại tham chiếu làm variable, cùng một volume có một file:
+
+```yaml title="downward-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: downward-demo
+  labels:
+    app: demo
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c", "echo ip=$POD_IP cpu=$CPU_REQUEST; cat /etc/info/app; echo; sleep 3600"]
+    resources:
+      requests:
+        cpu: 100m
+    env:
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
+    - name: CPU_REQUEST
+      valueFrom:
+        resourceFieldRef:
+          resource: requests.cpu
+          divisor: 1m
+    volumeMounts:
+    - name: info
+      mountPath: /etc/info
+  volumes:
+  - name: info
+    downwardAPI:
+      items:
+      - path: app
+        fieldRef:
+          fieldPath: metadata.labels['app']
+```
+
+```bash
+kubectl apply -f downward-demo.yaml
+kubectl wait --for=condition=Ready pod/downward-demo --timeout=120s
+kubectl logs downward-demo
+```
+
+```text
+ip=10.244.1.7 cpu=100
+demo
+```
+
+Dưới `valueFrom`, một variable có `fieldRef` hoặc `resourceFieldRef`. Trong volume, mỗi item tạo một file: `path` là tên file, còn `fieldRef` cho biết nội dung.
 
 File trong volume `downwardAPI` được cập nhật khi giá trị gốc thay đổi, ví dụ khi bạn thêm label cho Pod. Environment variable giữ giá trị từ lúc container start.
 
@@ -222,7 +278,99 @@ Hãy sinh Pod bằng `kubectl run NAME --image=IMAGE --dry-run=client -o yaml --
 
 ## Thực hành
 
+<Lab title="Sửa command của một Deployment có sẵn">
+
+Tạo trạng thái ban đầu:
+
+```yaml title="worker.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+      - name: worker
+        image: busybox:1.36
+        command: ["while true; do echo $GREETING; sleep 5; done"]
+```
+
+```bash
+kubectl apply -f worker.yaml
+```
+
+Pod của Deployment `worker` không chạy.
+
+1. Tìm lý do.
+2. Sửa Deployment để container chạy được vòng lặp.
+3. Container phải in `hello` mỗi 5 giây. Đặt variable cho việc này mà không dùng editor.
+
+<Solution>
+
+Xem Pod và event của nó:
+
+```bash
+kubectl get pods -l app=worker
+kubectl describe pod -l app=worker
+```
+
+```text
+NAME                      READY   STATUS              RESTARTS     AGE
+worker-66f7679668-tjqcw   0/1     RunContainerError   2 (3s ago)   15s
+...
+exec: "while true; do echo $GREETING; sleep 5; done": executable file not found in $PATH
+```
+
+Cả đoạn script là một phần tử của `command`, nên runtime đi tìm một chương trình mang tên đó. Đoạn script còn cần một shell cho `while` và `$GREETING`. Đặt variable rồi mở Deployment:
+
+```bash
+kubectl set env deployment/worker GREETING=hello
+```
+
+```bash
+kubectl edit deployment worker
+```
+
+```yaml
+command: ["sh", "-c", "while true; do echo $GREETING; sleep 5; done"]
+```
+
+Trong editor, list được viết theo kiểu block, mỗi dòng một `- item`. Hãy thay cả list bằng dòng ở trên, hoặc viết ba phần tử theo kiểu block. Sau đó kiểm tra kết quả:
+
+```bash
+kubectl rollout status deployment/worker
+kubectl logs deployment/worker
+```
+
+```text
+hello
+```
+
+Dọn dẹp. Các lệnh từ lệnh thứ hai xóa những ví dụ của bài này:
+
+```bash
+kubectl delete deployment worker
+kubectl delete pod cmd-demo env-demo args-demo command-demo shell-demo downward-demo --ignore-not-found
+kubectl delete deployment web --ignore-not-found
+kubectl delete configmap web-config --ignore-not-found
+kubectl delete secret db-cred --ignore-not-found
+```
+
+</Solution>
+
+</Lab>
+
 <Lab title="Một Pod in ra tên, node và limit của chính nó">
+
+Lab này dùng Downward API. Nếu bạn chỉ thi CKA và chưa đọc phần đó, bạn có thể để lab này lại sau.
 
 Tạo Pod `whoami` trong namespace `default`:
 
@@ -300,10 +448,10 @@ kubectl logs whoami
 ```
 
 ```text
-pod=whoami node=worker1 cpu=250m mem=64Mi
+pod=whoami node=kind-worker cpu=250m mem=64Mi
 ```
 
-Tên node trên cluster của bạn sẽ khác. Kiểm tra file chứa label:
+Tên node trên cluster của bạn có thể khác. Kiểm tra file chứa label:
 
 ```bash
 kubectl exec whoami -- cat /etc/podinfo/labels
@@ -326,14 +474,10 @@ Chờ khoảng một phút rồi đọc lại file. File có label mới, còn m
 kubectl exec whoami -- cat /etc/podinfo/labels
 ```
 
-Dọn dẹp. Các lệnh còn lại xóa những ví dụ của bài này:
+Dọn dẹp:
 
 ```bash
 kubectl delete pod whoami
-kubectl delete pod cmd-demo env-demo args-demo command-demo shell-demo --ignore-not-found
-kubectl delete deployment web
-kubectl delete configmap web-config
-kubectl delete secret db-cred
 ```
 
 </Solution>
