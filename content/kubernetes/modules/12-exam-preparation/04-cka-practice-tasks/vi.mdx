@@ -1,0 +1,851 @@
+---
+title: Bài tập luyện thi CKA
+description: Mười hai task theo kiểu đề thi CKA, phủ cả năm domain, mỗi task có tiêu chí chấm rõ ràng và lời giải đầy đủ kèm lệnh kiểm tra.
+---
+
+Mười hai task này đi theo đúng format của kỳ thi CKA: một host, một namespace, một mục tiêu và một kết quả mà người chấm kiểm tra được. Các task phủ cả năm domain theo đúng tỷ trọng, vì vậy troubleshooting có nhiều task nhất. Đây là bài luyện tập tự soạn, không phải câu hỏi thi thật.
+
+## Cách dùng bộ task
+
+- Bấm giờ 6 đến 8 phút cho mỗi task. Mười hai task mất khoảng 90 phút, gần với nhịp độ của kỳ thi thật.
+- Đọc hết task trước khi làm. Ghi lại host, namespace, mọi tên object và mọi đường dẫn file.
+- Tự giải trước khi mở lời giải. Chỉ dùng những trang mà kỳ thi cho phép: kubernetes.io/docs, kubernetes.io/blog, helm.sh/docs và gateway-api.sigs.k8s.io.
+- Kiểm tra kết quả bằng lệnh, sau đó mới mở lời giải để so sánh. Nếu hết giờ, đánh dấu task đó và làm lại vào hôm sau.
+- Task 9 đến 11 cần một cluster bị hỏng. Cuối mỗi lời giải có khối "Làm hỏng để luyện tập". Hãy nhờ người khác chạy khối đó trên lab của bạn, hoặc tự chạy rồi đợi một ngày mới giải.
+
+Bài [Hướng dẫn thi CKA](/learn/kubernetes/exam-preparation/cka-exam-guide) giải thích các quy định của kỳ thi. Các lệnh giúp tiết kiệm thời gian nằm trong bài [Kỹ thuật thao tác nhanh với kubectl](/learn/kubernetes/exam-preparation/kubectl-speed-techniques).
+
+## Cluster dùng cho bài lab
+
+Mọi task dùng chung một cluster dựng bằng kubeadm có ba node. Cluster bắt đầu ở Kubernetes v1.37 để bạn luyện upgrade ở Task 2. Bạn chạy `kubectl` và `helm` trên base host, và dùng `ssh` để vào node khi task nêu tên node đó.
+
+```mermaid Cluster dùng cho các task
+flowchart LR
+    base["Base host<br/>kubectl, helm"]
+    subgraph lab["Cluster cka-lab"]
+        cp1["cp1<br/>control plane, etcd<br/>192.168.56.10"]
+        w1["worker1<br/>192.168.56.11"]
+        w2["worker2<br/>192.168.56.12"]
+    end
+    base -->|"ssh cp1"| cp1
+    base -->|"ssh worker1"| w1
+    base -->|"ssh worker2"| w2
+    w1 -->|"API qua port 6443"| cp1
+    w2 -->|"API qua port 6443"| cp1
+```
+
+Bạn có thể dựng cluster này theo hai bài [Chuẩn bị node cho kubeadm](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) và [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). Các task dùng những namespace `ops`, `shop`, `ml`, `payments` và `infra`. Khi task cần một namespace chưa có, hãy tạo nó.
+
+<Callout type="exam">
+Mỗi task trong đề thi đều bắt đầu bằng tên host. Hãy chạy lệnh `ssh` mà task đưa ra, kiểm tra `kubectl config current-context` khi task chỉ định context, và `exit` về base host trước khi sang task tiếp theo. Kỳ thi không hỗ trợ SSH lồng nhau, nên bạn không thể nhảy thẳng từ `cp1` sang `worker1`.
+</Callout>
+
+## Cluster Architecture, Installation và Configuration
+
+<Lab title="Task 1: RBAC cho ServiceAccount của hệ thống CI">
+
+Host: base host. Namespace: `ops`.
+
+Một hệ thống CI deploy ứng dụng vào namespace `ops`. Hãy cấp cho nó quyền tối thiểu mà nó cần.
+
+- Tạo ServiceAccount `ci-bot` trong namespace `ops`.
+- Tạo Role `deploy-manager` trong `ops`. Role này cho phép `get`, `list`, `watch`, `create`, `update` và `patch` trên Deployment, `get` và `list` trên Pod, và `get` trên log của Pod.
+- Gắn Role cho `ci-bot` bằng RoleBinding `ci-bot-deploy`.
+
+Tiêu chí chấm: `ci-bot` tạo được Deployment trong `ops` và đọc được log của Pod ở đó. Nó không xóa được Deployment và không có quyền gì trong namespace `default`.
+
+<Solution>
+
+Role cần các verb khác nhau cho từng resource, nên viết manifest nhanh hơn chạy nhiều imperative command:
+
+```yaml title="deploy-manager.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deploy-manager
+  namespace: ops
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+```
+
+```bash
+kubectl create namespace ops --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n ops create serviceaccount ci-bot
+kubectl apply -f deploy-manager.yaml
+kubectl -n ops create rolebinding ci-bot-deploy --role=deploy-manager --serviceaccount=ops:ci-bot
+```
+
+Kiểm tra từng tiêu chí bằng `kubectl auth can-i`. Tên user của một ServiceAccount có dạng `system:serviceaccount:<namespace>:<name>`:
+
+```bash
+kubectl auth can-i create deployments -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i get pods --subresource=log -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i delete deployments -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i list pods -n default --as=system:serviceaccount:ops:ci-bot
+```
+
+Hai lệnh đầu phải in ra `yes`, hai lệnh sau phải in ra `no`. Xem bài [RBAC](/learn/kubernetes/security/rbac) để hiểu các field của rule.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 2: Upgrade control plane node và in lệnh join">
+
+Host: `cp1`. Cluster đang chạy v1.37 và dùng package repository `pkgs.k8s.io` trên Debian hoặc Ubuntu.
+
+- Upgrade các component của control plane, `kubelet` và `kubectl` trên `cp1` lên bản patch v1.38 mới nhất có trong repository.
+- Không upgrade `worker1` và `worker2`.
+- Khi xong, `cp1` phải ở trạng thái `Ready` và nhận Pod trở lại.
+- Ghi lệnh đầy đủ mà một worker node mới dùng để join cluster vào file `/opt/join-worker.txt` trên `cp1`.
+
+<Solution>
+
+Kết nối và chuyển sang root, để bạn không phải gõ `sudo` cho từng lệnh và từng lần ghi file:
+
+```bash
+ssh cp1
+sudo -i
+```
+
+Trỏ package repository sang v1.38 và tìm bản patch mới nhất:
+
+```bash
+sed -i 's#/v1.37/#/v1.38/#' /etc/apt/sources.list.d/kubernetes.list
+apt-get update
+apt-cache madison kubeadm
+```
+
+Upgrade kubeadm trước, rồi xem plan và apply. Thay `x` bằng bản patch mà `apt-cache madison` hiển thị:
+
+```bash
+# thay x bằng bản patch mới nhất
+apt-mark unhold kubeadm && \
+apt-get install -y kubeadm='1.38.x-*' && \
+apt-mark hold kubeadm
+kubeadm version
+kubeadm upgrade plan
+kubeadm upgrade apply v1.38.x
+```
+
+Drain node, upgrade kubelet và kubectl, restart kubelet rồi cho node nhận Pod trở lại:
+
+```bash
+kubectl drain cp1 --ignore-daemonsets
+apt-mark unhold kubelet kubectl && \
+apt-get install -y kubelet='1.38.x-*' kubectl='1.38.x-*' && \
+apt-mark hold kubelet kubectl
+systemctl daemon-reload
+systemctl restart kubelet
+kubectl uncordon cp1
+```
+
+Shell root trên control plane node của kubeadm có thể chưa có kubeconfig. Nếu `kubectl` báo lỗi, hãy chạy `export KUBECONFIG=/etc/kubernetes/admin.conf` trước.
+
+Tạo một bootstrap token mới và lưu lệnh join:
+
+```bash
+kubeadm token create --print-join-command > /opt/join-worker.txt
+cat /opt/join-worker.txt
+```
+
+Kiểm tra:
+
+```bash
+kubectl get nodes
+```
+
+`cp1` phải hiện `Ready` và version v1.38. Các worker vẫn hiện v1.37, và version skew policy cho phép mức chênh lệch này. Với node join vào làm control plane node bổ sung, trước hết hãy upload certificate bằng `kubeadm init phase upload-certs --upload-certs`, rồi truyền key in ra cho `kubeadm token create --print-join-command --certificate-key`. Certificate đã upload sẽ bị xóa sau hai giờ. Quy trình đầy đủ nằm trong bài [Upgrade cluster dựng bằng kubeadm](/learn/kubernetes/cluster-setup/cluster-upgrade) và [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 3: Backup và restore etcd">
+
+Host: `cp1`. etcd chạy dưới dạng static Pod do kubeadm tạo.
+
+- Lưu snapshot của etcd vào `/opt/backup/etcd-now.db`.
+- Một snapshot từ tuần trước nằm ở `/opt/backup/etcd-golden.db`. Restore snapshot đó vào data directory mới `/var/lib/etcd-restore` và cho etcd dùng thư mục này.
+
+Tiêu chí chấm: API server hoạt động sau khi restore, và Deployment `golden-check` trong namespace `default` xuất hiện trở lại. Deployment này chỉ có trong snapshot cũ.
+
+<Solution>
+
+Đọc endpoint và đường dẫn certificate từ manifest của etcd thay vì đoán:
+
+```bash
+ssh cp1
+sudo -i
+grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file)=' /etc/kubernetes/manifests/etcd.yaml
+```
+
+Lưu snapshot rồi kiểm tra nó:
+
+```bash
+mkdir -p /opt/backup
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /opt/backup/etcd-now.db
+etcdutl --write-out=table snapshot status /opt/backup/etcd-now.db
+```
+
+Dừng API server trước khi restore, đúng như tài liệu Kubernetes khuyên. Khi bạn chuyển manifest của nó ra khỏi thư mục static Pod, API server sẽ dừng:
+
+```bash
+mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+etcdutl --data-dir /var/lib/etcd-restore snapshot restore /opt/backup/etcd-golden.db
+```
+
+Sửa `/etc/kubernetes/manifests/etcd.yaml`. Chỉ đổi `hostPath` của volume tên `etcd-data`. Đường dẫn bên trong container vẫn là `/var/lib/etcd`:
+
+```yaml title="/etc/kubernetes/manifests/etcd.yaml (part)"
+  volumes:
+  - hostPath:
+      path: /var/lib/etcd-restore
+      type: DirectoryOrCreate
+    name: etcd-data
+```
+
+Kubelet tạo lại Pod etcd. Khi etcd đã chạy, đưa API server trở lại và restart kubelet để các component khác bỏ dữ liệu cũ:
+
+```bash
+crictl ps --name etcd
+mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+systemctl restart kubelet
+```
+
+Kiểm tra:
+
+```bash
+kubectl get pods -n kube-system
+kubectl get deployment golden-check -n default
+```
+
+Trên cluster dựng bằng kubeadm, hãy đặt thêm `etcd.local.dataDir` thành `/var/lib/etcd-restore` trong ConfigMap `kubeadm-config`, để lần `kubeadm upgrade` sau vẫn giữ đường dẫn mới. Ở etcd 3.6, `etcdctl` dùng để tạo snapshot, còn `etcdutl` dùng để restore và xem status của snapshot. Xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+</Solution>
+
+</Lab>
+
+## Workloads và Scheduling
+
+<Lab title="Task 4: Rolling update, rollback và autoscaling">
+
+Host: base host. Namespace: `shop`. Deployment `web` chạy 3 replica `nginx:1.27` trong container tên `nginx`.
+
+- Cập nhật image lên `nginx:1.28`. Ghi change cause `image nginx:1.28` vào rollout history.
+- Sau đó đặt image thành `nginx:1.28-doesnotexist` để giả lập một bản release lỗi, rồi rollback về revision dùng `nginx:1.28`.
+- Đặt CPU request `100m` cho container.
+- Tạo HorizontalPodAutoscaler tên `web`, giữ số replica từ 2 đến 6 với mức CPU utilization trung bình 60%.
+
+<Solution>
+
+```bash
+kubectl -n shop set image deployment/web nginx=nginx:1.28
+kubectl -n shop annotate deployment/web kubernetes.io/change-cause="image nginx:1.28" --overwrite
+kubectl -n shop rollout status deployment/web
+```
+
+Bắt đầu bản release lỗi. Các Pod mới bị kẹt ở `ImagePullBackOff`, còn các Pod cũ vẫn phục vụ request nhờ chiến lược rolling update:
+
+```bash
+kubectl -n shop set image deployment/web nginx=nginx:1.28-doesnotexist
+kubectl -n shop rollout status deployment/web --timeout=60s
+kubectl -n shop rollout history deployment/web
+```
+
+Tìm revision dùng `nginx:1.28` rồi rollback về đó. Trên một lab mới, đó là revision 2:
+
+```bash
+kubectl -n shop rollout history deployment/web --revision=2
+kubectl -n shop rollout undo deployment/web --to-revision=2
+kubectl -n shop rollout status deployment/web
+```
+
+HPA tính utilization theo phần trăm của CPU request, nên phải đặt request trước. Thay đổi này tạo thêm một lần rollout:
+
+```bash
+kubectl -n shop set resources deployment/web -c nginx --requests=cpu=100m
+kubectl -n shop autoscale deployment web --name=web --min=2 --max=6 --cpu=60%
+```
+
+Kiểm tra:
+
+```bash
+kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl -n shop get hpa web
+```
+
+Image phải là `nginx:1.28`. Cột `TARGETS` của HPA hiện `<unknown>` cho tới khi metrics-server chạy. Task 12 sẽ cài nó. Nếu task yêu cầu manifest, hãy viết HorizontalPodAutoscaler với `autoscaling/v2`. Xem bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 5: Node dành riêng và một static Pod">
+
+Host: base host cho phần A, `worker1` cho phần B.
+
+Phần A. `worker2` được dành riêng cho team machine learning.
+
+- Gắn label `accelerator=gpu` cho `worker2` và đặt taint `dedicated=gpu:NoSchedule`.
+- Tạo Deployment `trainer` trong namespace `ml` với 2 replica `busybox:1.36` chạy `sleep 3600`.
+- Cả hai replica phải chạy trên `worker2`, và chỉ những Pod tolerate taint này mới được chạy ở đó.
+
+Phần B. Tạo static Pod tên `node-probe` trên `worker1`. Pod chạy `busybox:1.36` với command `sleep 3600` trong namespace `default`.
+
+<Solution>
+
+Phần A. Taint đẩy các Pod khác ra xa, còn rule node affinity kiểu required kéo `trainer` về đúng node. Bạn cần cả hai:
+
+```bash
+kubectl label node worker2 accelerator=gpu
+kubectl taint node worker2 dedicated=gpu:NoSchedule
+kubectl create namespace ml
+kubectl -n ml create deployment trainer --image=busybox:1.36 --replicas=2 \
+  --dry-run=client -o yaml -- sleep 3600 > trainer.yaml
+```
+
+Thêm toleration và affinity vào Pod template:
+
+```yaml title="trainer.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trainer
+  namespace: ml
+  labels:
+    app: trainer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: trainer
+  template:
+    metadata:
+      labels:
+        app: trainer
+    spec:
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: gpu
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: accelerator
+                operator: In
+                values:
+                - gpu
+      containers:
+      - name: busybox
+        image: busybox:1.36
+        command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f trainer.yaml
+kubectl -n ml get pods -o wide
+```
+
+Phần B. Kubelet đọc static Pod từ thư mục khai báo trong `staticPodPath`. Kiểm tra trên node:
+
+```bash
+ssh worker1
+sudo -i
+grep staticPodPath /var/lib/kubelet/config.yaml
+```
+
+Trên node do kubeadm dựng, đường dẫn là `/etc/kubernetes/manifests`. Ghi manifest vào đó:
+
+```yaml title="/etc/kubernetes/manifests/node-probe.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: node-probe
+  namespace: default
+spec:
+  containers:
+  - name: busybox
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+```
+
+Thoát về base host và tìm mirror Pod. Tên của nó kết thúc bằng tên node:
+
+```bash
+exit
+exit
+kubectl get pod node-probe-worker1 -o wide
+```
+
+Xem bài [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations) và [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works).
+
+</Solution>
+
+</Lab>
+
+## Services và Networking
+
+<Lab title="Task 6: Giới hạn traffic bằng NetworkPolicy">
+
+Host: base host. Trong namespace `payments`, các Pod có label `app=ledger` lắng nghe trên TCP port 8080 phía sau Service `ledger`. Namespace `shop` có các Pod mang `app=api` và các Pod mang `app=web`. CNI plugin của cluster có thực thi NetworkPolicy.
+
+- Tạo NetworkPolicy `default-deny-ingress` trong `payments`. Policy này chặn mọi traffic đi vào tất cả Pod trong namespace.
+- Tạo NetworkPolicy `allow-api-to-ledger` trong `payments`. Policy này cho phép traffic vào các Pod `app=ledger` trên TCP port 8080, chỉ từ các Pod mang `app=api` trong namespace `shop`.
+
+Tiêu chí chấm: một Pod `app=api` trong `shop` gọi được `ledger.payments:8080`. Một Pod `app=web` trong `shop` và một Pod `app=api` ở bất kỳ namespace nào khác đều không gọi được.
+
+<Solution>
+
+```yaml title="payments-policies.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-ledger
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: ledger
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: shop
+      podSelector:
+        matchLabels:
+          app: api
+    ports:
+    - protocol: TCP
+      port: 8080
+```
+
+`namespaceSelector` và `podSelector` nằm trong cùng một phần tử của list, nên cả hai điều kiện phải khớp. Nếu bạn thêm dấu gạch đầu dòng trước `podSelector`, chúng thành hai phần tử riêng được kết hợp theo kiểu OR. Khi đó mọi Pod trong `shop`, kể cả `app=web`, và mọi Pod `app=api` trong `payments` đều kết nối được. Label `kubernetes.io/metadata.name` có sẵn trên mọi namespace.
+
+```bash
+kubectl apply -f payments-policies.yaml
+kubectl -n shop run t-api --rm -it --restart=Never --image=busybox:1.36 --labels=app=api \
+  -- wget -qO- -T 2 http://ledger.payments:8080
+kubectl -n shop run t-web --rm -it --restart=Never --image=busybox:1.36 --labels=app=web \
+  -- wget -qO- -T 2 http://ledger.payments:8080
+```
+
+Lần thử đầu in ra response của ledger. Lần thử thứ hai kết thúc bằng timeout. Xem bài [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 7: Định tuyến traffic bằng Gateway API và kiểm tra CRD">
+
+Host: base host. Các CRD của Gateway API thuộc standard channel và một Gateway controller đã được cài. Gateway `main-gw` trong namespace `infra` có listener tên `http` trên port 80, nhận route từ mọi namespace. Các Service `api-v1` và `api-v2` trong namespace `shop` lắng nghe trên port 8080.
+
+- Ghi tên của mọi CRD thuộc API group `gateway.networking.k8s.io` vào `/opt/gw-crds.txt`, mỗi tên một dòng.
+- Ghi controller name của GatewayClass mà `main-gw` dùng vào `/opt/gw-controller.txt`.
+- Tạo HTTPRoute `api-route` trong `shop`. Route gắn vào listener `http` của `main-gw`, khớp host `shop.example.com` và path prefix `/api`, gửi 80% request tới `api-v1` và 20% tới `api-v2`.
+- Gateway phải chấp nhận route này.
+
+<Solution>
+
+Các resource của Gateway API là CRD, còn Gateway controller hoạt động giống một operator theo dõi chúng. Kiểm tra cả hai:
+
+```bash
+kubectl get crd --no-headers -o custom-columns=NAME:.metadata.name \
+  | grep 'gateway.networking.k8s.io$' > /opt/gw-crds.txt
+GC=$(kubectl -n infra get gateway main-gw -o jsonpath='{.spec.gatewayClassName}')
+kubectl get gatewayclass "$GC" -o jsonpath='{.spec.controllerName}' > /opt/gw-controller.txt
+cat /opt/gw-crds.txt /opt/gw-controller.txt
+```
+
+Viết route. Gateway cha nằm ở namespace khác, nên `parentRefs` cần `namespace`. Các backend nằm cùng namespace với route, nên không cần ReferenceGrant:
+
+```yaml title="api-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api-route
+  namespace: shop
+spec:
+  parentRefs:
+  - name: main-gw
+    namespace: infra
+    sectionName: http
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api-v1
+      port: 8080
+      weight: 80
+    - name: api-v2
+      port: 8080
+      weight: 20
+```
+
+```bash
+kubectl apply -f api-route.yaml
+kubectl -n shop get httproute api-route -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status}{"\n"}{end}'
+```
+
+`Accepted=True` và `ResolvedRefs=True` nghĩa là Gateway đã nhận route và tìm thấy cả hai Service. Gửi vài request qua địa chỉ của Gateway:
+
+```bash
+GW=$(kubectl -n infra get gateway main-gw -o jsonpath='{.status.addresses[0].value}')
+for i in 1 2 3 4 5; do curl -s -H "Host: shop.example.com" "http://$GW/api"; echo; done
+```
+
+Xem bài [Gateway API](/learn/kubernetes/services-networking/gateway-api) và [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+</Solution>
+
+</Lab>
+
+## Storage
+
+<Lab title="Task 8: StorageClass, PersistentVolume và claim">
+
+Host: base host. Thư mục `/srv/data` đã có trên `worker1`.
+
+- Tạo StorageClass `local-slow` với provisioner `kubernetes.io/no-provisioner` và binding mode `WaitForFirstConsumer`.
+- Tạo PersistentVolume `data-pv`: 1Gi, `ReadWriteOnce`, reclaim policy `Retain`, class `local-slow`, là một volume `local` tại `/srv/data` trên `worker1`.
+- Tạo PersistentVolumeClaim `data-pvc` trong `shop`: 500Mi, `ReadWriteOnce`, class `local-slow`.
+- Tạo Pod `data-writer` trong `shop` với `busybox:1.36`. Pod mount claim tại `/data`, ghi thêm ngày giờ vào `/data/out.txt` rồi sleep một giờ.
+
+<Solution>
+
+```yaml title="storage.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-slow
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: data-pv
+spec:
+  capacity:
+    storage: 1Gi
+  volumeMode: Filesystem
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-slow
+  local:
+    path: /srv/data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - worker1
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-pvc
+  namespace: shop
+spec:
+  storageClassName: local-slow
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: data-writer
+  namespace: shop
+spec:
+  containers:
+  - name: writer
+    image: busybox:1.36
+    command: ["sh", "-c", "date >> /data/out.txt && sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data-pvc
+```
+
+```bash
+kubectl apply -f storage.yaml
+kubectl -n shop get pvc data-pvc
+kubectl -n shop get pod data-writer -o wide
+ssh worker1 cat /srv/data/out.txt
+```
+
+Với `WaitForFirstConsumer`, claim ở trạng thái `Pending` cho tới khi có Pod dùng nó. Khi đó scheduler đặt Pod lên `worker1`, vì node affinity của PV chỉ cho phép node này, và claim chuyển sang `Bound`. Nếu claim vẫn `Pending` sau khi Pod đã tồn tại, thường là do class, dung lượng hoặc access mode không khớp với PV nào. Xem bài [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims) và [StorageClass và Dynamic Provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+
+</Solution>
+
+</Lab>
+
+## Troubleshooting
+
+<Lab title="Task 9: Đưa worker NotReady trở lại trạng thái Ready">
+
+Host: `worker2`. `kubectl get nodes` cho thấy `worker2` đang `NotReady`. Hãy tìm nguyên nhân và sửa. Cách sửa phải còn hiệu lực sau khi node reboot.
+
+<Solution>
+
+Node chuyển sang `NotReady` khi kubelet của nó ngừng gửi status. Bắt đầu từ chính node đó:
+
+```bash
+ssh worker2
+sudo -i
+systemctl status kubelet
+journalctl -u kubelet -n 50 --no-pager
+```
+
+Trong tình huống này, kubelet đã bị stop và disable. Khi bạn start kubelet, nó lỗi ngay, và journal báo rằng nó không load được file config tại `/var/lib/kubelet/config.yml`. File thật là `/var/lib/kubelet/config.yaml`. Hãy tìm xem đường dẫn sai đến từ đâu:
+
+```bash
+systemctl cat kubelet
+ls /var/lib/kubelet/
+```
+
+`systemctl cat` in ra unit cùng các drop-in file của nó. Package kubeadm đặt flag `--config` trong `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf`. Sửa đường dẫn, reload systemd và enable service để nó tự chạy sau khi reboot:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl enable --now kubelet
+systemctl is-enabled kubelet
+```
+
+Kiểm tra từ base host:
+
+```bash
+exit
+exit
+kubectl get nodes
+```
+
+`worker2` trở lại `Ready` trong vòng một phút. Những nguyên nhân khác mà bạn kiểm tra theo cùng cách là container runtime bị dừng (`systemctl status containerd`), ổ đĩa đầy (`df -h`) và flag sai trong `/var/lib/kubelet/kubeadm-flags.env`. Xem bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+
+Làm hỏng để luyện tập. Chạy đoạn sau trên `worker2` với quyền root:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl disable --now kubelet
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 10: Sửa kube-apiserver">
+
+Host: `cp1`. Sau một lần thay đổi control plane, mọi lệnh `kubectl` đều lỗi với thông báo kết nối tới `192.168.56.10:6443` bị từ chối. Hãy sửa cluster.
+
+<Solution>
+
+Khi không có API server, `kubectl` không giúp được gì. Hãy xem container trực tiếp bằng `crictl`:
+
+```bash
+ssh cp1
+sudo -i
+crictl ps -a --name kube-apiserver
+crictl logs <container-id>
+```
+
+Nếu container restart quá nhanh khiến bạn không kịp đọc log, hãy dùng các file log mà kubelet giữ lại:
+
+```bash
+ls /var/log/pods/ | grep kube-apiserver
+tail -n 20 /var/log/pods/kube-system_kube-apiserver-cp1_*/kube-apiserver/*.log
+```
+
+Trong tình huống này, log cho thấy kết nối tới etcd ở `127.0.0.1:2380` bị lỗi. Port 2380 là peer port của etcd. Client dùng port 2379. Backup manifest ra ngoài thư mục manifests, rồi sửa flag:
+
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+grep -- '--etcd-servers' /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i 's#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Kubelet thấy file thay đổi và tạo lại static Pod. Đợi container chạy, rồi kiểm tra API:
+
+```bash
+crictl ps --name kube-apiserver
+kubectl get --raw='/readyz?verbose' --kubeconfig /etc/kubernetes/admin.conf
+kubectl get nodes --kubeconfig /etc/kubernetes/admin.conf
+```
+
+Nếu không có container mới nào xuất hiện, có thể manifest là YAML không hợp lệ. Xem lỗi parse trong `journalctl -u kubelet`. Xem bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
+
+Làm hỏng để luyện tập. Chạy đoạn sau trên `cp1` với quyền root:
+
+```bash
+sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2380#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="warning" title="Bản backup của static Pod manifest">
+Kubelet chạy mọi file manifest trong `/etc/kubernetes/manifests`. Một bản sao như `kube-apiserver.yaml.bak` nằm trong thư mục đó có thể khiến một Pod API server thứ hai khởi động hoặc chặn Pod thật. Hãy giữ bản backup ở thư mục khác, ví dụ `/root`.
+</Callout>
+
+<Lab title="Task 11: Sửa lỗi phân giải tên và lỗi của một Service">
+
+Host: base host. Trong namespace `shop`, Pod `client` (image `busybox:1.36`) phải gọi được Service `api` tại `http://api:8080`. Các Pod của Deployment `api` mang label `app=api` và lắng nghe trên port 8080. Request đang lỗi. Hãy sửa mọi vấn đề bạn tìm thấy, nhưng không được thay đổi Pod `client` hay Deployment `api`.
+
+Tiêu chí chấm: `kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080` in ra response, và DNS name của các Service khác cũng phân giải được.
+
+<Solution>
+
+Kiểm tra đường đi từ trong ra ngoài. Bắt đầu với DNS:
+
+```bash
+kubectl -n shop exec client -- nslookup kubernetes.default.svc.cluster.local
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20
+```
+
+Các Pod CoreDNS vẫn chạy, nhưng lookup trả về `NXDOMAIN`, kể cả với Service `kubernetes`. Điều đó chỉ ra lỗi nằm ở cấu hình CoreDNS:
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml
+```
+
+Dòng của plugin `kubernetes` ghi `cluster.locl` thay vì `cluster.local`, nên CoreDNS chuyển các tên trong cluster sang upstream resolver. Sửa dòng đó và restart CoreDNS:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
+```
+
+Dòng đó phải là `kubernetes cluster.local in-addr.arpa ip6.arpa {`. Bây giờ kiểm tra Service:
+
+```bash
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop get service api -o wide
+kubectl -n shop get pods --show-labels
+```
+
+EndpointSlice không có endpoint nào, vì selector của Service là `app=apl`. Sửa selector, rồi xác nhận endpoint đã xuất hiện và `targetPort` là 8080:
+
+```bash
+kubectl -n shop patch service api -p '{"spec":{"selector":{"app":"api"}}}'
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop get service api -o jsonpath='{.spec.ports[0].targetPort}{"\n"}'
+kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080
+```
+
+Xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) và [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Làm hỏng để luyện tập. Chạy đoạn sau từ base host:
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl apply -f -
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n shop patch service api -p '{"spec":{"selector":{"app":"apl"}}}'
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 12: Cài metrics-server bằng Helm rồi tìm Pod bận nhất">
+
+Host: base host.
+
+- Cài metrics-server bằng Helm thành release `metrics-server` trong namespace `kube-system`. Dùng chart `metrics-server` từ repository `https://kubernetes-sigs.github.io/metrics-server/`. Kubelet trong lab dùng serving certificate tự ký, nên hãy truyền argument `--kubelet-insecure-tls` cho metrics-server.
+- Trong tất cả Pod có label `tier=batch` ở mọi namespace, tìm Pod dùng nhiều CPU nhất. Ghi nó dưới dạng `<namespace>/<pod>` vào `/opt/top-cpu.txt`.
+- Ghi mọi dòng log chứa `ERROR` của container `worker` trong Pod đó vào `/opt/batch-errors.txt`.
+
+<Solution>
+
+Truyền argument qua value `args` của chart:
+
+```yaml title="metrics-values.yaml"
+args:
+  - --kubelet-insecure-tls
+```
+
+```bash
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system -f metrics-values.yaml --wait
+kubectl -n kube-system rollout status deployment metrics-server
+kubectl top nodes
+```
+
+Metric xuất hiện khoảng một phút sau khi metrics-server khởi động. Sắp xếp các Pod theo CPU và giữ dòng đầu tiên:
+
+```bash
+kubectl top pod -A -l tier=batch --sort-by=cpu --no-headers
+kubectl top pod -A -l tier=batch --sort-by=cpu --no-headers | head -1 | awk '{print $1"/"$2}' > /opt/top-cpu.txt
+cat /opt/top-cpu.txt
+```
+
+Khi có `-A`, cột đầu tiên là namespace và cột thứ hai là tên Pod. Đọc log của đúng container, dùng các giá trị lấy từ file:
+
+```bash
+NS=$(cut -d/ -f1 /opt/top-cpu.txt)
+POD=$(cut -d/ -f2 /opt/top-cpu.txt)
+kubectl -n "$NS" logs "$POD" -c worker | grep ERROR > /opt/batch-errors.txt
+wc -l /opt/batch-errors.txt
+```
+
+Nếu container đã restart và task hỏi về lần chạy bị crash, hãy thêm `--previous`. Trong Helm 4, release được đánh dấu là deployed mà không chờ các Pod, trừ khi bạn truyền `--wait`. Xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Log](/learn/kubernetes/troubleshooting/logs) và [Cài đặt và quản lý release bằng Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Hãy lấy điểm dễ trước. Nếu sau khoảng 8 phút một task vẫn không tiến triển, hãy ghi lại số thứ tự, chuyển sang task tiếp theo và quay lại vào cuối giờ. Nếu task có nhiều phần, hãy hoàn thành những phần bạn làm được.
+</Callout>
+
+## Tóm tắt
+
+- Mười hai task đi theo tỷ trọng của CKA: ba task cho cluster architecture, hai cho workload, hai cho networking, một cho storage và bốn cho troubleshooting.
+- Mỗi lời giải đều kết thúc bằng bước kiểm tra: `kubectl auth can-i`, `rollout history`, status condition của route, `kubectl get` trên kết quả, hoặc một request thử từ một Pod tạm.
+- Với lỗi ở control plane, hãy dùng `crictl`, `/var/log/pods` và `journalctl -u kubelet`, và giữ bản backup của manifest ở ngoài `/etc/kubernetes/manifests`.
+- Lặp lại các task cho tới khi mỗi task mất dưới bảy phút, rồi chuyển sang exam simulator.

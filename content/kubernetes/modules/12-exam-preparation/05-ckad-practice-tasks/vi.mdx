@@ -1,0 +1,982 @@
+---
+title: Bài tập luyện thi CKAD
+description: Mười hai task theo kiểu đề thi CKAD, phủ cả năm domain, từ build image tới NetworkPolicy, mỗi task có tiêu chí chấm và lời giải đầy đủ.
+---
+
+Mười hai task này đi theo format của kỳ thi CKAD. Mỗi task nêu namespace, các object phải có khi xong và kết quả mà người chấm kiểm tra. Các task phủ năm domain của CKAD theo đúng tỷ trọng. Đây là bài luyện tập tự soạn, không phải câu hỏi thi thật.
+
+## Cách dùng bộ task
+
+- Bấm giờ 6 đến 8 phút cho mỗi task. Task của CKAD ngắn, nên tốc độ dùng imperative command quan trọng hơn so với CKA.
+- Đọc hết task trước khi làm. Ghi lại namespace, mọi tên object, mọi port và mọi đường dẫn file.
+- Tự giải trước khi mở lời giải. Chỉ dùng kubernetes.io/docs, kubernetes.io/blog và helm.sh/docs, là những trang kỳ thi cho phép.
+- Kiểm tra kết quả, rồi so sánh với lời giải. Làm lại những task bạn chưa làm xong kịp giờ.
+- Một số task bắt đầu bằng khối "Setup". Hãy chạy nó trước để tạo trạng thái ban đầu. Task 6 và 11 giấu lỗi, nên phần setup của chúng nằm ở cuối lời giải. Hãy nhờ người khác chạy, hoặc tự chạy rồi hôm sau mới giải.
+
+Các quy định của kỳ thi nằm trong bài [Hướng dẫn thi CKAD](/learn/kubernetes/exam-preparation/ckad-exam-guide). Các generator và cách làm nhanh dùng bên dưới nằm trong bài [Kỹ thuật thao tác nhanh với kubectl](/learn/kubernetes/exam-preparation/kubectl-speed-techniques).
+
+## Cluster dùng cho bài lab
+
+Bạn cần một cluster có hai worker node, một StorageClass mặc định, một Ingress controller với IngressClass `public` và một CNI plugin có thực thi NetworkPolicy. Cluster kind hoặc minikube cũng dùng được nếu bạn bổ sung những phần này. Trên base host bạn cần `kubectl`, `helm` và `docker` hoặc `podman`.
+
+```mermaid Lab dùng cho các task
+flowchart LR
+    base["Base host<br/>kubectl, helm<br/>docker hoặc podman"]
+    subgraph lab["Cluster ckad-lab"]
+        cp["Control plane node"]
+        w1["worker1"]
+        w2["worker2"]
+        ing["Ingress controller<br/>IngressClass public"]
+    end
+    client["curl kèm Host header"]
+    base -->|"kubectl và helm"| cp
+    cp --> w1
+    cp --> w2
+    client -->|"HTTP"| ing
+    ing --> w1
+    ing --> w2
+```
+
+Xem bài [Các cách dựng cluster](/learn/kubernetes/cluster-setup/setup-options) để dựng cluster. Mỗi task dùng một namespace riêng. Hãy tạo namespace khi nó chưa có.
+
+<Callout type="exam">
+Phần lớn task CKAD diễn ra trong một namespace khác `default`. Bạn có thể thêm `-n <namespace>` vào mọi lệnh, hoặc chạy `kubectl config set-context --current --namespace=<namespace>` ngay đầu task. Một object đúng nhưng nằm sai namespace sẽ bị 0 điểm.
+</Callout>
+
+## Application Design và Build
+
+<Lab title="Task 1: Build image và lưu thành file tar">
+
+Namespace: không có. Thư mục `/opt/app` chứa file `index.html`.
+
+- Viết `/opt/app/Dockerfile`. Image dựa trên `nginx:1.28-alpine`, copy `index.html` vào `/usr/share/nginx/html/index.html`, đặt environment variable `APP_VERSION=1.0` và khai báo port 80.
+- Build image với tên và tag `hello-web:1.0`. Dùng `docker` hoặc `podman`, tool nào có sẵn thì dùng tool đó.
+- Lưu image vào file archive `/opt/app/hello-web-1.0.tar`.
+
+<Solution>
+
+```dockerfile title="/opt/app/Dockerfile"
+FROM nginx:1.28-alpine
+COPY index.html /usr/share/nginx/html/index.html
+ENV APP_VERSION=1.0
+EXPOSE 80
+```
+
+Lệnh của hai tool giống nhau, chỉ khác tên chương trình:
+
+<Tabs labels={["docker", "podman"]}>
+<Tab>
+
+```bash
+cd /opt/app
+docker build -t hello-web:1.0 .
+docker save -o /opt/app/hello-web-1.0.tar hello-web:1.0
+docker image inspect hello-web:1.0 --format '{{.Config.Env}}'
+```
+
+</Tab>
+<Tab>
+
+```bash
+cd /opt/app
+podman build -t hello-web:1.0 .
+podman save -o /opt/app/hello-web-1.0.tar hello-web:1.0
+podman image inspect hello-web:1.0 --format '{{.Config.Env}}'
+```
+
+</Tab>
+</Tabs>
+
+Podman lưu image local dưới tên `localhost/hello-web:1.0`, và tên ngắn `hello-web:1.0` vẫn tìm được nó. Kiểm tra file archive đã có và không rỗng:
+
+```bash
+ls -lh /opt/app/hello-web-1.0.tar
+tar -tf /opt/app/hello-web-1.0.tar | head
+```
+
+Output của `inspect` phải chứa `APP_VERSION=1.0`. Xem bài [Container Image](/learn/kubernetes/workloads/container-images).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 2: Multi-container Pod có init container và sidecar">
+
+Namespace: `web`.
+
+Tạo Pod `report-web` với các container sau:
+
+- Init container `fetch` (`busybox:1.36`) ghi nội dung `<h1>Report</h1>` vào `/work/index.html` trong volume `emptyDir` tên `content`.
+- Container chính `nginx` (`nginx:1.28`) phục vụ volume `content` từ `/usr/share/nginx/html` và ghi log vào volume `emptyDir` tên `logs` tại `/var/log/nginx`.
+- Sidecar container `log-shipper` (`busybox:1.36`) in ra các dòng mới của `/var/log/nginx/access.log` bằng `tail -F`. Hãy dùng native sidecar, để nó start trước `nginx` và dừng sau `nginx`.
+
+Tiêu chí chấm: một request tới Pod trên port 80 trả về trang report, và request đó xuất hiện trong log của `log-shipper`.
+
+<Solution>
+
+Native sidecar là một init container có `restartPolicy: Always`. Kubelet start các init container theo thứ tự, nên `fetch` chạy xong trước, sau đó `log-shipper` start và tiếp tục chạy:
+
+```yaml title="report-web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report-web
+  namespace: web
+spec:
+  initContainers:
+  - name: fetch
+    image: busybox:1.36
+    command: ["sh", "-c", "echo '<h1>Report</h1>' > /work/index.html"]
+    volumeMounts:
+    - name: content
+      mountPath: /work
+  - name: log-shipper
+    image: busybox:1.36
+    restartPolicy: Always
+    command: ["sh", "-c", "tail -F /var/log/nginx/access.log"]
+    volumeMounts:
+    - name: logs
+      mountPath: /var/log/nginx
+  containers:
+  - name: nginx
+    image: nginx:1.28
+    ports:
+    - containerPort: 80
+    volumeMounts:
+    - name: content
+      mountPath: /usr/share/nginx/html
+    - name: logs
+      mountPath: /var/log/nginx
+  volumes:
+  - name: content
+    emptyDir: {}
+  - name: logs
+    emptyDir: {}
+```
+
+```bash
+kubectl create namespace web
+kubectl apply -f report-web.yaml
+kubectl -n web get pod report-web
+```
+
+Các container trong một Pod dùng chung một network namespace, nên sidecar gọi được `nginx` qua `localhost`:
+
+```bash
+kubectl -n web exec report-web -c log-shipper -- wget -qO- http://localhost:80
+kubectl -n web logs report-web -c log-shipper
+```
+
+Lệnh đầu in ra `<h1>Report</h1>`. Lệnh thứ hai hiện dòng access log của request đó. Cột `READY` hiện `2/2`, vì sidecar được tính là một container đang chạy. Xem bài [Pod nhiều container](/learn/kubernetes/workloads/multi-container-pods).
+
+</Solution>
+
+</Lab>
+
+## Application Deployment
+
+<Lab title="Task 3: Rolling update, rollback và canary">
+
+Namespace: `apps`. Deployment `frontend` chạy 4 replica `nginx:1.27` trong container tên `nginx`. Các Pod của nó mang label `app=frontend` và `track=stable`, và selector dùng cả hai label. Service `frontend` chỉ select `app=frontend`.
+
+Setup:
+
+```yaml title="frontend.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: apps
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: frontend
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: frontend
+        track: stable
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27
+        ports:
+        - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: apps
+spec:
+  selector:
+    app: frontend
+  ports:
+  - port: 80
+    targetPort: 80
+```
+
+```bash
+kubectl create namespace apps
+kubectl apply -f frontend.yaml
+```
+
+- Đổi chiến lược rolling update của `frontend` thành `maxSurge: 1` và `maxUnavailable: 0`.
+- Cập nhật image lên `nginx:1.28` và chờ rollout xong. Sau đó rollback về revision trước.
+- Tạo Deployment `frontend-canary` với 1 replica `nginx:1.28`, để Service gửi khoảng 20% request tới bản canary.
+
+<Solution>
+
+Thay đổi strategy không động tới Pod template, nên nó không tạo rollout:
+
+```bash
+kubectl -n apps patch deployment frontend \
+  -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+kubectl -n apps set image deployment/frontend nginx=nginx:1.28
+kubectl -n apps rollout status deployment/frontend
+kubectl -n apps rollout undo deployment/frontend
+kubectl -n apps rollout status deployment/frontend
+kubectl -n apps get deployment frontend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+```
+
+Image đã trở lại `nginx:1.27`. Với bản canary, các Pod cần có label mà Service select, còn Deployment cần một selector không trùng với selector của `frontend`:
+
+```yaml title="frontend-canary.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-canary
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+      track: canary
+  template:
+    metadata:
+      labels:
+        app: frontend
+        track: canary
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.28
+        ports:
+        - containerPort: 80
+```
+
+```bash
+kubectl apply -f frontend-canary.yaml
+kubectl -n apps get pods -l app=frontend -L track
+kubectl -n apps get endpointslices -l kubernetes.io/service-name=frontend
+```
+
+Lúc này Service có năm endpoint: bốn stable và một canary, nên khoảng một trong năm request tới `nginx:1.28`. Để hoàn tất canary, hãy scale `frontend-canary` lên và scale `frontend` xuống. Xem bài [Deployment Strategy](/learn/kubernetes/workloads/deployment-strategies).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 4: Install, upgrade và rollback một Helm release">
+
+Namespace: `helm-apps`.
+
+Setup:
+
+```bash
+mkdir -p /opt/charts
+cd /opt/charts
+helm create web
+```
+
+- Cài chart trong `/opt/charts/web` thành release `shop-web` trong namespace `helm-apps`. Tạo namespace bằng Helm. Đặt `replicaCount=2`, `service.type=NodePort` và `image.tag=1.27`.
+- Upgrade release lên `image.tag=1.28` và giữ nguyên mọi value khác từ lần cài đặt.
+- Rollback release về revision 1.
+
+Tiêu chí chấm: `helm history` hiện ba revision, Deployment `shop-web` chạy 2 replica `nginx:1.27`, và Service `shop-web` có type `NodePort`.
+
+<Solution>
+
+```bash
+helm install shop-web /opt/charts/web -n helm-apps --create-namespace \
+  --set replicaCount=2 --set service.type=NodePort --set image.tag=1.27
+helm -n helm-apps upgrade shop-web /opt/charts/web --reuse-values --set image.tag=1.28
+helm -n helm-apps get values shop-web
+```
+
+`--reuse-values` gộp value của release trước với `--set` mới. Nếu thiếu nó, một lần upgrade có truyền `--set` sẽ dựng value từ giá trị mặc định của chart cộng với các flag mới, nên `replicaCount` và `service.type` sẽ quay về mặc định. Bây giờ rollback và kiểm tra:
+
+```bash
+helm -n helm-apps rollback shop-web 1
+helm -n helm-apps history shop-web
+kubectl -n helm-apps get deployment shop-web -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+kubectl -n helm-apps get service shop-web -o jsonpath='{.spec.type}{"\n"}'
+```
+
+Rollback tạo một revision mới mang cấu hình cũ, nên history hiện revision 3 với mô tả rollback về 1. Các object có tên `shop-web` vì tên release chứa tên chart `web`. Trong Helm 4, hãy thêm `--wait` khi task yêu cầu chờ tới khi các Pod sẵn sàng. Xem bài [Cài đặt và quản lý release bằng Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 5: Kustomize overlay cho production">
+
+Namespace: `prod`. Base trong `/opt/kustomize/base` chứa một Deployment và một Service tên `api`.
+
+Setup:
+
+```bash
+mkdir -p /opt/kustomize/base /opt/kustomize/overlays/prod
+cd /opt/kustomize/base
+kubectl create deployment api --image=nginx:1.27 --port=80 --dry-run=client -o yaml > deployment.yaml
+kubectl create service clusterip api --tcp=80:80 --dry-run=client -o yaml > service.yaml
+printf 'resources:\n- deployment.yaml\n- service.yaml\n' > kustomization.yaml
+```
+
+Tạo overlay trong `/opt/kustomize/overlays/prod` rồi apply nó. Overlay phải:
+
+- Đưa mọi object vào namespace `prod`.
+- Thêm label `env: prod` cho mọi object mà không đổi selector.
+- Chạy 3 replica `api` với image `nginx:1.28`.
+- Generate ConfigMap `api-config` với `LOG_LEVEL=warn` và nạp nó vào container của `api` dưới dạng environment variable.
+
+<Solution>
+
+Generator thêm hậu tố hash vào tên ConfigMap. Kustomize cũng cập nhật tham chiếu trong patch, nên bạn chỉ cần viết tên ngắn:
+
+```yaml title="/opt/kustomize/overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+namespace: prod
+labels:
+- pairs:
+    env: prod
+replicas:
+- name: api
+  count: 3
+images:
+- name: nginx
+  newTag: "1.28"
+configMapGenerator:
+- name: api-config
+  literals:
+  - LOG_LEVEL=warn
+patches:
+- path: add-env.yaml
+```
+
+```yaml title="/opt/kustomize/overlays/prod/add-env.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        envFrom:
+        - configMapRef:
+            name: api-config
+```
+
+`kubectl create deployment` đặt tên container theo tên image, nên patch dùng `nginx`. Render kết quả trước khi apply. Field `namespace` không tự tạo namespace:
+
+```bash
+kubectl kustomize /opt/kustomize/overlays/prod
+kubectl create namespace prod
+kubectl apply -k /opt/kustomize/overlays/prod
+kubectl -n prod get deployment,service,configmap --show-labels
+kubectl -n prod exec deploy/api -- printenv LOG_LEVEL
+```
+
+Lệnh cuối in ra `warn`. Xem bài [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize).
+
+</Solution>
+
+</Lab>
+
+## Application Observability và Maintenance
+
+<Lab title="Task 6: Sửa Deployment bị restart liên tục và thêm probe">
+
+Namespace: `obs`. Các Pod của Deployment `checkout` (image `nginx:1.28`, container `web`) restart liên tục.
+
+- Ghi message của một event giải thích lý do restart vào `/opt/checkout-cause.txt`.
+- Sửa nguyên nhân. Không được đổi image.
+- Thêm readiness probe gửi `GET /` tới port 80 mỗi 5 giây.
+
+Tiêu chí chấm: các Pod ở trạng thái `Ready` và số lần restart không tăng trong hai phút.
+
+<Solution>
+
+Bắt đầu với status của Pod, các event và log của container trước đó:
+
+```bash
+kubectl -n obs get pods -l app=checkout
+kubectl -n obs describe pod -l app=checkout | tail -n 15
+POD=$(kubectl -n obs get pod -l app=checkout -o jsonpath='{.items[0].metadata.name}')
+kubectl -n obs logs "$POD" --previous | tail -n 5
+```
+
+Event cho thấy `Liveness probe failed: HTTP probe failed with statuscode: 404`, còn log của nginx có các request `GET /healthz` từ kubelet trả về 404. nginx không có trang `/healthz`, nên kubelet kill container sau mỗi loạt kiểm tra thất bại. Lưu message của một event:
+
+```bash
+kubectl -n obs get events --field-selector reason=Unhealthy \
+  -o custom-columns=MSG:.message --no-headers | head -n 1 > /opt/checkout-cause.txt
+cat /opt/checkout-cause.txt
+```
+
+Sửa path của liveness probe và thêm readiness probe bằng `kubectl -n obs edit deployment checkout`. Manifest đầy đủ sau khi sửa:
+
+```yaml title="checkout.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: obs
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.28
+        ports:
+        - containerPort: 80
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          periodSeconds: 5
+```
+
+```bash
+kubectl -n obs rollout status deployment/checkout
+kubectl -n obs get pods -l app=checkout -w
+```
+
+Các Pod mới chuyển sang `1/1 Ready` và cột `RESTARTS` vẫn là 0. Xem bài [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks) và [Debug Pod](/learn/kubernetes/troubleshooting/debugging-pods).
+
+Setup để luyện tập. Apply manifest ở trên nhưng đặt `path: /healthz` cho liveness probe và bỏ readiness probe.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 7: Sửa manifest dùng API version đã bị gỡ bỏ">
+
+Namespace: `reports`. File `/opt/legacy/report.yaml` được viết cho một cluster cũ:
+
+```yaml title="/opt/legacy/report.yaml"
+apiVersion: batch/v1beta1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: reports
+spec:
+  schedule: "0 1 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date | tee -a /reports/run.log"]
+            volumeMounts:
+            - name: reports
+              mountPath: /reports
+          volumes:
+          - name: reports
+            persistentVolumeClaim:
+              claimName: reports
+---
+apiVersion: extensions/v1beta1
+kind: Deployment
+metadata:
+  name: report-viewer
+  namespace: reports
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: report-viewer
+    spec:
+      containers:
+      - name: viewer
+        image: nginx:1.28
+```
+
+- Ghi bản đã sửa vào `/opt/legacy/report-fixed.yaml` sao cho chạy được trên Kubernetes v1.38. CronJob không được tạo Job mới khi Job trước vẫn đang chạy.
+- Tạo PersistentVolumeClaim `reports` (1Gi, `ReadWriteOnce`, StorageClass mặc định) rồi apply file đã sửa.
+- Chạy ngay một Job từ CronJob với tên `manual-1` và kiểm tra rằng Job chạy thành công.
+
+<Solution>
+
+`kubectl apply` với file cũ sẽ lỗi, vì API server không còn phục vụ CronJob `batch/v1beta1` và Deployment `extensions/v1beta1`. Hãy hỏi cluster xem nó phục vụ version nào:
+
+```bash
+kubectl api-resources | grep -E '^(cronjobs|deployments) '
+kubectl explain cronjob | head -n 3
+kubectl explain deployment.spec.selector | head -n 5
+```
+
+CronJob chuyển sang `batch/v1` mà không có thay đổi đáng kể. Deployment chuyển sang `apps/v1`, và ở đó `spec.selector` là bắt buộc và phải khớp label của template:
+
+```yaml title="/opt/legacy/report-fixed.yaml"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: reports
+spec:
+  schedule: "0 1 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date | tee -a /reports/run.log"]
+            volumeMounts:
+            - name: reports
+              mountPath: /reports
+          volumes:
+          - name: reports
+            persistentVolumeClaim:
+              claimName: reports
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-viewer
+  namespace: reports
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-viewer
+  template:
+    metadata:
+      labels:
+        app: report-viewer
+    spec:
+      containers:
+      - name: viewer
+        image: nginx:1.28
+```
+
+```yaml title="reports-pvc.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reports
+  namespace: reports
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl create namespace reports
+kubectl apply -f reports-pvc.yaml -f /opt/legacy/report-fixed.yaml
+kubectl -n reports create job manual-1 --from=cronjob/nightly-report
+kubectl -n reports wait --for=condition=complete job/manual-1 --timeout=90s
+kubectl -n reports logs job/manual-1
+kubectl -n reports get pvc reports
+```
+
+Job in ra ngày giờ và claim ở trạng thái `Bound`. PVC không khai báo `storageClassName`, nên StorageClass mặc định sẽ provision nó. Plugin `kubectl convert` có thể viết lại manifest cũ, nhưng nó không được cài sẵn, vì vậy hãy sẵn sàng sửa bằng tay. Xem bài [API Version và Deprecation](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) và [Job và CronJob](/learn/kubernetes/workloads/jobs-and-cronjobs).
+
+</Solution>
+
+</Lab>
+
+## Application Environment, Configuration và Security
+
+<Lab title="Task 8: ConfigMap và Secret trong namespace có quota">
+
+Namespace: `config`.
+
+Setup:
+
+```bash
+kubectl create namespace config
+kubectl -n config create quota config-quota \
+  --hard=requests.cpu=1,requests.memory=1Gi,limits.cpu=2,limits.memory=2Gi,pods=5
+```
+
+- Tạo ConfigMap `app-settings` với `MODE=production` và `PAGE_SIZE=50`.
+- Tạo Secret `db-cred` với `username=app` và `password=changeme-123`.
+- Tạo Pod `settings-reader` (`busybox:1.36`, command `sleep 3600`). Pod nạp mọi key của `app-settings` thành environment variable, lấy biến `DB_USER` từ key `username` của `db-cred`, và mount `db-cred` ở chế độ chỉ đọc tại `/etc/db` với file mode `0400`.
+- Quota phải chấp nhận Pod này.
+
+<Solution>
+
+```bash
+kubectl -n config create configmap app-settings --from-literal=MODE=production --from-literal=PAGE_SIZE=50
+kubectl -n config create secret generic db-cred --from-literal=username=app --from-literal=password=changeme-123
+kubectl -n config describe quota config-quota
+```
+
+Quota giới hạn `requests.cpu`, `requests.memory`, `limits.cpu` và `limits.memory`. Khi một quota theo dõi một compute resource, API server từ chối mọi Pod mới không khai báo resource đó. Vì vậy container cần request và limit cho cả CPU lẫn memory:
+
+```yaml title="settings-reader.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: settings-reader
+  namespace: config
+spec:
+  containers:
+  - name: reader
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    envFrom:
+    - configMapRef:
+        name: app-settings
+    env:
+    - name: DB_USER
+      valueFrom:
+        secretKeyRef:
+          name: db-cred
+          key: username
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+    volumeMounts:
+    - name: db
+      mountPath: /etc/db
+      readOnly: true
+  volumes:
+  - name: db
+    secret:
+      secretName: db-cred
+      defaultMode: 0400
+```
+
+```bash
+kubectl apply -f settings-reader.yaml
+kubectl -n config exec settings-reader -- env | grep -E 'MODE|PAGE_SIZE|DB_USER'
+kubectl -n config exec settings-reader -- ls -lL /etc/db
+kubectl -n config describe quota config-quota
+```
+
+Các biến hiện đủ ba giá trị, hai file `username` và `password` có mode `-r--------`, và quota ghi nhận request và limit của Pod là đã dùng. Xem bài [Secret](/learn/kubernetes/configuration/secrets) và [LimitRange và ResourceQuota](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 9: ServiceAccount, RBAC và security context">
+
+Namespace: `secure`.
+
+- Tạo ServiceAccount `pod-lister`, Role `pod-reader` cho phép `get`, `list` và `watch` trên Pod, và RoleBinding `pod-lister-binding` để gắn chúng với nhau.
+- Tạo Pod `auditor` (`busybox:1.36`, command `sleep 3600`) dùng ServiceAccount `pod-lister`.
+- Pod chạy với user 1000 và group 3000, không được chạy bằng root, dùng seccomp profile `RuntimeDefault` và có root file system chỉ đọc. Container bỏ mọi capability và không thể leo thang đặc quyền. Pod có một `emptyDir` ghi được tại `/tmp`.
+
+<Solution>
+
+```bash
+kubectl create namespace secure
+kubectl -n secure create serviceaccount pod-lister
+kubectl -n secure create role pod-reader --verb=get,list,watch --resource=pods
+kubectl -n secure create rolebinding pod-lister-binding --role=pod-reader --serviceaccount=secure:pod-lister
+```
+
+Thiết lập user, group và seccomp có thể đặt ở cấp Pod. `capabilities`, `allowPrivilegeEscalation` và `readOnlyRootFilesystem` chỉ có ở cấp container:
+
+```yaml title="auditor.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: auditor
+  namespace: secure
+spec:
+  serviceAccountName: pod-lister
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: auditor
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  volumes:
+  - name: tmp
+    emptyDir: {}
+```
+
+```bash
+kubectl apply -f auditor.yaml
+kubectl -n secure exec auditor -- id
+kubectl -n secure exec auditor -- touch /test-file
+kubectl -n secure exec auditor -- touch /tmp/test-file
+kubectl -n secure exec auditor -- ls /var/run/secrets/kubernetes.io/serviceaccount
+kubectl auth can-i list pods -n secure --as=system:serviceaccount:secure:pod-lister
+kubectl auth can-i delete pods -n secure --as=system:serviceaccount:secure:pod-lister
+```
+
+`id` hiện `uid=1000` và `gid=3000`. Ghi vào `/` thất bại với lỗi read only file system, còn ghi vào `/tmp` thì thành công. Thư mục token tồn tại, `list` trả về `yes` và `delete` trả về `no`. Xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts) và [Security Context](/learn/kubernetes/security/security-contexts).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 10: Dùng một custom resource">
+
+Namespace: `data`. Một team đã cài CustomResourceDefinition cho việc backup.
+
+Setup:
+
+```yaml title="backup-crd.yaml"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backups.demo.example.com
+spec:
+  group: demo.example.com
+  scope: Namespaced
+  names:
+    plural: backups
+    singular: backup
+    kind: Backup
+    shortNames: ["bk"]
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: ["schedule", "target"]
+            properties:
+              schedule:
+                type: string
+              target:
+                type: string
+              retentionDays:
+                type: integer
+                minimum: 1
+                default: 7
+```
+
+- Tìm group, version, kind và short name của resource, rồi ghi các field bắt buộc trong `spec` của nó vào `/opt/backup-required.txt`, mỗi field một dòng.
+- Tạo Backup `nightly-db` trong namespace `data` với schedule `0 2 * * *`, target `postgres` và thời gian giữ 14 ngày.
+
+<Solution>
+
+Tìm hiểu resource thông qua API, giống như với resource do một operator cài:
+
+```bash
+kubectl apply -f backup-crd.yaml
+kubectl api-resources --api-group=demo.example.com
+kubectl explain backup.spec
+kubectl get crd backups.demo.example.com -o jsonpath='{.spec.versions[0].schema.openAPIV3Schema.properties.spec.required[*]}' \
+  | tr ' ' '\n' > /opt/backup-required.txt
+cat /opt/backup-required.txt
+```
+
+`api-resources` hiện short name `bk`, API version `demo.example.com/v1` và kind `Backup`. File liệt kê `schedule` và `target`. Tạo object:
+
+```yaml title="nightly-db.yaml"
+apiVersion: demo.example.com/v1
+kind: Backup
+metadata:
+  name: nightly-db
+  namespace: data
+spec:
+  schedule: "0 2 * * *"
+  target: postgres
+  retentionDays: 14
+```
+
+```bash
+kubectl create namespace data
+kubectl apply -f nightly-db.yaml
+kubectl -n data get bk
+kubectl -n data get backup nightly-db -o yaml
+```
+
+Hãy đặt schedule trong dấu nháy. YAML vẫn đọc `0 2 * * *` là chuỗi khi không có nháy, nhưng một schedule như `*/5 * * * *` bắt đầu bằng `*`, ký tự mà YAML hiểu là alias. API server kiểm tra object theo schema, nên `retentionDays: 0` sẽ bị từ chối. Khi không có controller, object chỉ lưu dữ liệu. Xem bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+</Solution>
+
+</Lab>
+
+## Services và Networking
+
+<Lab title="Task 11: Sửa Service và expose nó bằng Ingress">
+
+Namespace: `store`. Deployment `catalog` chạy các Pod `nginx:1.28` mang label `app=catalog` và lắng nghe trên port 80. Service `catalog` trên port 80 không phản hồi.
+
+- Sửa Service mà không đổi Deployment.
+- Tạo Ingress `catalog` với IngressClass `public`. Ingress gửi mọi request cho host `catalog.example.com` tới Service `catalog` trên port 80.
+
+Tiêu chí chấm: một request từ một Pod tạm tới `http://catalog.store` trả về trang của nginx, và một request tới Ingress controller kèm header `Host: catalog.example.com` cũng vậy.
+
+<Solution>
+
+Kiểm tra chuỗi kết nối từ Service tới Pod:
+
+```bash
+kubectl -n store get pods -l app=catalog -o wide
+kubectl -n store get endpointslices -l kubernetes.io/service-name=catalog
+kubectl -n store get service catalog -o yaml | grep -A 4 'ports:'
+```
+
+EndpointSlice có IP của các Pod, nên selector đúng. Nhưng Service gửi traffic tới `targetPort: 8080`, trong khi nginx lắng nghe trên port 80. Sửa port rồi thử lại:
+
+```bash
+kubectl -n store patch service catalog -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+kubectl -n store run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://catalog.store
+```
+
+Tạo Ingress. Trong `kubectl create ingress`, path kết thúc bằng `*` sẽ có path type `Prefix`:
+
+```bash
+kubectl -n store create ingress catalog --class=public --rule="catalog.example.com/*=catalog:80"
+kubectl -n store get ingress catalog
+kubectl -n store describe ingress catalog
+```
+
+Gửi request tới địa chỉ của Ingress controller kèm đúng host header:
+
+```bash
+ING=$(kubectl -n store get ingress catalog -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl -s -H "Host: catalog.example.com" "http://$ING/" | head -n 5
+```
+
+Nếu cột `ADDRESS` vẫn trống, hãy kiểm tra IngressClass có tồn tại hay không bằng `kubectl get ingressclass`. Xem bài [Ingress](/learn/kubernetes/services-networking/ingress) và [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Setup để luyện tập:
+
+```bash
+kubectl create namespace store
+kubectl -n store create deployment catalog --image=nginx:1.28 --replicas=2
+kubectl -n store create service clusterip catalog --tcp=80:8080
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 12: NetworkPolicy cho backend">
+
+Namespace: `team-a`. Các Pod mang label `app=frontend`, `app=backend` (port 80) và `app=db` (port 5432) chạy phía sau các Service cùng tên.
+
+Tạo NetworkPolicy `backend-policy` cho các Pod `app=backend`:
+
+- Traffic đi vào chỉ được phép từ các Pod `app=frontend` trong cùng namespace, trên TCP port 80.
+- Traffic đi ra chỉ được phép tới các Pod `app=db` trên TCP port 5432, và tới DNS trên UDP và TCP port 53.
+
+<Solution>
+
+```yaml title="backend-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-policy
+  namespace: team-a
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: 80
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: db
+    ports:
+    - protocol: TCP
+      port: 5432
+  - ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+```
+
+Rule egress thứ hai không có `to`, nên nó cho phép port 53 tới mọi đích, kể cả các Pod DNS của cluster. Thiếu rule này, backend không phân giải được tên `db`.
+
+```bash
+kubectl apply -f backend-policy.yaml
+kubectl -n team-a run t-front --rm -it --restart=Never --image=busybox:1.36 --labels=app=frontend \
+  -- wget -qO- -T 2 http://backend
+kubectl -n team-a run t-other --rm -it --restart=Never --image=busybox:1.36 --labels=app=other \
+  -- wget -qO- -T 2 http://backend
+kubectl -n team-a run t-back --rm -it --restart=Never --image=busybox:1.36 --labels=app=backend \
+  -- sh -c 'nslookup db.team-a.svc.cluster.local && wget -qO- -T 2 http://frontend'
+```
+
+Lần thử đầu nhận được trang của backend, lần thử thứ hai kết thúc bằng timeout. Ở lần thử thứ ba, Pod mang label backend nên policy áp dụng cho nó: `nslookup` thành công còn request tới `frontend` bị timeout. Xem bài [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
+
+</Solution>
+
+</Lab>
+
+<Callout type="tip">
+Sau mỗi task, hãy chạy một lệnh chứng minh kết quả: `kubectl get` với `-o jsonpath`, `kubectl auth can-i`, hoặc một request từ một Pod tạm. Việc này mất mười giây và bắt được lỗi gõ sai tên hay sai namespace.
+</Callout>
+
+## Tóm tắt
+
+- Mười hai task đi theo tỷ trọng của CKAD: hai cho design và build, ba cho deployment, hai cho observability, ba cho configuration và security, và hai cho networking.
+- Lời giải nhanh bắt đầu từ một generator (`kubectl create ... --dry-run=client -o yaml`) và chỉ thêm những field mà generator không đặt được.
+- Nhiều task giấu một chi tiết làm hỏng kết quả: quota đòi hỏi limit, `targetPort` của Service, thiếu rule egress cho DNS, hoặc value bị reset khi upgrade một Helm release.
+- Lặp lại các task cho tới khi mỗi task mất dưới sáu phút, rồi chuyển sang exam simulator.

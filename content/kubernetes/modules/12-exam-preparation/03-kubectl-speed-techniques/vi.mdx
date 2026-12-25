@@ -1,0 +1,285 @@
+---
+title: Kỹ thuật thao tác nhanh với kubectl
+description: Generate YAML thay vì gõ tay, đổi object bằng một lệnh, truy vấn bằng jsonpath và kiểm tra nhanh mọi task trong kỳ thi CKA và CKAD.
+---
+
+Cả hai kỳ thi cho bạn khoảng 6 đến 8 phút cho mỗi task. Phần lớn thời gian đó mất vào việc gõ tay YAML, tìm tên field hoặc sửa indentation. Bài này giới thiệu các thói quen dùng `kubectl` để bỏ bớt những việc đó: generate, sửa, apply, kiểm tra.
+
+## Workflow
+
+```mermaid Generate, sửa, apply, kiểm tra
+flowchart TD
+    task["Đọc task"] --> gen{"Có generator của kubectl không?"}
+    gen -->|"có"| dry["kubectl create hoặc run<br/>với --dry-run=client -o yaml"]
+    gen -->|"không"| docs["Copy manifest từ kubernetes.io/docs"]
+    dry --> edit["Sửa file bằng vim"]
+    docs --> edit
+    edit --> apply["kubectl apply -f"]
+    apply --> verify{"get, describe, logs, can-i:<br/>đã khớp với task chưa?"}
+    verify -->|"chưa"| edit
+    verify -->|"rồi"| done["exit về base host"]
+```
+
+Với thay đổi đơn giản thì không cần file: `kubectl set`, `kubectl scale`, `kubectl label` và `kubectl patch` đổi một object đang chạy chỉ bằng một lệnh.
+
+## Chuẩn bị shell
+
+Trong môi trường thi, các host của task đã có sẵn `kubectl` kèm alias `k` và Bash autocompletion. Trên máy của bạn, hãy cài đặt theo cách mà trang [kubectl Quick Reference](https://kubernetes.io/docs/reference/kubectl/quick-reference/) hướng dẫn. Package `bash-completion` phải được cài trước.
+
+```bash
+source <(kubectl completion bash)
+echo "source <(kubectl completion bash)" >> ~/.bashrc
+alias k=kubectl
+complete -o default -F __start_kubectl k
+```
+
+Sau đó thêm hai biến shell. Hai biến này không thuộc `kubectl` mà chỉ giúp bạn gõ ít hơn. Khi bắt đầu bài thi, bạn đặt lại chúng:
+
+```bash
+export do="--dry-run=client -o yaml"
+export now="--force --grace-period=0"
+```
+
+```bash
+k run web --image=nginx:1.29 $do > web-pod.yaml
+k delete pod web $now
+```
+
+Hãy bấm Tab thường xuyên. Completion điền sẵn lệnh, flag, loại resource và tên các object trong cluster, nhờ vậy bạn cũng ít gõ sai hơn.
+
+## Generate YAML
+
+`--dry-run=client` dựng object ngay trên máy của bạn và không gửi gì lên API server. Thêm `-o yaml`, bạn có một manifest để lưu, sửa và apply.
+
+| Resource | Generator |
+| --- | --- |
+| Pod | `k run web --image=nginx:1.29 --port=80 --labels=app=web $do` |
+| Deployment | `k create deployment web --image=nginx:1.29 --replicas=3 --port=80 $do` |
+| Service từ một object có sẵn | `k expose deployment web --port=80 --target-port=8080 --type=NodePort $do` |
+| Service không gắn workload | `k create service clusterip web --tcp=80:8080 $do` |
+| Job | `k create job backup --image=busybox:1.36 $do -- sh -c "date"` |
+| CronJob | `k create cronjob report --image=busybox:1.36 --schedule="*/5 * * * *" $do -- date` |
+| ConfigMap | `k create configmap app-config --from-literal=LOG_LEVEL=debug --from-file=app.conf $do` |
+| Secret | `k create secret generic db-pass --from-literal=password=s3cret $do` |
+| TLS Secret | `k create secret tls web-tls --cert=tls.crt --key=tls.key $do` |
+| ServiceAccount | `k create serviceaccount app-sa $do` |
+| Role | `k create role pod-reader --verb=get,list,watch --resource=pods $do` |
+| RoleBinding | `k create rolebinding pod-reader --role=pod-reader --serviceaccount=demo:app-sa $do` |
+| ClusterRole | `k create clusterrole node-reader --verb=get,list --resource=nodes $do` |
+| ClusterRoleBinding | `k create clusterrolebinding node-reader --clusterrole=node-reader --user=jane $do` |
+| Ingress | `k create ingress web --class=nginx --rule="web.example.com/*=web:80" $do` |
+| Namespace | `k create namespace demo $do` |
+| ResourceQuota | `k create quota demo-quota --hard=pods=10,requests.cpu=2,requests.memory=4Gi $do` |
+| PriorityClass | `k create priorityclass high --value=1000 --description="high priority" $do` |
+| PodDisruptionBudget | `k create poddisruptionbudget web-pdb --selector=app=web --min-available=2 $do` |
+| HorizontalPodAutoscaler | `k autoscale deployment web --min=2 --max=5 --cpu=80% $do` |
+| Token của ServiceAccount | `k create token app-sa --duration=1h` (in ra token, không tạo object nào) |
+
+Hai quy tắc giúp tránh nhiều lỗi:
+
+- **Flag đặt trước `--`.** Trong `kubectl create job`, `kubectl create cronjob` và `kubectl create deployment`, mọi thứ sau `--` trở thành `command` của container. Trong `kubectl run`, phần đó trở thành `args`, hoặc `command` nếu bạn thêm flag `--command`.
+- **Namespace nằm trong lệnh.** Thêm `-n demo` vào generator, manifest sẽ có `namespace: demo` trong metadata.
+
+## Resource không có generator
+
+Một số kind không có subcommand `kubectl create`. Hãy copy manifest từ tài liệu rồi đổi tên. Những trang sau có ví dụ đầy đủ:
+
+| Resource | Copy từ đâu |
+| --- | --- |
+| PersistentVolume, PersistentVolumeClaim | [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) |
+| StorageClass | [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) |
+| NetworkPolicy | [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) |
+| HPA có `behavior` hoặc nhiều metric | [HorizontalPodAutoscaler Walkthrough](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/) |
+| Gateway, HTTPRoute | [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) và [HTTP routing](https://gateway-api.sigs.k8s.io/guides/http-routing/) |
+| StatefulSet | [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) |
+
+DaemonSet rất giống Deployment, vì vậy hãy generate một Deployment rồi sửa nó:
+
+```bash
+k create deployment agent --image=busybox:1.36 $do -- sleep 3600 > agent.yaml
+vim agent.yaml
+```
+
+Trong file, đổi `kind: Deployment` thành `kind: DaemonSet` và xóa các dòng `replicas`, `strategy` và `status`. Selector và Pod template giữ nguyên. Xem bài [DaemonSet](/learn/kubernetes/workloads/daemonsets).
+
+## Tìm field thật nhanh
+
+`kubectl explain` đọc schema từ API server, nên nó luôn khớp với version của cluster. Với `--recursive`, lệnh này in ra cả cây field, và `grep` giúp tìm field trong đó:
+
+```bash
+k explain pod.spec.containers.securityContext
+k explain deployment.spec.strategy --recursive
+k explain pod.spec --recursive | grep -i -A3 tolerations
+```
+
+Dùng đường dẫn có dấu chấm để đi xuống từng cấp. Output còn cho biết kiểu của từng field, ví dụ `<[]Object>` là một list, nhờ vậy bạn biết có cần dấu `-` trong YAML hay không.
+
+## Thay đổi object đang chạy
+
+### Các lệnh set
+
+`kubectl set` thay đổi một phần của workload, và với Deployment thì nó kích hoạt một rollout:
+
+```bash
+k set image deployment/web nginx=nginx:1.29
+k set resources deployment/web -c nginx --requests=cpu=100m,memory=128Mi --limits=cpu=200m,memory=256Mi
+k set env deployment/web LOG_LEVEL=debug
+k set env deployment/web --from=configmap/app-config
+k set serviceaccount deployment web app-sa
+```
+
+`kubectl scale --replicas=5 deployment/web` và `kubectl label pod web tier=front` cũng chỉ là một dòng lệnh.
+
+### Patch
+
+`kubectl patch` đổi một field mà không cần editor. Kiểu mặc định là strategic merge patch:
+
+```bash
+k patch pv pv-data -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+k patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"nginx:1.29"}]}}}}'
+```
+
+### Edit và replace
+
+`kubectl edit` mở object đang chạy trong editor và lưu lại khi bạn đóng editor. Nhiều field của một Pod đang chạy không thể thay đổi, ví dụ volume hoặc command. Khi lần sửa thất bại, `kubectl` giữ thay đổi của bạn trong một file tạm và in ra đường dẫn của file đó. Hãy tạo lại Pod từ file này:
+
+```bash
+k replace --force -f /tmp/kubectl-edit-1234567.yaml
+```
+
+`replace --force` xóa object rồi tạo lại. Hãy dùng nó cho Pod đứng riêng (bare Pod). Với Deployment, hãy sửa Pod template, rồi Deployment sẽ tự thay các Pod cho bạn.
+
+<Callout type="warning" title="Force deletion có rủi ro">
+`--grace-period=0` chỉ được phép dùng khi đi cùng `--force`. API object biến mất ngay lập tức, không chờ container dừng. Các process vẫn có thể chạy trên node thêm một lúc. Khi thi, hãy dùng nó cho Pod đứng riêng mà bạn sẽ tạo lại. Đừng dùng với Pod của StatefulSet hoặc Pod ghi vào storage dùng chung.
+</Callout>
+
+## Namespace và context
+
+Đặt namespace của task một lần, mọi lệnh sau đó đều dùng namespace này:
+
+```bash
+k config set-context --current --namespace=demo
+k config view --minify | grep namespace
+```
+
+Đặt lại namespace khi bắt đầu task tiếp theo. Để sót namespace của task trước là một lý do mất điểm phổ biến. Xem bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+## Truy vấn output
+
+`-o jsonpath` và `-o custom-columns` in ra đúng những field mà task hỏi. Nhiều task yêu cầu ghi đáp án vào một file:
+
+```bash
+# Tên mọi Pod trên một dòng
+k get pods -o jsonpath='{.items[*].metadata.name}'
+
+# Mỗi Pod một dòng, kèm node của nó
+k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'
+
+# Internal IP của mọi node
+k get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
+
+# Decode một key của Secret
+k get secret db-pass -o jsonpath='{.data.password}' | base64 -d
+
+# Bảng với các cột do bạn chọn
+k get pods -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[*].image,NODE:.spec.nodeName'
+
+# Sắp xếp rồi ghi đáp án vào file
+k get pods -A --sort-by=.metadata.creationTimestamp > /opt/answer.txt
+```
+
+Trang [JSONPath Support](https://kubernetes.io/docs/reference/kubectl/jsonpath/) liệt kê cú pháp. JSONPath của kubectl không hỗ trợ regular expression. Thay vào đó, hãy lọc output bằng `grep`.
+
+## Cấu hình vim để sửa YAML
+
+Tab làm hỏng YAML. Hãy thêm các thiết lập sau vào `~/.vimrc` trên mọi host mà bạn cần sửa file:
+
+```bash
+echo 'set expandtab tabstop=2 shiftwidth=2' >> ~/.vimrc
+```
+
+Với các thiết lập này, phím Tab chèn hai space, còn `>` và `<` trong visual mode dịch một khối đi hai space. Trước khi dán manifest copy từ tài liệu, gõ `:set paste` để vim không tự thêm indentation. Dán xong thì gõ `:set nopaste`.
+
+Đừng trông chờ vào tmux. Hướng dẫn của kỳ thi không liệt kê nó trong danh sách tool. Nếu cần, hãy mở thêm cửa sổ terminal trên desktop.
+
+<Callout type="exam">
+Tìm tài liệu trong trình duyệt của desktop thi bằng ô tìm kiếm của kubernetes.io, dùng từ khóa là tên kind và nội dung task, ví dụ "NetworkPolicy" hoặc "configure liveness probe". Các trang trong mục "Tasks" có manifest đầy đủ. Copy bằng Ctrl+C trong trình duyệt và dán bằng Ctrl+Shift+V trong terminal.
+</Callout>
+
+## Kiểm tra kết quả
+
+Task chỉ được tính khi kết quả tồn tại và hoạt động. Hãy kiểm tra trước khi rời host:
+
+```bash
+k get deployment web -o wide
+k describe pod web | tail -20
+k logs deployment/web
+k auth can-i list pods -n demo --as=system:serviceaccount:demo:app-sa
+k run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://web.demo:80
+k apply -f web.yaml --dry-run=server
+```
+
+Lệnh cuối gửi file lên API server để validate và chạy admission nhưng không lưu gì cả. Nó phát hiện tên field sai hoặc API version sai trước khi bạn apply thật.
+
+## Luyện tập có bấm giờ
+
+<Lab title="Tám lệnh trong tám phút">
+
+Bạn cần một cluster và namespace `demo`. Bấm giờ 8 phút. Viết từng lệnh mà không nhìn bài học, sau đó so sánh với lời giải.
+
+1. Generate manifest của Pod `api` dùng image `nginx:1.29`, label `tier=api` và port 80, rồi lưu vào `api.yaml`.
+2. Tạo Deployment `web` có 3 replica dùng `nginx:1.28`.
+3. Expose `web` thành một ClusterIP Service ở port 80.
+4. Đổi image của `web` thành `nginx:1.29` và chờ rollout hoàn tất.
+5. Tạo CronJob `ping` chạy `date` mỗi phút bằng `busybox:1.36`.
+6. Cho phép ServiceAccount `app-sa` (hãy tạo nó) list Pod trong `demo` và chứng minh điều đó.
+7. In tên và node của mọi Pod, mỗi Pod một dòng, vào `/tmp/pods.txt`.
+8. Xóa Pod `api` ngay lập tức, bỏ qua grace period.
+
+<Solution>
+
+```bash
+k config set-context --current --namespace=demo
+
+# 1
+k run api --image=nginx:1.29 --labels=tier=api --port=80 --dry-run=client -o yaml > api.yaml
+k apply -f api.yaml
+
+# 2
+k create deployment web --image=nginx:1.28 --replicas=3
+
+# 3
+k expose deployment web --port=80
+
+# 4
+k set image deployment/web nginx=nginx:1.29
+k rollout status deployment/web
+
+# 5
+k create cronjob ping --image=busybox:1.36 --schedule="* * * * *" -- date
+
+# 6
+k create serviceaccount app-sa
+k create role pod-reader --verb=list --resource=pods
+k create rolebinding pod-reader --role=pod-reader --serviceaccount=demo:app-sa
+k auth can-i list pods --as=system:serviceaccount:demo:app-sa
+
+# 7
+k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}' > /tmp/pods.txt
+
+# 8
+k delete pod api --force --grace-period=0
+```
+
+Container của Deployment do `kubectl create deployment` tạo ra được đặt tên theo image, ở đây là `nginx`. Vì vậy bước 4 dùng `nginx=nginx:1.29`. Hãy lặp lại bài luyện cho tới khi bạn xong trong chưa đầy 8 phút.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Generate manifest bằng `--dry-run=client -o yaml`, còn những kind không có generator thì copy từ kubernetes.io/docs.
+- Thay đổi object đang chạy bằng `kubectl set`, `scale`, `label` và `patch`. Chỉ dùng `replace --force` để tạo lại một Pod đứng riêng.
+- Tìm field bằng `kubectl explain --recursive | grep`, truy vấn output bằng jsonpath và custom-columns.
+- Đặt namespace khi bắt đầu mỗi task, cho vim dùng space và kiểm tra mọi kết quả trước khi rời host.
