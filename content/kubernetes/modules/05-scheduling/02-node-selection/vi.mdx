@@ -14,8 +14,8 @@ Node nào cũng có label. Kubelet gắn sẵn một bộ label chuẩn:
 | `kubernetes.io/hostname` | Host name của node. Thường trùng với tên node, nhưng không phải lúc nào cũng vậy. |
 | `kubernetes.io/os` | Hệ điều hành, ví dụ `linux`. |
 | `kubernetes.io/arch` | Kiến trúc CPU, ví dụ `amd64` hoặc `arm64`. |
-| `topology.kubernetes.io/zone` | Zone của node. Được gắn khi cluster dùng cloud provider, hoặc do bạn tự gắn. |
-| `topology.kubernetes.io/region` | Region của node. Được gắn khi cluster dùng cloud provider, hoặc do bạn tự gắn. |
+| `topology.kubernetes.io/zone` | Zone của node. Một zone là nhóm máy có thể cùng ngừng chạy khi có sự cố, ví dụ một data center. Label này được gắn khi cluster dùng cloud provider, hoặc do bạn tự gắn. |
+| `topology.kubernetes.io/region` | Region của node, tức khu vực địa lý gồm nhiều zone. Cách gắn giống label zone. |
 | `node.kubernetes.io/instance-type` | Loại máy, nếu kubelet biết thông tin này. |
 
 kubeadm còn gắn `node-role.kubernetes.io/control-plane` cho các control plane node. Bạn gắn label riêng bằng `kubectl label`:
@@ -195,14 +195,15 @@ Tên các field dài và dễ gõ sai. Nếu task chỉ yêu cầu "schedule Pod
 
 ## Thực hành
 
-<Lab title="Đặt Pod bằng node label và anti-affinity">
+<Lab title="Đặt Pod bằng node label, node affinity và anti-affinity">
 
-Dùng một cluster có một control plane node và hai worker `worker1`, `worker2`.
+Dùng một cluster có một control plane node và hai worker `worker1`, `worker2`. Trên cluster kind, hai worker là `kind-worker` và `kind-worker2`.
 
 1. Gắn label `disktype=ssd` cho `worker1`.
 2. Tạo một Pod tên `fast` với image `nginx:1.29`, chỉ chạy được trên node có label `disktype=ssd`.
-3. Tạo một Deployment tên `api` có 2 replica dùng image `nginx:1.29`. Hai replica không bao giờ được chạy trên cùng một node.
-4. Scale `api` lên 3 replica rồi giải thích điều bạn thấy.
+3. Tạo một Pod tên `fast-zone` với image `nginx:1.29`. Pod chỉ chạy được trên node có `disktype` là `ssd` hoặc `nvme`. Trong số các node đó, scheduler ưu tiên zone `zone-a`.
+4. Tạo một Deployment tên `api` có 2 replica dùng image `nginx:1.29`. Hai replica không bao giờ được chạy trên cùng một node.
+5. Scale `api` lên 3 replica rồi giải thích điều bạn thấy.
 
 <Solution>
 
@@ -240,6 +241,41 @@ kubectl get pod fast -o wide
 ```
 
 Cột `NODE` hiển thị `worker1`.
+
+`nodeSelector` chỉ nhận một giá trị cho mỗi label. Điều kiện "`ssd` hoặc `nvme`" cần node affinity với operator `In`:
+
+```yaml title="fast-zone.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast-zone
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: disktype
+                operator: In
+                values: ["ssd", "nvme"]
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 50
+          preference:
+            matchExpressions:
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values: ["zone-a"]
+  containers:
+    - name: fast-zone
+      image: nginx:1.29
+```
+
+```bash
+kubectl apply -f fast-zone.yaml
+kubectl get pod fast-zone -o wide
+```
+
+Pod này cũng chạy trên `worker1`. Không node nào có label zone, nhưng rule ưu tiên không bao giờ chặn Pod.
 
 Sinh manifest cho Deployment:
 
@@ -296,7 +332,7 @@ Pod thứ ba vẫn ở trạng thái `Pending`. Mỗi worker đã chạy một P
 Dọn dẹp:
 
 ```bash
-kubectl delete pod fast
+kubectl delete pod fast fast-zone
 kubectl delete deployment api
 kubectl label node worker1 disktype-
 ```
