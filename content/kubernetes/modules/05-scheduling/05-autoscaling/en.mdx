@@ -41,12 +41,21 @@ Example: 3 replicas use on average 90% CPU, and the target is 50%. The result is
 
 ### Create an HPA with one command
 
+The Deployment must exist, and its containers need a CPU request:
+
 ```bash
+kubectl create deployment web --image=nginx:1.29
+kubectl set resources deployment web --requests=cpu=100m,memory=64Mi
 kubectl autoscale deployment web --min=2 --max=10 --cpu=50%
 kubectl get hpa
 ```
 
-`--cpu=50%` targets 50% average utilization of the CPU request. A quantity such as `--cpu=500m` targets an average value instead. `--memory` works the same way. The HPA gets the name of the Deployment.
+`--cpu=50%` targets 50% average utilization of the CPU request. A quantity such as `--cpu=500m` targets an average value instead. `--memory` works the same way. The HPA gets the name of the Deployment. In the first seconds, `kubectl get hpa` shows `<unknown>` as the current value. Remove the example:
+
+```bash
+kubectl delete hpa web
+kubectl delete deployment web
+```
 
 ### The manifest
 
@@ -122,12 +131,35 @@ Do not use a VPA and an HPA on the same CPU or memory metric for the same worklo
 
 ### In-place resize
 
-Since Kubernetes v1.35, **in-place Pod resize** is stable. You can change the CPU and memory of a running container without recreating the Pod. With kubectl v1.32 or later, you patch the `resize` subresource:
+Since Kubernetes v1.35, **in-place Pod resize** is stable. You can change the CPU and memory of a running container without recreating the Pod. With kubectl v1.32 or later, you patch the `resize` subresource. Try it with this Pod:
+
+```yaml title="app.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+spec:
+  containers:
+    - name: app
+      image: nginx:1.29
+      resources:
+        requests:
+          cpu: 500m
+        limits:
+          cpu: 500m
+```
 
 ```bash
+kubectl apply -f app.yaml
+kubectl wait --for=condition=Ready pod/app --timeout=120s
 kubectl patch pod app --subresource resize --patch \
   '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"800m"},"limits":{"cpu":"800m"}}}]}}'
+kubectl get pod app -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+kubectl get pod app
+kubectl delete pod app
 ```
+
+The Pod keeps running, and `RESTARTS` stays 0. A resize cannot change the QoS class of the Pod. If you try this on a Pod without requests and limits, you get the error `Pod QOS Class may not change as a result of resizing`.
 
 The container field `resizePolicy` decides if a change restarts the container. The default is `NotRequired`. This feature is what the VPA uses in its in-place modes.
 

@@ -47,20 +47,36 @@ The scheduler counts **requests**, not real usage. A node with idle CPUs is full
 
 ## Pending Pods and FailedScheduling events
 
-When no node passes the filter, the Pod stays `Pending` and the scheduler writes a `FailedScheduling` event. The event says how many nodes failed and why:
+When no node passes the filter, the Pod stays `Pending` and the scheduler writes a `FailedScheduling` event. The event says how many nodes failed and why. This Pod asks for 100 CPUs, so it does not fit on a node:
+
+```yaml title="big.yaml" {9-11}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: big
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29
+      resources:
+        requests:
+          cpu: "100"
+```
 
 ```bash
-kubectl describe pod web
+kubectl apply -f big.yaml
+kubectl describe pod big
 kubectl get events --field-selector reason=FailedScheduling
+kubectl delete pod big
 ```
 
 The message is similar to this:
 
 ```text
-Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu.
+Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
 ```
 
-Read it as a count for each reason: one node has a taint that the Pod does not tolerate, and two nodes do not have enough unrequested CPU. A node can be counted more than once, for example when it lacks both CPU and memory. The message does not name the taint. Find it with `kubectl describe node`.
+Read it as a count for each reason: one node has a taint that the Pod does not tolerate, and two nodes do not have enough unrequested CPU. A node can be counted more than once, for example when it lacks both CPU and memory. The message does not name the taint. Find it with `kubectl describe node`. The part after `preemption:` says if it would help to remove Pods with a lower priority. Here it would not.
 
 | Text in the message | Usual fix |
 | --- | --- |
@@ -110,7 +126,7 @@ For each static Pod, the kubelet creates a **mirror Pod** in the API server. The
 
 ### Find the manifest directory
 
-The directory is the `staticPodPath` field of the kubelet configuration file. On a kubeadm cluster, the file is `/var/lib/kubelet/config.yaml` and the directory is `/etc/kubernetes/manifests`:
+The directory is the `staticPodPath` field of the kubelet configuration file. On a kubeadm cluster, the file is `/var/lib/kubelet/config.yaml` and the directory is `/etc/kubernetes/manifests`. Run these commands on the node:
 
 ```bash
 ps -ef | grep kubelet
@@ -156,10 +172,24 @@ spec:
       image: nginx:1.29
 ```
 
-`kubectl get pod gated` shows the status `SchedulingGated`. The scheduler starts to work on the Pod when all gates are removed:
+Create the Pod and look at its status:
+
+```bash
+kubectl apply -f gated.yaml
+kubectl get pod gated
+```
+
+```text
+NAME    READY   STATUS            RESTARTS   AGE
+gated   0/1     SchedulingGated   0          2s
+```
+
+The scheduler starts to work on the Pod when all gates are removed:
 
 ```bash
 kubectl patch pod gated --type=json -p='[{"op":"remove","path":"/spec/schedulingGates"}]'
+kubectl get pod gated
+kubectl delete pod gated
 ```
 
 ## Practice
@@ -223,6 +253,7 @@ Add the line `nodeName: worker2` under `spec:` in `manual.yaml`, then create the
 
 ```bash
 kubectl apply -f manual.yaml
+kubectl wait --for=condition=Ready pod/manual --timeout=120s
 kubectl get pod manual -o wide
 kubectl describe pod manual
 ```
@@ -236,7 +267,7 @@ ssh -t worker1 sudo rm /etc/kubernetes/manifests/static-web.yaml
 kubectl get pods
 ```
 
-After some seconds, `static-web-worker1` is gone.
+After some seconds, `static-web-worker1` is gone. Then delete the other Pod with `kubectl delete pod manual`.
 
 </Solution>
 
