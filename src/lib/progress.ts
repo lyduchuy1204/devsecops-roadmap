@@ -12,7 +12,7 @@ let cachedRaw: string | null = null
 let cachedValue: ProgressMap = EMPTY
 let storageBlocked = false
 
-function parseProgress(raw: string | null): ProgressMap {
+export function parseProgress(raw: string | null): ProgressMap {
   if (!raw) return EMPTY
   try {
     const data: unknown = JSON.parse(raw)

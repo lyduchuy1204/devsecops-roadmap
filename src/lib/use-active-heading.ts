@@ -17,7 +17,8 @@ export function useActiveHeading(items: TocItem[]): string | null {
 
     function update() {
       frame = 0
-      const passed = headings.filter((heading) => heading.getBoundingClientRect().top <= HEADER_OFFSET)
+      const visible = headings.filter((heading) => heading.getClientRects().length > 0)
+      const passed = visible.filter((heading) => heading.getBoundingClientRect().top <= HEADER_OFFSET)
       setActiveId(passed.at(-1)?.id ?? null)
     }
 
