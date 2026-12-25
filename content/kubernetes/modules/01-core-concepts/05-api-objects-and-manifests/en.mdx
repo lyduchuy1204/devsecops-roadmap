@@ -12,7 +12,7 @@ You send an object to `kube-apiserver`, which checks it and saves it in `etcd`. 
 - `spec`: the state you want. You write it.
 - `status`: the state that exists now. The control plane and the kubelet write it.
 
-Controllers work until the status matches the spec. [Cluster Architecture](/learn/kubernetes/core-concepts/cluster-architecture) shows this loop.
+Controllers work until the status matches the spec.
 
 <Diagram name="manifest-to-object" />
 
@@ -54,9 +54,22 @@ A manifest usually has four top-level fields:
 | `metadata` | Data that identifies the object: `name`, `namespace`, `labels`, `annotations`. |
 | `spec` | The state you want. Each kind has its own `spec` format. |
 
-Do not write `status` in a manifest. The system fills it in, together with metadata fields such as `uid` and `creationTimestamp`. To see the full object, run `kubectl get deployment web -n demo -o yaml`.
+The `spec` of a Deployment has these fields:
 
-A few kinds have no `spec`. A ConfigMap keeps its content in `data`, and a Role keeps it in `rules`.
+| Field | Meaning |
+| --- | --- |
+| `spec.replicas` | The number of Pods that the Deployment keeps running. |
+| `spec.selector.matchLabels` | The label that the Deployment uses to find its Pods. |
+| `spec.template` | The **Pod template**, the pattern for each new Pod. It has its own `metadata` and `spec`. |
+| `spec.template.metadata.labels` | The labels of each new Pod. They must match the selector. |
+| `spec.template.spec.containers` | The list of containers in each Pod. Each one needs a `name` and an `image`. |
+| `ports.containerPort` | The port on which the application listens. This is only information. The field does not open a port. |
+
+So the manifest has two `metadata` and two `spec` fields. The outer pair belongs to the Deployment, and the pair inside `template` belongs to each Pod. To change the containers of a Deployment, you always edit inside `spec.template`.
+
+Do not write `status` in a manifest. The system fills it in, together with metadata fields such as `uid` and `creationTimestamp`. When the Deployment exists, `kubectl get deployment web -n demo -o yaml` shows the full object.
+
+A few kinds have no `spec`. A ConfigMap stores settings of an application in `data`, and a Role lists allowed actions in `rules`.
 
 kubectl asks the API server for strict validation by default (`--validate=strict`). A typo such as `replica: 2` is rejected with an `unknown field` error, and nothing is saved.
 
@@ -67,7 +80,7 @@ The `apiVersion` field has the form `group/version`:
 - The **core** group has no name. Its objects use `apiVersion: v1`: Pod, Service, ConfigMap, Secret, Namespace, Node. The REST path is `/api/v1`.
 - Every other group has a name: `apps/v1` (Deployment, StatefulSet, DaemonSet), `batch/v1` (Job, CronJob), `networking.k8s.io/v1` (Ingress, NetworkPolicy), `rbac.authorization.k8s.io/v1` (Role, ClusterRole). The REST path is `/apis/GROUP/VERSION`.
 
-The version shows how stable the API is: `v1` is stable, `v1beta1` is beta, `v1alpha1` is alpha. [API versions and deprecations](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) explains the rules.
+You do not have to know all these kinds now. Later modules explain them. The version shows how stable the API is: `v1` is stable, `v1beta1` is beta, `v1alpha1` is alpha. [API versions and deprecations](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) explains the rules.
 
 Two words are easy to mix up:
 
@@ -90,7 +103,7 @@ services      svc          v1           true         Service
 deployments   deploy       apps/v1      true         Deployment
 ```
 
-The `NAMESPACED` column shows the scope. A **namespaced** resource lives inside a namespace: Pods, Deployments, Services, ConfigMaps. A **cluster-scoped** resource does not belong to any namespace: Nodes, Namespaces, PersistentVolumes, StorageClasses, ClusterRoles.
+The `NAMESPACED` column shows the scope. A **namespaced** resource lives inside a namespace: Pods, Deployments, Services, ConfigMaps. A **cluster-scoped** resource does not belong to any namespace: Nodes, Namespaces, PersistentVolumes and StorageClasses (storage), ClusterRoles (access rules for the whole cluster).
 
 ```bash
 kubectl api-resources --namespaced=false
@@ -108,7 +121,7 @@ The system also gives each object a `uid`, which is never used again in the same
 
 ## Namespaces
 
-A namespace groups objects inside one cluster. Names must be unique only inside a namespace, so two teams can each run a Deployment `web`. Access rules and quotas can also apply to one namespace: see [RBAC](/learn/kubernetes/security/rbac) and [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+A namespace groups objects inside one cluster. Names must be unique only inside a namespace, so two teams can each run a Deployment `web`. Access rules and quotas, which are upper limits for CPU, memory, or the number of objects, can also apply to one namespace: see [RBAC](/learn/kubernetes/security/rbac) and [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
 
 A new cluster has four namespaces:
 
@@ -145,15 +158,17 @@ kubectl get pods -n kube-system
 kubectl get pods -A
 ```
 
-In a manifest, set `metadata.namespace`. Without it, kubectl uses the namespace of the current context, which is `default` at the start. Change it so that you do not need `-n` in every command (see [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts)):
+In a manifest, set `metadata.namespace`. Without it, kubectl uses the namespace of the current **context**. A context is a set of three settings of kubectl: the cluster, the user, and the namespace. At the start, the namespace is `default`. Change it so that you do not need `-n` in every command (see [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts)):
 
 ```bash
 kubectl config set-context --current --namespace=demo
 kubectl config view --minify | grep namespace:
 ```
 
+The second command shows the namespace that kubectl uses now. The next examples run in `demo`. At the end of the lesson you set the namespace back to `default`.
+
 <Callout type="warning" title="Deleting a namespace deletes its content">
-`kubectl delete namespace demo` removes every object in `demo`: Deployments, Pods, Services, ConfigMaps, Secrets, and PersistentVolumeClaims. You cannot undo it.
+`kubectl delete namespace demo` removes every object in `demo`: Deployments, Pods, Services, ConfigMaps, Secrets, and also PersistentVolumeClaims, the requests for storage. You cannot undo it.
 </Callout>
 
 ## Labels and selectors
@@ -172,7 +187,7 @@ The Service in the diagram has the selector `app=A`. It sends traffic to every P
 
 A label name and a label value have at most 63 characters each: letters, digits, `-`, `_`, and `.`. A key can have a prefix, as in `app.kubernetes.io/name`. The prefixes `kubernetes.io/` and `k8s.io/` are reserved for Kubernetes.
 
-Add, change, and remove labels on live objects. The first command creates a Pod named `web-1` for this:
+Add, change, and remove labels on objects in the cluster. The first command creates a single Pod named `web-1`, without a manifest. `--overwrite` replaces an existing value, and a minus sign at the end removes the label:
 
 ```bash
 kubectl run web-1 --image=nginx:1.29 --labels=app=web,env=dev
@@ -215,7 +230,7 @@ Kubernetes defines a set of labels with the prefix `app.kubernetes.io/`, so that
 
 ## Annotations
 
-An **annotation** is also a key-value pair in `metadata`, but you cannot select objects by annotation. Annotations hold information for tools and people: a build ID, a contact, a setting for an Ingress controller. A value can be long and can contain any character.
+An **annotation** is also a key-value pair in `metadata`, but you cannot select objects by annotation. Annotations hold information for tools and people: a build ID, a contact, a setting for a tool. A value can be long and can contain any character.
 
 ```bash
 kubectl annotate deployment web -n demo description='public web site'
@@ -226,17 +241,17 @@ kubectl uses an annotation too: `kubectl apply` saves the last applied manifest 
 
 ## Field selectors
 
-A **field selector** filters objects by the value of a field, not by a label. Every resource supports `metadata.name` and `metadata.namespace`. Each kind supports a few more fields, for example `status.phase` and `spec.nodeName` for Pods. Only the operators `=`, `==`, and `!=` work. Replace `worker1` with the name of one of your nodes (`kubectl get nodes`).
+A **field selector** filters objects by the value of a field, not by a label. Every resource supports `metadata.name` and `metadata.namespace`. Each kind supports a few more fields. For Pods, `status.phase` is the state of the Pod, such as `Pending` or `Running`, and `spec.nodeName` is its node. Only the operators `=`, `==`, and `!=` work. If your nodes have other names, replace `kind-worker` (see `kubectl get nodes`).
 
 ```bash
 kubectl get pods --field-selector status.phase=Running
-kubectl get pods -A --field-selector spec.nodeName=worker1
+kubectl get pods -A --field-selector spec.nodeName=kind-worker
 kubectl get pods --field-selector=status.phase!=Running,spec.restartPolicy=Always
 ```
 
 ## Owners, garbage collection, and finalizers
 
-A Deployment owns its ReplicaSets, and a ReplicaSet owns its Pods. The link is the `metadata.ownerReferences` field of the dependent object, which holds the kind, name, and UID of the owner. Controllers set this field.
+A Deployment owns its ReplicaSets, and a ReplicaSet owns its Pods. The link is the `metadata.ownerReferences` field of the dependent object, which holds the kind, name, and UID of the owner. Controllers set this field. `-o custom-columns` prints it as a table: you give a title and a field for each column.
 
 ```bash
 kubectl get pods -n demo -l app=web -o custom-columns='NAME:.metadata.name,OWNER_KIND:.metadata.ownerReferences[0].kind,OWNER:.metadata.ownerReferences[0].name'
@@ -254,7 +269,9 @@ When you delete an owner, the **garbage collector** deletes its dependents. This
 kubectl delete deployment web -n demo --cascade=orphan
 ```
 
-A **finalizer** is a key in `metadata.finalizers` that tells the API server to wait. When you delete an object that has finalizers, the API server only sets `metadata.deletionTimestamp`. The object shows `Terminating` until a controller finishes its cleanup and removes the finalizer. For example, `kubernetes.io/pv-protection` keeps a PersistentVolume that is still in use. If an object stays in `Terminating`, find out what the finalizer waits for. Removing a finalizer by hand skips the cleanup.
+A **finalizer** is a key in `metadata.finalizers` that tells the API server to wait. When you delete an object that has finalizers, the API server only sets `metadata.deletionTimestamp`. The object shows `Terminating` until a controller finishes its cleanup and removes the finalizer. For example, `kubernetes.io/pv-protection` keeps a PersistentVolume that is still in use.
+
+If an object stays in `Terminating`, find out what the finalizer waits for. Removing a finalizer by hand skips the cleanup.
 
 ## Look up fields with kubectl explain
 
@@ -274,7 +291,7 @@ The output starts with the group, kind, and version, so it also gives you the ri
 
 ## Server-side apply
 
-By default, `kubectl apply` calculates the change on the client with the help of the annotation above. With **server-side apply**, stable since v1.22, the API server does the merge and records in `metadata.managedFields` which manager owns each field.
+By default, `kubectl apply` calculates the change on the client with the help of the annotation above. With **server-side apply**, stable since v1.22, the API server does the merge and records in `metadata.managedFields` which program, the **manager**, owns each field.
 
 ```bash
 kubectl apply --server-side -f web.yaml
@@ -287,7 +304,7 @@ If your manifest changes a field that another manager owns, the request fails wi
 
 <Lab title="Write a manifest, then label and select objects">
 
-You need a running cluster and `kubectl`. See [Setup options](/learn/kubernetes/cluster-setup/setup-options) if you do not have one.
+Use your practice cluster.
 
 1. Create the namespace `lab-objects`.
 2. Write a manifest `api.yaml` for a Deployment named `api` in `lab-objects`: 2 replicas, image `nginx:1.29`, Pod labels `app=api` and `tier=backend`. Create the Deployment from the file.
@@ -355,21 +372,26 @@ The owner is a ReplicaSet named `api-` plus a hash. The Deployment `api` owns th
 
 The label `env=dev` is only on the Pods that exist now. If you delete a Pod of `api`, the ReplicaSet creates a new Pod from the template, and the new Pod has no `env` label. To keep the label, add it to `spec.template.metadata.labels` in `api.yaml` and apply the file again.
 
-Clean up. The last two commands set the namespace of the context back to `default` and delete the examples of this lesson:
+Delete the namespace:
 
 ```bash
 kubectl delete namespace lab-objects
-kubectl config set-context --current --namespace=default
-kubectl delete namespace demo
 ```
 
 </Solution>
 
 </Lab>
 
+Clean up the examples of this lesson, also when you did not do the lab. The first command sets the namespace of the context back to `default`:
+
+```bash
+kubectl config set-context --current --namespace=default
+kubectl delete namespace demo
+```
+
 ## Summary
 
-- A manifest has `apiVersion`, `kind`, `metadata`, and `spec`. The system writes `status`.
+- A manifest has `apiVersion`, `kind`, `metadata`, and `spec`. The system writes `status`. In a Deployment, `spec.template` describes the Pods.
 - `apiVersion` is `group/version`, and the core group is only `v1`. `kubectl api-resources` shows the API version, scope, and kind of every resource.
 - Namespaces group namespaced objects. Nodes, PersistentVolumes, and Namespaces are cluster-scoped.
 - Labels identify objects, and selectors find them with `-l`. Annotations hold data for tools. Field selectors filter on a few fields such as `status.phase`.
