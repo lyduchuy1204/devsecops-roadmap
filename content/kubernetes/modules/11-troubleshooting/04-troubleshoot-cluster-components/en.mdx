@@ -125,6 +125,7 @@ Most control plane failures in the exam come from one wrong line in a file in `/
 | Mistake in the manifest | What you see | Where the reason is |
 | --- | --- | --- |
 | YAML syntax error | No container for the component. | `journalctl -u kubelet` names the file. |
+| CPU or memory request larger than the free part of the node | No container for the component. | `journalctl -u kubelet`: `Failed to admit pod`. |
 | Typo in a flag | Container is `Exited`, `ATTEMPT` grows. | `crictl logs`: `unknown flag`. |
 | Wrong path of a certificate or kubeconfig | Container exits at once. | `crictl logs`: `no such file or directory`. |
 | Wrong `--etcd-servers` address or port | `kube-apiserver` starts, then exits after some seconds. | `crictl logs`: `connection refused` with the wrong address. |
@@ -154,7 +155,7 @@ Edit the file in place and save it. You do not run `kubectl apply`. The kubelet 
 watch crictl ps --name kube-apiserver
 ```
 
-`kube-apiserver` can need a minute or more to answer again. Then run `kubectl get nodes`. If no container appears, read the kubelet log for an error about the file, and restart the kubelet with `systemctl restart kubelet`. Restart it also when it was restarted while the API server was down, because it can then ignore the next change of a manifest.
+`kube-apiserver` can need a minute or more to answer again. Then run `kubectl get nodes`. If no container appears, read the kubelet log for an error about the file, and restart the kubelet with `systemctl restart kubelet`. A kubelet that was restarted while the API server was down can ignore the next change of a manifest. Then restart it after each change of the file.
 
 </Steps>
 
@@ -391,6 +392,54 @@ To train one fault again, give its number to the script, for example `bash /root
 <Callout type="exam">
 Each task names its node. Connect with `ssh`, become root with `sudo -i`, and copy a manifest to another directory before you edit it. After the fix, wait for `kube-apiserver` and verify with `kubectl get nodes` before you move on. Do not edit the file again while the container is still starting.
 </Callout>
+
+<Lab title="Repair a kubeconfig file">
+
+Sometimes the cluster is healthy and only the kubeconfig is wrong. Work as root on `cp1` and create a broken copy. Do not read the `sed` line:
+
+```bash
+cp /etc/kubernetes/admin.conf /root/broken.conf
+sed -i -e 's#:6443#:6444#' -e 's#^    user: .*#    user: kubernetes-adm#' /root/broken.conf
+```
+
+The file has two faults. Repair it with `kubectl config`, so that this command lists the nodes. Do not copy `admin.conf` again:
+
+```bash
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+<Solution>
+
+The first sign is not an error, but a question:
+
+```text
+Please enter Username:
+```
+
+Stop `kubectl` with Ctrl+C. It asks because it has no credentials: the context names a user that the file does not have. List the users and correct the context. The last line of the next error then names the address:
+
+```bash
+kubectl --kubeconfig /root/broken.conf config get-users
+kubectl --kubeconfig /root/broken.conf config set-context --current --user=kubernetes-admin
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+```text
+The connection to the server k8s-api:6444 was refused - did you specify the right host or port?
+```
+
+Nothing listens on port 6444. The manifest of the API server shows the right port:
+
+```bash
+grep -- --secure-port /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl --kubeconfig /root/broken.conf config set-cluster kubernetes --server=https://k8s-api:6443
+kubectl --kubeconfig /root/broken.conf get nodes
+rm /root/broken.conf
+```
+
+</Solution>
+
+</Lab>
 
 ## Summary
 

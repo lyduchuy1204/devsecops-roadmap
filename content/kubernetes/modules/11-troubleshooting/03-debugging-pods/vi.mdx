@@ -46,7 +46,7 @@ kubectl logs web --previous
 # 4. Từ bên trong, container thấy gì?
 kubectl exec -it web -- sh
 
-# 5. Image không có shell, hoặc container cứ crash liên tục?
+# 5. Image không có shell? (Container crash liên tục thì cần --copy-to, xem phần dưới)
 kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
@@ -225,7 +225,7 @@ kubectl delete pod web-debug web-shell web-image
 
 ### Debug một node
 
-Khi target là một node, `kubectl debug` tạo một Pod trên node đó:
+Khi target là một node, `kubectl debug` tạo một Pod trên node đó. Với cluster kind, hãy thay `worker1` bằng `kind-worker`:
 
 ```bash
 kubectl debug node/worker1 -it --image=busybox:1.36
@@ -279,7 +279,7 @@ Phần lớn field của một Pod đang chạy không sửa được. `kubectl 
 
 ## Thực hành
 
-<Lab title="Sửa ba Pod và một Deployment bị hỏng">
+<Lab title="Sửa năm Pod và một Deployment bị hỏng">
 
 Tạo namespace và các object:
 
@@ -341,6 +341,39 @@ spec:
       initialDelaySeconds: 5
       periodSeconds: 5
 ---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-init
+  namespace: debug-lab
+spec:
+  initContainers:
+  - name: wait-db
+    image: busybox:1.36
+    command: ["sh", "-c", "until nslookup db.debug-lab.svc.cluster.local; do echo waiting for db; sleep 2; done"]
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-volume
+  namespace: debug-lab
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: config
+      mountPath: /etc/app
+  volumes:
+  - name: config
+    configMap:
+      name: app-files
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -373,6 +406,7 @@ Các task. Hãy tìm ra từng nguyên nhân trước khi thay đổi bất cứ
 
 1. Ba Pod `broken-image`, `broken-config` và `broken-probe` phải ở trạng thái `Running`, `1/1` Ready, và giữ nguyên như vậy mà không restart thêm. Giữ nguyên tên Pod. Không sửa ConfigMap `app-config`.
 2. Deployment `orders` phải có đủ 2/2 replica. Container của nó chỉ cần `50m` CPU. Deployment còn một lỗi thứ hai, và bạn chỉ thấy nó sau khi đã sửa lỗi thứ nhất. Không được xóa Deployment.
+3. Hai Pod `broken-init` và `broken-volume` phải ở trạng thái `Running`. Không được sửa hai Pod này. Hãy tạo những gì chúng cần, với đúng tên.
 
 <Solution>
 
@@ -386,7 +420,9 @@ kubectl get pods -n debug-lab
 NAME                      READY   STATUS                       RESTARTS      AGE
 broken-config             0/1     CreateContainerConfigError   0             60s
 broken-image              0/1     ErrImagePull                 0             60s
+broken-init               0/1     Init:0/1                     0             60s
 broken-probe              1/1     Running                      3 (10s ago)   60s
+broken-volume             0/1     ContainerCreating            0             60s
 orders-5d89d9cb85-2vstv   0/1     Pending                      0             60s
 orders-5d89d9cb85-sc52z   0/1     Pending                      0             60s
 ```
@@ -484,6 +520,28 @@ kubectl edit deployment orders -n debug-lab
 kubectl rollout status deployment orders -n debug-lab
 ```
 
+**`broken-init` và `broken-volume`.** Pod đầu hiện `Init:0/1`, Pod sau hiện `ContainerCreating`. Init container vẫn đang chạy nên bạn đọc được log của nó. Pod thứ hai chưa có container nào nên chỉ event mới giúp được:
+
+```bash
+kubectl logs broken-init -n debug-lab -c wait-db --tail=3
+kubectl describe pod broken-volume -n debug-lab | grep FailedMount
+```
+
+```text
+** server can't find db.debug-lab.svc.cluster.local: NXDOMAIN
+
+waiting for db
+  Warning  FailedMount  15s (x8 over 79s)  kubelet            MountVolume.SetUp failed for volume "config" : configmap "app-files" not found
+```
+
+Init container đang chờ Service `db`, còn volume cần ConfigMap `app-files`. Service không cần có Pod phía sau, vì ở đây chỉ thiếu DNS name của nó. Kubelet thử mount lại sau một khoảng thời gian, nên Pod thứ hai có thể cần tới hai phút:
+
+```bash
+kubectl create service clusterip db -n debug-lab --tcp=5432
+kubectl create configmap app-files -n debug-lab --from-literal=app.conf=debug=false
+kubectl wait --for=condition=Ready pod/broken-init pod/broken-volume -n debug-lab --timeout=150s
+```
+
 Kiểm tra kết quả. Chờ một phút rồi kiểm tra lại để chắc chắn `RESTARTS` vẫn là 0:
 
 ```bash
@@ -492,11 +550,13 @@ kubectl get pods -n debug-lab
 
 ```text
 NAME                      READY   STATUS    RESTARTS   AGE
-broken-config             1/1     Running   0          88s
-broken-image              1/1     Running   0          2m30s
-broken-probe              1/1     Running   0          87s
-orders-6854f96b7b-99fhf   1/1     Running   0          72s
-orders-6854f96b7b-jlpcp   1/1     Running   0          71s
+broken-config             1/1     Running   0          2m24s
+broken-image              1/1     Running   0          3m25s
+broken-init               1/1     Running   0          3m25s
+broken-probe              1/1     Running   0          2m22s
+broken-volume             1/1     Running   0          3m25s
+orders-6854f96b7b-99fhf   1/1     Running   0          2m6s
+orders-6854f96b7b-jlpcp   1/1     Running   0          2m7s
 ```
 
 Dọn dẹp:
@@ -516,7 +576,8 @@ Image của CoreDNS chỉ chứa chính chương trình đó. Hãy dùng một P
 1. Cho thấy `kubectl exec` không start được shell trong container `coredns`.
 2. Tìm các TCP port mà CoreDNS lắng nghe. Ghi danh sách vào `/tmp/coredns-ports.txt`.
 3. Đọc dòng `staticPodPath` trong file `/var/lib/kubelet/config.yaml` của một worker node. Không đăng nhập vào node. Ghi dòng đó vào `/tmp/static-pod-path.txt`.
-4. Xóa các debug container và Pod mà bạn đã tạo.
+4. Dùng `crictl` trên node của Pod để đọc log của container `coredns`, rồi ghi log vào `/tmp/coredns.log` trên máy của bạn. Tìm runtime type của container này.
+5. Xóa các debug container và Pod mà bạn đã tạo.
 
 <Solution>
 
@@ -556,6 +617,24 @@ cat /tmp/static-pod-path.txt
 ```
 
 File chứa `staticPodPath: /etc/kubernetes/manifests`.
+
+Với task 4, trước tiên hãy tìm node của Pod:
+
+```bash
+kubectl get pod -n kube-system $POD -o jsonpath='{.spec.nodeName}{"\n"}'
+```
+
+Trên cluster kind, `docker exec` chạy `crictl` trên node này. Trên máy kubeadm, hãy dùng `ssh NODE sudo crictl ...`. Lệnh đầu có thể liệt kê hai container CoreDNS. Hãy lấy ID ở dòng có tên Pod của bạn:
+
+```bash
+docker exec <node> crictl ps --name coredns
+docker exec <node> crictl inspect <container-id> | grep runtimeType
+docker exec <node> crictl logs <container-id> > /tmp/coredns.log 2>&1
+```
+
+```text
+    "runtimeType": "io.containerd.runc.v2",
+```
 
 Ephemeral container tồn tại cho tới khi Pod của nó bị xóa. Hãy xóa cả hai Pod. Deployment của CoreDNS sẽ tạo một Pod mới:
 

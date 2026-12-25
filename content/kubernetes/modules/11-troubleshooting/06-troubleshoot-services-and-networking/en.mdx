@@ -54,7 +54,8 @@ kubectl -n shop debug -it <pod-name> --image=busybox:1.36 -- sh -c 'sleep 2; net
 ```
 
 The `sleep` gives `kubectl` the time to connect before the command prints its output.
-`0.0.0.0:80` or `:::80` means that other Pods can connect to port 80. With `127.0.0.1:80`, only the containers of the same Pod can connect.
+
+Read the column `Local Address`. `0.0.0.0:80` or `:::80` means that other Pods can connect to port 80. With `127.0.0.1:80`, only the containers of the same Pod can connect.
 
 ## Step 3: Does the Service select the Pods?
 
@@ -72,7 +73,7 @@ The `SELECTOR` column of the Service must match the labels from step 1. The Endp
 | EndpointSlice has addresses, but `Endpoints` in `kubectl describe svc` is empty | The Pods are not `Ready`. The EndpointSlice keeps them with `ready: false`, and they get no traffic. | Go back to step 1. |
 | Addresses with a wrong port | `targetPort` is not the port of the container. | Set `targetPort` to the container port. |
 | EndpointSlice has addresses, but `PORTS` shows `<unset>` | `targetPort` is a name, and no container port has this name. | Use the same name in the Pod and in the Service. |
-| Service answers on another port | The client must call `port`. `targetPort` is only for the Pod side. | Use the Service `port` in the client. |
+| EndpointSlice is correct, but the client still cannot connect | The client calls `targetPort`. It must call the `port` of the Service, and `targetPort` is only for the Pod side. | Use the Service `port` in the client. |
 
 The Service and its Pods must be in the same namespace. The lesson [Services](/learn/kubernetes/services-networking/services) explains `port`, `targetPort`, and `nodePort`.
 
@@ -200,7 +201,7 @@ An HTTPRoute with no status at all has a wrong `parentRefs` entry, or its Gatewa
 
 <Lab title="Fix a Service with three faults">
 
-Your cluster needs a CNI plugin that enforces NetworkPolicy, such as Calico or Cilium. If you created the namespace `shop` for the examples, delete it first with `kubectl delete namespace shop`. Then apply this manifest:
+Your cluster needs a CNI plugin that enforces NetworkPolicy. The kind cluster of the course and the kubeadm cluster with Calico both have one. If you created the namespace `shop` for the examples, delete it first with `kubectl delete namespace shop`. Then apply this manifest:
 
 ```yaml title="shop.yaml"
 apiVersion: v1
@@ -442,6 +443,105 @@ kubectl delete namespace proxy-lab
 <Callout type="exam">
 Keep one test command ready: `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://<name>:<port>`. Run it in the namespace that the task names. For a Service with no endpoints, compare `kubectl get svc -o wide` with `kubectl get pods --show-labels` before you look at anything else.
 </Callout>
+
+<Lab title="Repair an HTTPRoute">
+
+You need the Gateway controller from the lesson [Gateway API](/learn/kubernetes/services-networking/gateway-api). Create a healthy application and a Gateway with a route:
+
+```bash
+kubectl create namespace route-infra
+kubectl create namespace route-lab
+kubectl -n route-lab create deployment web --image=nginx:1.29
+kubectl -n route-lab expose deployment web --port=80
+```
+
+```yaml title="route-lab.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: lab-gw
+  namespace: route-infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: route-lab
+spec:
+  parentRefs:
+  - name: lab-gw
+    namespace: route-infra
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: web
+      port: 8080
+```
+
+```bash
+kubectl apply -f route-lab.yaml
+```
+
+Requests for `shop.example.com` must reach the Service `web`, but the Gateway gives no useful answer. The Deployment and the Service are correct. Find both faults and repair them.
+
+<Solution>
+
+Read the conditions of the route first:
+
+```bash
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=False NotAllowedByListeners: No listeners included by this parent ref allowed this attachment.
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+Each line names one fault. Start with `Accepted`. A listener without `allowedRoutes` accepts only routes from the namespace of its Gateway. The route is in `route-lab`, so open the listener:
+
+```bash
+kubectl -n route-infra patch gateway lab-gw --type=json -p='[{"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/from","value":"All"}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+The route is attached now. The second condition says that the Service has no port 8080. The reason `PortNotFound` comes from Envoy Gateway. Read the right port from the Service and correct the route:
+
+```bash
+kubectl -n route-lab get service web
+kubectl -n route-lab patch httproute web --type=json -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":80}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+Both conditions are `True`. Test the way of a request. Run the `port-forward` in a second terminal:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=lab-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=lab-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+The answer contains the title of the nginx page. Then clean up:
+
+```bash
+curl -s -H "Host: shop.example.com" http://127.0.0.1:8888/ | grep title
+kubectl delete namespace route-lab route-infra
+```
+
+</Solution>
+
+</Lab>
 
 ## Summary
 

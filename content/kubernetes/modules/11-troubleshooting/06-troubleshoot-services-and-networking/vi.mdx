@@ -54,7 +54,8 @@ kubectl -n shop debug -it <pod-name> --image=busybox:1.36 -- sh -c 'sleep 2; net
 ```
 
 Lệnh `sleep` cho `kubectl` đủ thời gian kết nối trước khi output được in ra.
-`0.0.0.0:80` hoặc `:::80` nghĩa là Pod khác kết nối được tới port 80. Với `127.0.0.1:80`, chỉ các container trong cùng Pod kết nối được.
+
+Hãy đọc cột `Local Address`. `0.0.0.0:80` hoặc `:::80` nghĩa là Pod khác kết nối được tới port 80. Với `127.0.0.1:80`, chỉ các container trong cùng Pod kết nối được.
 
 ## Bước 3: Service có chọn đúng Pod không?
 
@@ -72,7 +73,7 @@ Cột `SELECTOR` của Service phải khớp với label ở bước 1. Endpoint
 | EndpointSlice có address, nhưng `Endpoints` trong `kubectl describe svc` trống | Các Pod chưa `Ready`. EndpointSlice vẫn giữ chúng với `ready: false`, và chúng không nhận traffic. | Quay lại bước 1. |
 | Có address nhưng sai port | `targetPort` không phải port của container. | Đặt `targetPort` bằng port của container. |
 | EndpointSlice có address, nhưng `PORTS` hiện `<unset>` | `targetPort` là một tên, và không container port nào có tên đó. | Dùng cùng một tên trong Pod và trong Service. |
-| Service trả lời ở port khác | Client phải gọi `port`. `targetPort` chỉ dùng cho phía Pod. | Dùng `port` của Service trong client. |
+| EndpointSlice đúng, nhưng client vẫn không kết nối được | Client gọi `targetPort`. Nó phải gọi `port` của Service, còn `targetPort` chỉ dùng cho phía Pod. | Dùng `port` của Service trong client. |
 
 Service và các Pod của nó phải nằm cùng namespace. Bài [Service](/learn/kubernetes/services-networking/services) giải thích `port`, `targetPort` và `nodePort`.
 
@@ -200,7 +201,7 @@ Nếu một HTTPRoute hoàn toàn không có status thì mục `parentRefs` củ
 
 <Lab title="Sửa một Service có ba lỗi">
 
-Cluster của bạn cần một CNI plugin có thực thi NetworkPolicy, ví dụ Calico hoặc Cilium. Nếu bạn đã tạo namespace `shop` cho phần ví dụ, hãy xóa nó trước bằng `kubectl delete namespace shop`. Sau đó apply manifest sau:
+Cluster của bạn cần một CNI plugin có thực thi NetworkPolicy. Cluster kind của khóa học và cluster kubeadm dùng Calico đều đáp ứng được. Nếu bạn đã tạo namespace `shop` cho phần ví dụ, hãy xóa nó trước bằng `kubectl delete namespace shop`. Sau đó apply manifest sau:
 
 ```yaml title="shop.yaml"
 apiVersion: v1
@@ -442,6 +443,105 @@ kubectl delete namespace proxy-lab
 <Callout type="exam">
 Hãy luôn chuẩn bị sẵn một lệnh thử: `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://<name>:<port>`. Chạy nó trong namespace mà task yêu cầu. Với một Service không có endpoint, hãy so sánh `kubectl get svc -o wide` với `kubectl get pods --show-labels` trước khi xem bất cứ thứ gì khác.
 </Callout>
+
+<Lab title="Sửa một HTTPRoute">
+
+Bạn cần Gateway controller đã cài trong bài [Gateway API](/learn/kubernetes/services-networking/gateway-api). Tạo một ứng dụng chạy tốt và một Gateway kèm route:
+
+```bash
+kubectl create namespace route-infra
+kubectl create namespace route-lab
+kubectl -n route-lab create deployment web --image=nginx:1.29
+kubectl -n route-lab expose deployment web --port=80
+```
+
+```yaml title="route-lab.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: lab-gw
+  namespace: route-infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: route-lab
+spec:
+  parentRefs:
+  - name: lab-gw
+    namespace: route-infra
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: web
+      port: 8080
+```
+
+```bash
+kubectl apply -f route-lab.yaml
+```
+
+Request tới `shop.example.com` phải đến được Service `web`, nhưng Gateway không trả về kết quả mong muốn. Deployment và Service đều đúng. Hãy tìm và sửa cả hai lỗi.
+
+<Solution>
+
+Đọc các condition của route trước:
+
+```bash
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=False NotAllowedByListeners: No listeners included by this parent ref allowed this attachment.
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+Mỗi dòng nêu một lỗi. Hãy bắt đầu với `Accepted`. Listener không khai báo `allowedRoutes` chỉ nhận route trong cùng namespace với Gateway. Route này nằm trong `route-lab`, vì vậy hãy mở listener:
+
+```bash
+kubectl -n route-infra patch gateway lab-gw --type=json -p='[{"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/from","value":"All"}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+Giờ route đã gắn vào Gateway. Condition thứ hai cho biết Service không có port 8080. Reason `PortNotFound` là của riêng Envoy Gateway. Đọc port đúng từ Service rồi sửa route:
+
+```bash
+kubectl -n route-lab get service web
+kubectl -n route-lab patch httproute web --type=json -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":80}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+Cả hai condition đều là `True`. Hãy thử đường đi của một request. Chạy `port-forward` ở terminal thứ hai:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=lab-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=lab-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Câu trả lời chứa title của trang nginx. Sau đó dọn dẹp:
+
+```bash
+curl -s -H "Host: shop.example.com" http://127.0.0.1:8888/ | grep title
+kubectl delete namespace route-lab route-infra
+```
+
+</Solution>
+
+</Lab>
 
 ## Tóm tắt
 

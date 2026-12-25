@@ -125,6 +125,7 @@ Trong kỳ thi, phần lớn sự cố control plane đến từ một dòng sai
 | Lỗi trong manifest | Điều bạn thấy | Nơi ghi lý do |
 | --- | --- | --- |
 | Lỗi cú pháp YAML | Không có container nào của component. | `journalctl -u kubelet` nêu tên file. |
+| CPU hoặc memory request lớn hơn phần còn trống của node | Không có container nào của component. | `journalctl -u kubelet`: `Failed to admit pod`. |
 | Gõ sai tên một flag | Container ở trạng thái `Exited`, `ATTEMPT` tăng dần. | `crictl logs`: `unknown flag`. |
 | Sai đường dẫn certificate hoặc kubeconfig | Container thoát ngay. | `crictl logs`: `no such file or directory`. |
 | Sai địa chỉ hoặc port trong `--etcd-servers` | `kube-apiserver` start rồi thoát sau vài giây. | `crictl logs`: `connection refused` kèm địa chỉ sai. |
@@ -154,7 +155,7 @@ Sửa trực tiếp file rồi lưu lại. Bạn không cần chạy `kubectl ap
 watch crictl ps --name kube-apiserver
 ```
 
-`kube-apiserver` có thể cần một phút hoặc lâu hơn mới trả lời lại. Sau đó chạy `kubectl get nodes`. Nếu không thấy container nào xuất hiện, hãy đọc log của kubelet để tìm lỗi về file đó, rồi restart kubelet bằng `systemctl restart kubelet`. Hãy làm vậy cả khi kubelet đã được restart trong lúc API server không chạy, vì khi đó nó có thể bỏ qua lần thay đổi manifest tiếp theo.
+`kube-apiserver` có thể cần một phút hoặc lâu hơn mới trả lời lại. Sau đó chạy `kubectl get nodes`. Nếu không thấy container nào xuất hiện, hãy đọc log của kubelet để tìm lỗi về file đó, rồi restart kubelet bằng `systemctl restart kubelet`. Kubelet từng được restart trong lúc API server không chạy có thể bỏ qua lần thay đổi manifest tiếp theo. Khi đó hãy restart nó sau mỗi lần sửa file.
 
 </Steps>
 
@@ -391,6 +392,54 @@ kubectl delete deployment check
 <Callout type="exam">
 Mỗi task nêu rõ node cần làm việc. Hãy kết nối bằng `ssh`, chuyển sang root bằng `sudo -i`, và copy manifest sang thư mục khác trước khi sửa. Sau khi sửa, hãy chờ `kube-apiserver` chạy lại rồi kiểm tra bằng `kubectl get nodes` trước khi sang task khác. Đừng sửa file thêm lần nữa trong lúc container còn đang start.
 </Callout>
+
+<Lab title="Sửa một file kubeconfig">
+
+Đôi khi cluster vẫn khỏe và chỉ kubeconfig bị sai. Làm việc bằng quyền root trên `cp1` và tạo một bản sao bị hỏng. Đừng đọc dòng `sed`:
+
+```bash
+cp /etc/kubernetes/admin.conf /root/broken.conf
+sed -i -e 's#:6443#:6444#' -e 's#^    user: .*#    user: kubernetes-adm#' /root/broken.conf
+```
+
+File có hai lỗi. Hãy sửa bằng `kubectl config` để lệnh sau liệt kê được các node. Không copy lại `admin.conf`:
+
+```bash
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+<Solution>
+
+Dấu hiệu đầu tiên không phải là một lỗi mà là một câu hỏi:
+
+```text
+Please enter Username:
+```
+
+Dừng `kubectl` bằng Ctrl+C. Nó hỏi vì không có credential nào: context nêu tên một user không có trong file. Liệt kê các user rồi sửa context. Dòng cuối của lỗi tiếp theo cho biết địa chỉ:
+
+```bash
+kubectl --kubeconfig /root/broken.conf config get-users
+kubectl --kubeconfig /root/broken.conf config set-context --current --user=kubernetes-admin
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+```text
+The connection to the server k8s-api:6444 was refused - did you specify the right host or port?
+```
+
+Không có gì lắng nghe trên port 6444. Manifest của API server cho biết port đúng:
+
+```bash
+grep -- --secure-port /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl --kubeconfig /root/broken.conf config set-cluster kubernetes --server=https://k8s-api:6443
+kubectl --kubeconfig /root/broken.conf get nodes
+rm /root/broken.conf
+```
+
+</Solution>
+
+</Lab>
 
 ## Tóm tắt
 

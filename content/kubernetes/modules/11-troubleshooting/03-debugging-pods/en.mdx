@@ -46,7 +46,7 @@ kubectl logs web --previous
 # 4. What does the container see from inside?
 kubectl exec -it web -- sh
 
-# 5. No shell in the image, or the container keeps crashing?
+# 5. No shell in the image? (A container that keeps crashing needs --copy-to, see below)
 kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
@@ -225,7 +225,7 @@ kubectl delete pod web-debug web-shell web-image
 
 ### Debug a node
 
-With a node as the target, `kubectl debug` creates a Pod on that node:
+With a node as the target, `kubectl debug` creates a Pod on that node. On the kind cluster, use `kind-worker` in place of `worker1`:
 
 ```bash
 kubectl debug node/worker1 -it --image=busybox:1.36
@@ -279,7 +279,7 @@ Most fields of a running Pod cannot be changed. `kubectl edit pod` accepts a new
 
 ## Practice
 
-<Lab title="Fix three broken Pods and a Deployment">
+<Lab title="Fix five broken Pods and a Deployment">
 
 Create the namespace and the objects:
 
@@ -341,6 +341,39 @@ spec:
       initialDelaySeconds: 5
       periodSeconds: 5
 ---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-init
+  namespace: debug-lab
+spec:
+  initContainers:
+  - name: wait-db
+    image: busybox:1.36
+    command: ["sh", "-c", "until nslookup db.debug-lab.svc.cluster.local; do echo waiting for db; sleep 2; done"]
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-volume
+  namespace: debug-lab
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: config
+      mountPath: /etc/app
+  volumes:
+  - name: config
+    configMap:
+      name: app-files
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -373,6 +406,7 @@ Tasks. Find each cause before you change anything:
 
 1. The three Pods `broken-image`, `broken-config`, and `broken-probe` must be `Running` and `1/1` Ready, and they must stay that way without new restarts. Keep the Pod names. Do not change the ConfigMap `app-config`.
 2. The Deployment `orders` must reach 2/2 replicas. Its container needs only `50m` CPU. The Deployment has a second fault, which you see only after you correct the first one. Do not delete the Deployment.
+3. The Pods `broken-init` and `broken-volume` must be `Running`. Do not change these two Pods. Create what they need. The names must match.
 
 <Solution>
 
@@ -386,7 +420,9 @@ kubectl get pods -n debug-lab
 NAME                      READY   STATUS                       RESTARTS      AGE
 broken-config             0/1     CreateContainerConfigError   0             60s
 broken-image              0/1     ErrImagePull                 0             60s
+broken-init               0/1     Init:0/1                     0             60s
 broken-probe              1/1     Running                      3 (10s ago)   60s
+broken-volume             0/1     ContainerCreating            0             60s
 orders-5d89d9cb85-2vstv   0/1     Pending                      0             60s
 orders-5d89d9cb85-sc52z   0/1     Pending                      0             60s
 ```
@@ -484,6 +520,28 @@ kubectl edit deployment orders -n debug-lab
 kubectl rollout status deployment orders -n debug-lab
 ```
 
+**`broken-init` and `broken-volume`.** The first Pod shows `Init:0/1`, the second one `ContainerCreating`. The init container still runs, so its log helps. The second Pod has no container yet, so only the events help:
+
+```bash
+kubectl logs broken-init -n debug-lab -c wait-db --tail=3
+kubectl describe pod broken-volume -n debug-lab | grep FailedMount
+```
+
+```text
+** server can't find db.debug-lab.svc.cluster.local: NXDOMAIN
+
+waiting for db
+  Warning  FailedMount  15s (x8 over 79s)  kubelet            MountVolume.SetUp failed for volume "config" : configmap "app-files" not found
+```
+
+The init container waits for a Service `db`, and the volume needs a ConfigMap `app-files`. The Service needs no Pods, because only its DNS name is missing. The kubelet tries the mount again after some time, so the second Pod can need up to two minutes:
+
+```bash
+kubectl create service clusterip db -n debug-lab --tcp=5432
+kubectl create configmap app-files -n debug-lab --from-literal=app.conf=debug=false
+kubectl wait --for=condition=Ready pod/broken-init pod/broken-volume -n debug-lab --timeout=150s
+```
+
 Check the result. Wait one minute and check again to see that `RESTARTS` stays at 0:
 
 ```bash
@@ -492,11 +550,13 @@ kubectl get pods -n debug-lab
 
 ```text
 NAME                      READY   STATUS    RESTARTS   AGE
-broken-config             1/1     Running   0          88s
-broken-image              1/1     Running   0          2m30s
-broken-probe              1/1     Running   0          87s
-orders-6854f96b7b-99fhf   1/1     Running   0          72s
-orders-6854f96b7b-jlpcp   1/1     Running   0          71s
+broken-config             1/1     Running   0          2m24s
+broken-image              1/1     Running   0          3m25s
+broken-init               1/1     Running   0          3m25s
+broken-probe              1/1     Running   0          2m22s
+broken-volume             1/1     Running   0          3m25s
+orders-6854f96b7b-99fhf   1/1     Running   0          2m6s
+orders-6854f96b7b-jlpcp   1/1     Running   0          2m7s
 ```
 
 Clean up:
@@ -516,7 +576,8 @@ The image of CoreDNS contains only the program itself. Use one CoreDNS Pod of yo
 1. Show that `kubectl exec` cannot start a shell in the container `coredns`.
 2. Find out on which TCP ports CoreDNS listens. Write the list to `/tmp/coredns-ports.txt`.
 3. Read the line `staticPodPath` from the file `/var/lib/kubelet/config.yaml` of a worker node. Do not log in to the node. Write the line to `/tmp/static-pod-path.txt`.
-4. Remove the debug containers and Pods that you created.
+4. Read the log of the container `coredns` of this Pod with `crictl` on its node, and write it to `/tmp/coredns.log` on your own machine. Find the runtime type of the container.
+5. Remove the debug containers and Pods that you created.
 
 <Solution>
 
@@ -556,6 +617,24 @@ cat /tmp/static-pod-path.txt
 ```
 
 The file contains `staticPodPath: /etc/kubernetes/manifests`.
+
+For task 4, first find the node of the Pod:
+
+```bash
+kubectl get pod -n kube-system $POD -o jsonpath='{.spec.nodeName}{"\n"}'
+```
+
+On a kind cluster, `docker exec` runs `crictl` on this node. On a kubeadm machine, use `ssh NODE sudo crictl ...`. The first command can list two CoreDNS containers. Take the ID from the line with the name of your Pod:
+
+```bash
+docker exec <node> crictl ps --name coredns
+docker exec <node> crictl inspect <container-id> | grep runtimeType
+docker exec <node> crictl logs <container-id> > /tmp/coredns.log 2>&1
+```
+
+```text
+    "runtimeType": "io.containerd.runc.v2",
+```
 
 An ephemeral container stays until its Pod is deleted. Delete both Pods. The Deployment of CoreDNS creates a new Pod:
 
