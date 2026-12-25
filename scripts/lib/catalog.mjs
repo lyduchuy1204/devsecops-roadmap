@@ -66,6 +66,7 @@ function loadTrack(dir, report) {
   const modules = loadModules(dir, report)
   return {
     id,
+    version: data?.version,
     exams: loadExams(dir, report),
     moduleSlugs: new Set(modules.map((item) => item.slug)),
     lessons: new Map(modules.flatMap((item) => item.lessons).map((lesson) => [lesson.ref, lesson])),
@@ -87,6 +88,18 @@ export function loadCatalog(contentDir, report) {
   checkRoadmap(contentDir, tracks, report)
   const exams = [...tracks.values()].flatMap((track) => track.exams)
   return { tracks, exams, examIds: new Set(exams.map((exam) => exam.id)) }
+}
+
+function contains(parent, child) {
+  const relative = path.relative(parent, child)
+  return !relative.startsWith("..") && !path.isAbsolute(relative)
+}
+
+export function selectLessons(tracks, { root, filter }) {
+  const lessons = tracks.flatMap((track) => [...track.lessons.values()])
+  if (!filter) return lessons
+  const target = path.resolve(root, filter)
+  return lessons.filter(({ dir }) => contains(target, dir) || contains(dir, target))
 }
 
 export function checkExamCoverage({ tracks }, report) {

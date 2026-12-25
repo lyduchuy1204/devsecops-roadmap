@@ -79,7 +79,7 @@ function collectCode(node, found) {
     found.problems.push(`line ${line}: Mermaid is not available. Draw the diagram with <Diagram name="..." />`)
     return
   }
-  found.codeBlocks.push({ line, lang: node.lang, content: node.value })
+  found.codeBlocks.push({ line, lang: node.lang, meta: node.meta, content: node.value })
 }
 
 const COLLECTORS = {
