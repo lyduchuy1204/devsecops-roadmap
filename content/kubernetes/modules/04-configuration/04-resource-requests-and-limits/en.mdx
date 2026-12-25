@@ -1,0 +1,320 @@
+---
+title: Resource Requests and Limits
+description: Set CPU and memory requests and limits, read the QoS class of a Pod, and find out why a Pod is Pending or OOMKilled.
+---
+
+A container can use all the CPU and memory of its node unless you say otherwise. **Requests** tell the scheduler how much a container needs. **Limits** set the most it may use. These two numbers decide where a Pod runs, what happens when it uses too much, and which Pods are removed first when a node is full.
+
+## Requests and limits
+
+You set both for each container, under `resources`.
+
+| | `requests` | `limits` |
+| --- | --- | --- |
+| Meaning | Amount reserved for the container | The most the container may use |
+| Used by | `kube-scheduler`, to pick a node | The kubelet and the Linux kernel (cgroups), on the node |
+| Usage goes above it | Allowed while the node has free capacity | CPU is throttled. For memory, the container is killed |
+
+The scheduler does not look at real usage. It adds up the requests of the Pods on a node and compares the total with the **allocatable** resources of the node. Allocatable is the node capacity minus what is reserved for the operating system and the kubelet.
+
+```mermaid Requests are counted against node allocatable, limits cap each container
+flowchart TD
+    cap["Node capacity<br/>4 CPU, 8Gi memory"] --> alloc["Allocatable<br/>capacity minus system reservations"]
+    alloc --> sched["kube-scheduler<br/>sum of requests must fit in allocatable"]
+    sched --> ctr["Container on the node"]
+    ctr --> req["requests: 250m CPU, 128Mi<br/>reserved for the container"]
+    ctr --> lim["limits: 500m CPU, 256Mi<br/>ceiling enforced with cgroups"]
+    lim --> cpu["Above the CPU limit:<br/>throttled"]
+    lim --> mem["Above the memory limit:<br/>OOMKilled"]
+```
+
+Between the request and the limit, a container uses spare capacity of the node. It gets this capacity only when other containers do not need it.
+
+## CPU and memory units
+
+- **CPU**: `1` is one core (or one virtual core). `500m` is half a core, and `100m` is the same as `0.1`. The smallest value is `1m`.
+- **Memory**: the unit is bytes. `Ki`, `Mi`, and `Gi` are powers of two, and `k`, `M`, and `G` are powers of ten. `128Mi` is 134,217,728 bytes and `128M` is 128,000,000 bytes.
+
+<Callout type="warning" title="Lowercase m is not megabytes">
+The API accepts `memory: 400m`, but it means 0.4 bytes. For 400 mebibytes write `400Mi`. Check the case of every suffix.
+</Callout>
+
+## A Pod with requests and limits
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.28
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+        ephemeral-storage: 100Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+        ephemeral-storage: 500Mi
+```
+
+- The request of a Pod is the sum of the requests of its containers. Init containers change this calculation, see [Multi-container Pods](/learn/kubernetes/workloads/multi-container-pods).
+- If you set a limit and no request, Kubernetes copies the limit into the request.
+- If you set no limit, nothing caps the container, unless the namespace has a LimitRange with default values. See [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+- `ephemeral-storage` covers the writable layer of the container, its logs, and `emptyDir` volumes on disk. The kubelet evicts a Pod that uses more than its ephemeral storage limit.
+
+## What happens at the limit
+
+**CPU** can be shared in time. When a container reaches its CPU limit, the kernel makes it wait. The application becomes slower, but Kubernetes never kills a container for CPU usage.
+
+**Memory** cannot be taken back from a process. When a container uses more than its memory limit, the kernel out-of-memory (OOM) killer stops a process in the container. The kubelet restarts the container if the `restartPolicy` allows it. After several kills in a row, the Pod shows `CrashLoopBackOff`.
+
+```bash
+kubectl describe pod web
+```
+
+```text
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  4
+```
+
+`OOMKilled` with exit code 137 means that the limit is too low for the application, or that the application leaks memory. Compare the limit with real usage from `kubectl top pod`, see [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+
+## QoS classes
+
+Kubernetes gives every Pod a Quality of Service (QoS) class when the Pod is created. The class comes from the CPU and memory requests and limits, and it never changes.
+
+| Class | Rule |
+| --- | --- |
+| `Guaranteed` | Every container has CPU and memory requests and limits, and each request equals its limit |
+| `Burstable` | At least one container has a CPU or memory request or limit, but the Pod is not `Guaranteed` |
+| `BestEffort` | No container has a CPU or memory request or limit |
+
+```bash
+kubectl get pod web -o jsonpath='{.status.qosClass}'
+```
+
+When a node runs low on memory or disk, the kubelet evicts Pods to protect the node. It starts with Pods that use more than their requests, and ranks them by Pod priority and by how far they are above the request. A `BestEffort` Pod has no request, so it is always above it. `Guaranteed` Pods, and `Burstable` Pods that stay below their requests, go last. In practice the order is `BestEffort`, then `Burstable`, then `Guaranteed`.
+
+## Why a Pod stays Pending
+
+A Pod stays `Pending` when no node has enough unreserved CPU or memory for its requests. The events of the Pod show the reason:
+
+```bash
+kubectl describe pod api-5d8c7b9f4-x2x9k
+```
+
+```text
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  12s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient cpu.
+```
+
+`Insufficient cpu` means that the CPU request of the Pod is larger than the free part of allocatable on these nodes. The nodes can be almost idle: only requests count. Check what is already reserved on a node:
+
+```bash
+kubectl describe node worker1
+```
+
+```text
+Allocatable:
+  cpu:                2
+  memory:             4005968Ki
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                1850m (92%)   2 (100%)
+  memory             1200Mi (30%)  2Gi (52%)
+```
+
+This node has 150m CPU left for new requests. To fix a Pod with `Insufficient cpu` or `Insufficient memory`, lower its requests, remove other Pods, or add nodes. A request larger than the allocatable of every node can never be scheduled. The scheduling steps are in [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works).
+
+## Change requests and limits
+
+### Workloads
+
+`kubectl set resources` changes the Pod template of a Deployment, StatefulSet, or DaemonSet. The controller then replaces the Pods with a rollout.
+
+```bash
+kubectl set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
+kubectl rollout status deployment api
+```
+
+Add `-c <container>` to change one container only.
+
+### In-place Pod resize
+
+You can also change the CPU and memory of a running Pod without a new Pod. In-place Pod resize is stable since Kubernetes v1.35. Send the change to the `resize` subresource of the Pod (kubectl v1.32 or later):
+
+```bash
+kubectl patch pod web --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"web","resources":{"requests":{"cpu":"200m"},"limits":{"cpu":"400m"}}}]}}'
+```
+
+- The kubelet applies the new values without a restart. To restart a container when a resource changes, set `resizePolicy` with `restartPolicy: RestartContainer` for that resource in the container spec.
+- Only CPU and memory can change, and the QoS class must stay the same.
+- If the node has no room now, the Pod gets the condition `PodResizePending` with reason `Deferred`, and the kubelet tries again later. Reason `Infeasible` means that the resize is not possible on this node.
+
+For automatic sizing, see [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+
+### Pod-level resources
+
+Since v1.38, Pod-level resources are stable (beta and on by default from v1.34). `spec.resources` sets one CPU and memory budget for the whole Pod, and the containers share it:
+
+```yaml title="shared.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shared
+spec:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  containers:
+  - name: app
+    image: nginx:1.28
+  - name: helper
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+```
+
+The scheduler, the QoS class, and the Pod cgroup use the Pod-level values. A container can still set its own values, but its limit cannot be higher than the Pod-level limit.
+
+<Callout type="exam">
+Do not write `resources` by hand under time pressure. Use `kubectl set resources` on a Deployment, or generate the Pod YAML with `kubectl run web --image=nginx:1.28 --dry-run=client -o yaml` and add the block. `kubectl explain pod.spec.containers.resources` shows the field names. You cannot edit the resources of a running Pod with `kubectl edit`: recreate the Pod with `kubectl replace --force -f pod.yaml`, or use the `resize` subresource.
+</Callout>
+
+## Practice
+
+<Lab title="Fix a Pending Deployment and an OOMKilled Pod">
+
+Create the lab objects:
+
+```yaml title="lab.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - name: api
+        image: nginx:1.28
+        resources:
+          requests:
+            cpu: "100"
+            memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache
+  namespace: demo
+spec:
+  containers:
+  - name: cache
+    image: polinux/stress:1.0.4
+    command: ["stress"]
+    args: ["--vm", "1", "--vm-bytes", "250M", "--vm-hang", "1"]
+    resources:
+      requests:
+        memory: 50Mi
+      limits:
+        memory: 100Mi
+```
+
+```bash
+kubectl apply -f lab.yaml
+```
+
+Tasks:
+
+1. The Pods of Deployment `api` do not start. Find the reason. Change the Deployment so that the container requests 100m CPU and 64Mi memory, with limits of 200m CPU and 128Mi memory. Both replicas must be `Running`.
+2. Pod `cache` restarts again and again. Find the reason. The application needs 250 MB of memory. Make the Pod run without restarts, with a memory request and a memory limit of 300Mi.
+3. Which QoS class does each Pod have at the end?
+
+<Solution>
+
+**Task 1.** Look at the Pods and their events:
+
+```bash
+kubectl -n demo get pods
+kubectl -n demo describe pod -l app=api
+```
+
+The Pods are `Pending` and the event says `Insufficient cpu`. The container requests `cpu: "100"`, which is 100 cores, not 100m. No node has that much. Fix the Deployment:
+
+```bash
+kubectl -n demo set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
+kubectl -n demo rollout status deployment api
+```
+
+**Task 2.** Check the state of the container:
+
+```bash
+kubectl -n demo get pod cache
+kubectl -n demo describe pod cache
+```
+
+`Last State` shows `Reason: OOMKilled` and `Exit Code: 137`. The process allocates 250 MB, but the memory limit is 100Mi. Save the Pod manifest, change both memory values to `300Mi`, and recreate the Pod:
+
+```bash
+kubectl -n demo get pod cache -o yaml > cache.yaml
+# edit cache.yaml: requests.memory and limits.memory become 300Mi
+kubectl replace --force -f cache.yaml
+kubectl -n demo get pod cache
+```
+
+The Pod is `Running` and the restart count stays at 0.
+
+**Task 3.** Read the class from the status:
+
+```bash
+kubectl -n demo get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
+```
+
+All Pods are `Burstable`. The `api` Pods have requests lower than limits. Pod `cache` has a memory request equal to its limit, but no CPU request and limit, so it is not `Guaranteed`.
+
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Requests are for scheduling: the sum of requests on a node cannot be larger than its allocatable resources. Limits are enforced on the node.
+- Above the CPU limit a container is throttled. Above the memory limit it is `OOMKilled` (exit code 137).
+- The QoS class (`Guaranteed`, `Burstable`, `BestEffort`) comes from requests and limits and tells you which Pods the kubelet evicts first under node pressure.
+- `Pending` with `Insufficient cpu` or `Insufficient memory` is about requests, not about real usage. Check `Allocated resources` in `kubectl describe node`.
+- Change a workload with `kubectl set resources`. A running Pod can be resized in place through the `resize` subresource.

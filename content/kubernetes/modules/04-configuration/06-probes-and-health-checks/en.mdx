@@ -1,0 +1,269 @@
+---
+title: Probes and Health Checks
+description: Use startup, liveness, and readiness probes so that the kubelet restarts broken containers and Services send traffic only to Pods that are ready.
+---
+
+A running process is not always a working application. It can be stuck in a deadlock, still loading data, or waiting for a database. A **probe** is a check that the kubelet runs against a container again and again. The result decides whether the container is restarted and whether the Pod receives traffic.
+
+## Three probes, three questions
+
+| Probe | Question | When it runs | When it fails |
+| --- | --- | --- | --- |
+| `startupProbe` | Has the application finished starting? | From container start until the first success | The kubelet kills the container. The `restartPolicy` of the Pod decides about the restart |
+| `livenessProbe` | Is the application still working? | During the whole life of the container | The kubelet kills the container. The `restartPolicy` of the Pod decides about the restart |
+| `readinessProbe` | Can the application take traffic now? | During the whole life of the container | The container is marked not ready. The Pod is taken out of its Services. Nothing is restarted |
+
+All three are optional and are set for each container. A container without a probe counts as healthy and ready from the moment it starts.
+
+While a startup probe has not succeeded, the kubelet does not run the liveness and readiness probes. This protects a slow start from the liveness probe.
+
+```mermaid Probes during the life of a container
+sequenceDiagram
+    participant K as kubelet
+    participant C as Container
+    participant E as EndpointSlice of the Service
+
+    K->>C: Start container
+    loop every periodSeconds
+        K->>C: startupProbe
+        C-->>K: failure, still starting
+    end
+    C-->>K: startupProbe success
+    Note over K,C: Liveness and readiness probes start now
+    K->>C: readinessProbe
+    C-->>K: success
+    K->>E: Pod condition Ready is True, endpoint becomes ready
+    K->>C: livenessProbe, repeated
+    C-->>K: failure, failureThreshold times in a row
+    K->>C: Kill container, then restart it
+```
+
+## Check mechanisms
+
+Each probe uses exactly one of four handlers:
+
+| Handler | How it checks | Success |
+| --- | --- | --- |
+| `httpGet` | The kubelet sends an HTTP GET request to the Pod IP, on a `port` and `path` | Status code from 200 to 399 |
+| `tcpSocket` | The kubelet opens a TCP connection to a `port` | The port accepts the connection |
+| `exec` | The kubelet runs a `command` inside the container | Exit code 0 |
+| `grpc` | The kubelet calls the gRPC Health Checking Protocol on a `port` | The response status is `SERVING` |
+
+- `httpGet` and `tcpSocket` accept a port number or the name of a container port. `grpc` needs a number.
+- `httpGet` uses `scheme: HTTP` by default. With `scheme: HTTPS`, the kubelet does not verify the certificate. Add request headers with `httpHeaders`.
+- `exec` starts a new process for each check. On nodes with many Pods and short periods this costs CPU, so prefer `httpGet` or `tcpSocket` when the application has a port.
+
+## A Deployment with three probes
+
+```yaml title="web.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.28
+        ports:
+        - name: http
+          containerPort: 80
+        startupProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 2
+          failureThreshold: 30
+        livenessProbe:
+          tcpSocket:
+            port: http
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 5
+          failureThreshold: 2
+```
+
+- The startup probe gives the container up to 60 seconds to start: 30 failures, 2 seconds apart.
+- The liveness probe only checks that the port is open. After 3 failures in a row, about 30 seconds, the kubelet restarts the container.
+- The readiness probe needs a real HTTP answer. After 2 failures in a row, the Pod stops receiving traffic.
+
+## Fields and defaults
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `initialDelaySeconds` | 0 | Time to wait after the container starts before the first probe |
+| `periodSeconds` | 10 | Time between two probes. The minimum is 1 |
+| `timeoutSeconds` | 1 | A probe with no answer in this time counts as a failure |
+| `successThreshold` | 1 | Successes in a row that are needed after a failure. It must be 1 for liveness and startup probes |
+| `failureThreshold` | 3 | Failures in a row before the kubelet acts |
+| `terminationGracePeriodSeconds` | Value of the Pod (30) | Time the container gets to stop after a failed liveness or startup probe. Not allowed on readiness probes |
+
+Two numbers follow from these fields:
+
+- A startup probe allows `failureThreshold` times `periodSeconds` for the start. Set it to the slowest start you expect.
+- A liveness probe needs about `failureThreshold` times `periodSeconds` to detect a dead container. With the defaults this is 30 seconds.
+
+## Readiness and Service endpoints
+
+A Pod has the condition `Ready` when all its containers are ready. The EndpointSlice controller watches this condition. When a Pod is not ready, its address stays in the EndpointSlice of each matching Service, but with `ready: false`, and the Service sends no traffic to it. How a Service uses EndpointSlices is in [Services](/learn/kubernetes/services-networking/services).
+
+A container with a readiness probe starts as not ready. It becomes ready after the first successful probe. You see the result in the `READY` column:
+
+```bash
+kubectl get pods -l app=web
+```
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE
+web-6d5c7f9b8c-4xk2p   1/1     Running   0          2m
+web-6d5c7f9b8c-9jw7d   0/1     Running   0          2m
+web-6d5c7f9b8c-tq5mn   1/1     Running   0          2m
+```
+
+`Running` with `0/1` points to the readiness probe. A growing `RESTARTS` number points to the liveness or startup probe. The events of the Pod say which probe failed and why:
+
+```bash
+kubectl describe pod web-6d5c7f9b8c-9jw7d
+```
+
+```text
+Warning  Unhealthy  4s (x6 over 29s)  kubelet  Readiness probe failed: HTTP probe failed with statuscode: 403
+```
+
+Readiness also controls rollouts. A Deployment counts a new Pod as available only when it is `Ready`, so a rolling update stops when new Pods never pass their readiness probe. See [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets).
+
+**Readiness gates** add conditions from outside the Pod. `spec.readinessGates` lists extra condition types, which an external controller sets in the Pod status, for example a load balancer controller. The Pod is `Ready` only when all containers are ready and all these conditions are `True`.
+
+## Common mistakes
+
+- **A liveness probe that is too strict.** A timeout of 1 second and a low `failureThreshold` restart a container that is only slow under load. The restart moves the load to the other Pods, and they fail next.
+- **A liveness probe that checks dependencies.** If the probe fails when the database is down, every Pod restarts and the database is still down. The liveness probe must check the process itself. Put dependency checks in the readiness probe.
+- **The same check with the same settings for all probes.** Liveness and readiness may use the same cheap endpoint, but give the liveness probe a higher `failureThreshold`. The Pod then leaves the Service first and is killed only later.
+- **A long `initialDelaySeconds` in place of a startup probe.** A fixed delay is too short on a slow node and too long on a fast one. Use a startup probe on the same endpoint as the liveness probe.
+- **No readiness probe.** Traffic arrives as soon as the container starts, before the application can answer.
+
+<Callout type="warning" title="A failed liveness probe is a restart, not a repair">
+A restart helps only when the fault is inside the process, for example a deadlock. If the process can exit on its own when it is broken, you may not need a liveness probe: the kubelet already restarts a container that exits.
+</Callout>
+
+## Lifecycle hooks
+
+Hooks run code at two moments in the life of a container. They are not health checks, but they are set in the same place and are often used with probes.
+
+```yaml title="hooks.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hooks
+spec:
+  containers:
+  - name: web
+    image: nginx:1.28
+    lifecycle:
+      postStart:
+        exec:
+          command: ["sh", "-c", "echo started > /usr/share/nginx/html/started.txt"]
+      preStop:
+        sleep:
+          seconds: 5
+```
+
+- `postStart` runs right after the container is created, at the same time as the main process. If the hook fails, the kubelet kills the container.
+- `preStop` runs before the kubelet sends the TERM signal, for example when the Pod is deleted or a liveness probe fails. The time of the hook is part of `terminationGracePeriodSeconds`. A short `sleep` delays the TERM signal, so the Service has time to stop sending traffic to the Pod.
+
+A hook handler is `exec`, `httpGet`, or `sleep`. The full termination flow is in [Pods](/learn/kubernetes/workloads/pods).
+
+<Callout type="exam">
+kubectl has no flag that adds a probe. Generate the workload with `kubectl create deployment web --image=nginx:1.28 --dry-run=client -o yaml`, then add the probe under the container. Copy the block from the page "Configure Liveness, Readiness and Startup Probes" in the Kubernetes documentation, or read the fields with `kubectl explain pod.spec.containers.livenessProbe`. Check the result with `kubectl describe pod`: the probes are listed under the container, and failures are in the events.
+</Callout>
+
+## Practice
+
+<Lab title="Add three probes and break the readiness probe">
+
+1. Create Deployment `web` with 3 replicas of `nginx:1.28` and these probes on port 80:
+   - Startup probe: HTTP GET `/`, every 2 seconds, up to 30 failures.
+   - Liveness probe: TCP check, every 10 seconds.
+   - Readiness probe: HTTP GET `/`, every 5 seconds, not ready after 2 failures.
+2. Expose the Deployment with a Service `web` on port 80.
+3. In one Pod, delete the file `/usr/share/nginx/html/index.html`. Show that this Pod is not ready, is not restarted, and is not a ready endpoint of the Service.
+4. Make the Pod ready again without deleting it.
+
+<Solution>
+
+The manifest `web.yaml` from this lesson has exactly these probes. Apply it and create the Service:
+
+```bash
+kubectl apply -f web.yaml
+kubectl expose deployment web --port=80 --target-port=http
+kubectl rollout status deployment web
+```
+
+List the endpoints of the Service with their `ready` value. All three show `true`:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=web \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+```
+
+Break the readiness probe in one Pod. Without `index.html`, nginx answers `/` with status 403:
+
+```bash
+POD=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+kubectl exec "$POD" -- rm /usr/share/nginx/html/index.html
+```
+
+Wait 10 seconds and look at the Pod, its events, and the endpoints:
+
+```bash
+kubectl get pods -l app=web -o wide
+kubectl describe pod "$POD"
+kubectl get endpointslices -l kubernetes.io/service-name=web \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+```
+
+The Pod shows `0/1 Running` with 0 restarts. The events contain `Readiness probe failed: HTTP probe failed with statuscode: 403`. The endpoint with the IP of this Pod has `false`. The liveness probe still passes, because the port is open, so the container is not restarted. The Service keeps working with the two other Pods:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web
+```
+
+Put the file back. After the next successful probe the Pod is `1/1` and its endpoint is ready again:
+
+```bash
+kubectl exec "$POD" -- sh -c 'echo restored > /usr/share/nginx/html/index.html'
+kubectl get pods -l app=web
+```
+
+If the liveness probe also used `httpGet` on `/`, the kubelet would restart the container after 3 failures. The new container starts from the image with a fresh `index.html`, so the restart would hide the problem.
+
+Clean up:
+
+```bash
+kubectl delete service web
+kubectl delete deployment web
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A startup probe protects a slow start, a liveness probe restarts a broken container, and a readiness probe takes a Pod out of its Services without a restart.
+- Handlers are `httpGet`, `tcpSocket`, `exec`, and `grpc`. Defaults: `periodSeconds` 10, `timeoutSeconds` 1, `failureThreshold` 3, `successThreshold` 1, `initialDelaySeconds` 0.
+- A Pod that is not `Ready` stays in the EndpointSlice with `ready: false` and gets no Service traffic. It also blocks a rolling update.
+- Keep the liveness probe simple and tolerant. Check dependencies only in the readiness probe.
+- `postStart` and `preStop` hooks run code after a container is created and before it is stopped.

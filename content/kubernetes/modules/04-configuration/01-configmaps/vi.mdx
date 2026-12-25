@@ -1,0 +1,366 @@
+---
+title: ConfigMap
+description: Tách configuration ra khỏi container image bằng ConfigMap, rồi đưa vào container dưới dạng environment variable hoặc file.
+---
+
+Một container image nên giống hệt nhau ở mọi môi trường. Những thiết lập hay thay đổi, chẳng hạn log level, một URL hay cả một file cấu hình, cần nằm ngoài image. **ConfigMap** là API object lưu các thiết lập này dưới dạng cặp key-value. Pod đọc chúng dưới dạng environment variable hoặc file.
+
+## ConfigMap là gì
+
+ConfigMap không có `spec`. Nó có hai field chứa dữ liệu:
+
+- `data` chứa text UTF-8. Mỗi key ứng với một chuỗi.
+- `binaryData` chứa dữ liệu nhị phân ở dạng chuỗi base64.
+
+Một key có thể giữ một giá trị ngắn (`LOG_LEVEL: debug`) hoặc toàn bộ nội dung của một file. ConfigMap không phân biệt hai loại này. Điều quan trọng là Pod dùng key đó theo cách nào.
+
+Những quy tắc cần nhớ:
+
+- Một ConfigMap chứa tối đa 1 MiB dữ liệu. File lớn hơn thì cần volume hoặc một nơi lưu trữ khác.
+- Key có thể gồm chữ cái, chữ số, `-`, `_` và `.`.
+- Pod và ConfigMap phải nằm trong cùng một namespace.
+- ConfigMap không giữ bí mật cho dữ liệu. Password và token phải đặt trong [Secret](/learn/kubernetes/configuration/secrets).
+
+```mermaid Một ConfigMap, hai cách sử dụng
+flowchart LR
+    cm["ConfigMap web-config<br/>APP_COLOR: blue<br/>app.properties: (nội dung file)"]
+    kubelet["kubelet trên node"]
+    subgraph pod["Pod web"]
+        env["Environment variable<br/>APP_COLOR=blue<br/>(copy một lần lúc container start)"]
+        file["File trong volume<br/>/etc/web/app.properties<br/>(luôn được đồng bộ)"]
+    end
+    cm --> kubelet
+    kubelet -- "env, envFrom" --> env
+    kubelet -- "configMap volume" --> file
+```
+
+Kubelet trên node đọc ConfigMap khi start các container của Pod. Với environment variable, kubelet copy giá trị đúng một lần. Với volume, kubelet ghi mỗi key thành một file và giữ cho các file này khớp với ConfigMap.
+
+## Manifest
+
+```yaml title="web-config.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  APP_COLOR: blue
+  APP_MODE: production
+  app.properties: |
+    cache.enabled=true
+    cache.ttl=300
+```
+
+- `APP_COLOR` và `APP_MODE` là các giá trị ngắn, hợp để dùng làm environment variable.
+- `app.properties` chứa cả một file. Dấu `|` giữ nguyên các dấu xuống dòng.
+- Mọi value đều là chuỗi. Hãy đặt dấu nháy cho value mà YAML hiểu là số hoặc boolean, ví dụ `"8080"` hay `"true"`. Nếu thiếu dấu nháy, API server sẽ từ chối manifest.
+
+## Tạo ConfigMap
+
+`kubectl create configmap` tạo object từ các giá trị trên dòng lệnh hoặc từ file. Tên viết tắt của resource là `cm`.
+
+```bash
+# Từ các giá trị literal
+kubectl create configmap web-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=production
+
+# Từ một file: key là tên file, value là nội dung file
+kubectl create configmap web-files --from-file=app.properties
+
+# Từ một file, với tên key do bạn chọn
+kubectl create configmap web-files2 --from-file=settings=app.properties
+
+# Từ một thư mục: mỗi file thường trong thư mục thành một key
+kubectl create configmap web-dir --from-file=./config/
+
+# Từ một env file: mỗi dòng KEY=value thành một key
+kubectl create configmap web-env --from-env-file=app.env
+```
+
+`--from-file` và `--from-env-file` đọc cùng một file theo hai cách khác nhau. Lấy ví dụ file `app.env` có hai dòng `LOG_LEVEL=debug` và `APP_PORT=8080`:
+
+| Flag | Kết quả |
+| --- | --- |
+| `--from-file=app.env` | Một key là `app.env`. Value là toàn bộ nội dung file. |
+| `--from-env-file=app.env` | Hai key là `LOG_LEVEL` và `APP_PORT`. |
+
+Trong env file, mỗi dòng có dạng `KEY=value`. Dòng trống và dòng bắt đầu bằng `#` bị bỏ qua. Dấu nháy không bị loại bỏ nên sẽ trở thành một phần của value.
+
+Để nhận về một manifest thay vì tạo object trong cluster, hãy thêm `--dry-run=client -o yaml`:
+
+```bash
+kubectl create configmap web-config --from-literal=APP_COLOR=blue --dry-run=client -o yaml > web-config.yaml
+```
+
+Kiểm tra kết quả:
+
+```bash
+kubectl get configmap web-config -o yaml
+kubectl describe configmap web-config
+```
+
+## Dùng ConfigMap làm environment variable
+
+Container có hai field cho việc này:
+
+- `env[].valueFrom.configMapKeyRef` đọc một key. Bạn tự đặt tên cho variable.
+- `envFrom[].configMapRef` đọc tất cả các key. Mỗi key trở thành tên của một variable. Nếu khai báo `prefix`, chuỗi này được gắn vào trước mọi tên.
+
+```yaml title="web-env.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-env
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    env:
+    - name: COLOR
+      valueFrom:
+        configMapKeyRef:
+          name: web-config
+          key: APP_COLOR
+    envFrom:
+    - prefix: CFG_
+      configMapRef:
+        name: web-config
+```
+
+```bash
+kubectl apply -f web-env.yaml
+kubectl exec web-env -- printenv COLOR CFG_APP_MODE
+```
+
+```text
+blue
+production
+```
+
+Những chi tiết dễ gây lỗi:
+
+- `envFrom` biến mọi key thành variable, kể cả `app.properties`. Key này trở thành `CFG_app.properties`. Kubernetes chấp nhận mọi ký tự ASCII in được trừ `=` trong tên variable, nhưng nhiều chương trình và shell không đọc được tên có dấu chấm. Khi dùng `envFrom`, hãy tách key dùng làm variable và key chứa nội dung file vào hai ConfigMap riêng.
+- Khi cùng một variable đến từ cả `envFrom` lẫn `env`, giá trị trong `env` thắng. Giữa hai nguồn `envFrom`, nguồn đứng sau thắng.
+- Bạn có thể dùng variable trong `command` và `args` bằng cú pháp `$(VAR)`. Xem bài [Command, args và env](/learn/kubernetes/configuration/commands-args-and-env).
+
+## Dùng ConfigMap làm file
+
+Hãy thêm một volume loại `configMap` vào Pod rồi mount nó vào container. Mỗi key trở thành một file trong thư mục mount. Tên file là key, nội dung file là value.
+
+```yaml title="web-files.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-files
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    volumeMounts:
+    - name: config
+      mountPath: /etc/web
+      readOnly: true
+  volumes:
+  - name: config
+    configMap:
+      name: web-config
+      items:
+      - key: app.properties
+        path: app.properties
+```
+
+- Không có `items`, mỗi key thành một file trong volume. Với `web-config`, volume có ba file.
+- Có `items`, volume chỉ chứa những key được liệt kê. `path` đặt tên file và có thể kèm thư mục con, ví dụ `conf/app.properties`.
+- File có mode `0644`. Bạn đổi mode bằng `defaultMode` trên volume hoặc `mode` trên từng item.
+- Volume thay thế toàn bộ thư mục tại `mountPath`. Những file mà image có sẵn trong thư mục này sẽ bị che mất.
+
+### Mount một file bằng subPath
+
+Để thêm một file vào thư mục đã có sẵn file khác, hãy mount riêng một key bằng `subPath`:
+
+```yaml title="web-subpath.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-subpath
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    volumeMounts:
+    - name: config
+      mountPath: /usr/share/nginx/html/app.properties
+      subPath: app.properties
+  volumes:
+  - name: config
+    configMap:
+      name: web-config
+```
+
+Các file khác trong `/usr/share/nginx/html` vẫn còn nguyên.
+
+<Callout type="warning" title="Mount bằng subPath không được cập nhật">
+Container mount ConfigMap bằng `subPath` không bao giờ nhận được các thay đổi về sau của ConfigMap. File giữ nguyên nội dung từ lúc container start.
+</Callout>
+
+## Điều gì xảy ra khi ConfigMap thay đổi
+
+Bạn sửa ConfigMap bằng `kubectl edit configmap web-config` hoặc apply một manifest đã sửa. Các Pod đang chạy phản ứng theo những cách khác nhau:
+
+| Cách container dùng key | Có thấy giá trị mới mà không cần restart không? |
+| --- | --- |
+| Environment variable (`env`, `envFrom`) | Không. Giá trị được copy lúc container start. |
+| `$(VAR)` trong `command` hoặc `args` | Không. |
+| Volume | Có, sau một khoảng trễ. |
+| Volume mount có `subPath` | Không. |
+
+Với volume, khoảng trễ có thể dài bằng kubelet sync period (mặc định một phút) cộng với độ trễ của cache trong kubelet. Kubelet ghi các file mới vào một thư mục mới rồi trỏ symbolic link sang thư mục đó, nên ứng dụng không bao giờ thấy file đang ghi dở. Tuy vậy, ứng dụng vẫn phải tự đọc lại file.
+
+Để một Deployment đọc giá trị mới của environment variable, hãy restart các Pod của nó (xem bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets)):
+
+```bash
+kubectl rollout restart deployment/web
+```
+
+## ConfigMap immutable
+
+Đặt `immutable: true` ở cấp cao nhất của manifest để khóa một ConfigMap:
+
+```yaml title="web-config-v1.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config-v1
+data:
+  APP_COLOR: blue
+immutable: true
+```
+
+Từ lúc đó bạn không sửa được `data` hay `binaryData`, và cũng không gỡ được field `immutable`. Bạn chỉ có thể xóa ConfigMap rồi tạo lại. Các Pod từng mount ConfigMap đã xóa vẫn giữ mount cũ, vì vậy hãy tạo lại cả các Pod đó.
+
+ConfigMap immutable bảo vệ bạn khỏi một thay đổi vô ý làm hỏng ứng dụng đang chạy. Nó còn giảm tải cho `kube-apiserver`, vì kubelet ngừng watch ConfigMap đó. Một cách làm phổ biến là mỗi phiên bản configuration dùng một ConfigMap riêng (`web-config-v1`, `web-config-v2`). Bạn đổi tên ConfigMap trong Deployment, và việc này khởi động một rollout. Kustomize tự động hóa cách làm này bằng hash suffix, xem bài [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize).
+
+## ConfigMap bị thiếu và reference optional
+
+Hãy tạo ConfigMap trước khi tạo Pod dùng nó. Nếu ConfigMap hoặc key không tồn tại, Pod không start được:
+
+- Với environment variable, container kẹt ở status `CreateContainerConfigError`.
+- Với volume, Pod kẹt ở `ContainerCreating` và có event `FailedMount`.
+
+`kubectl describe pod` cho thấy tên ConfigMap bị thiếu trong phần event. Kubelet thử lại liên tục, nên Pod sẽ start ngay sau khi bạn tạo ConfigMap.
+
+Để Pod start được khi chưa có ConfigMap, hãy thêm `optional: true` dưới `configMapKeyRef`, dưới `configMapRef` hoặc dưới volume `configMap`. Khi đó variable không được đặt, hoặc volume rỗng.
+
+Static Pod không thể tham chiếu ConfigMap hay bất kỳ API object nào khác.
+
+<Callout type="exam">
+Đừng viết tay ConfigMap. Hãy tạo bằng `kubectl create configmap`, và thêm `--dry-run=client -o yaml` khi task yêu cầu một file. Đọc kỹ đề bài: `--from-file` cho mỗi file một key, còn `--from-env-file` cho mỗi dòng một key. Với phần Pod, hãy sinh manifest bằng `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml`, rồi thêm `env` hoặc `volumes`. `kubectl explain pod.spec.containers.env.valueFrom` cho bạn xem tên các field.
+</Callout>
+
+## Thực hành
+
+<Lab title="Tạo hai ConfigMap và dùng chúng trong một Pod">
+
+Làm việc trong một namespace mới tên `demo`.
+
+1. Tạo ConfigMap `app-settings` có các key `LOG_LEVEL=debug` và `APP_PORT=8080`.
+2. Tạo file `index.html` có nội dung `Hello from a ConfigMap`. Tạo ConfigMap `web-content` từ file này.
+3. Tạo Pod `web` dùng image `nginx:1.29`. Container có environment variable `LOG_LEVEL` lấy giá trị từ key `LOG_LEVEL` của `app-settings`. ConfigMap `web-content` được mount tại `/usr/share/nginx/html`.
+4. Đổi `LOG_LEVEL` thành `info` và nội dung trang thành `Updated page`. Không restart Pod. Container thấy thay đổi nào trong hai thay đổi này?
+
+<Solution>
+
+Tạo namespace và hai ConfigMap:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo create configmap app-settings --from-literal=LOG_LEVEL=debug --from-literal=APP_PORT=8080
+echo "Hello from a ConfigMap" > index.html
+kubectl -n demo create configmap web-content --from-file=index.html
+```
+
+Sinh một Pod manifest rồi thêm các phần `env`, `volumeMounts` và `volumes`:
+
+```bash
+kubectl -n demo run web --image=nginx:1.29 --dry-run=client -o yaml > web.yaml
+```
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    run: web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    env:
+    - name: LOG_LEVEL
+      valueFrom:
+        configMapKeyRef:
+          name: app-settings
+          key: LOG_LEVEL
+    volumeMounts:
+    - name: content
+      mountPath: /usr/share/nginx/html
+      readOnly: true
+  volumes:
+  - name: content
+    configMap:
+      name: web-content
+```
+
+Tạo Pod và kiểm tra cả hai giá trị:
+
+```bash
+kubectl apply -f web.yaml
+kubectl -n demo exec web -- printenv LOG_LEVEL
+kubectl -n demo exec web -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+debug
+Hello from a ConfigMap
+```
+
+Sửa cả hai ConfigMap:
+
+```bash
+kubectl -n demo patch configmap app-settings --type merge -p '{"data":{"LOG_LEVEL":"info"}}'
+echo "Updated page" > index.html
+kubectl -n demo create configmap web-content --from-file=index.html --dry-run=client -o yaml | kubectl -n demo replace -f -
+```
+
+Chờ một đến hai phút rồi chạy lại hai lệnh `exec`:
+
+```text
+debug
+Updated page
+```
+
+File trong volume đã đổi. Environment variable vẫn giữ giá trị cũ, vì kubelet đã copy nó lúc container start. Hãy tạo lại Pod để nhận giá trị mới:
+
+```bash
+kubectl replace --force -f web.yaml
+kubectl -n demo exec web -- printenv LOG_LEVEL
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- ConfigMap lưu configuration dưới dạng cặp key-value trong `data` và `binaryData`, tối đa 1 MiB, và nằm cùng namespace với các Pod dùng nó.
+- Tạo ConfigMap bằng `kubectl create configmap` với `--from-literal`, `--from-file` hoặc `--from-env-file`.
+- Pod đọc ConfigMap dưới dạng environment variable (`configMapKeyRef`, `envFrom`) hoặc dưới dạng file trong volume `configMap`.
+- File trong volume đổi theo ConfigMap sau một khoảng trễ. Environment variable và mount bằng `subPath` thì không.
+- `immutable: true` khóa dữ liệu. ConfigMap bị thiếu khiến Pod không start được, trừ khi reference có `optional: true`.

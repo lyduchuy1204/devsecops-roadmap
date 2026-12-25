@@ -1,0 +1,269 @@
+---
+title: Probe và Health Check
+description: Dùng startup, liveness và readiness probe để kubelet restart container bị hỏng và Service chỉ gửi traffic tới những Pod đã sẵn sàng.
+---
+
+Một process đang chạy chưa chắc là một ứng dụng đang hoạt động. Nó có thể kẹt trong deadlock, còn đang load dữ liệu, hoặc đang chờ database. **Probe** là một phép kiểm tra mà kubelet chạy lặp đi lặp lại trên container. Kết quả quyết định container có bị restart hay không và Pod có nhận traffic hay không.
+
+## Ba probe, ba câu hỏi
+
+| Probe | Câu hỏi | Chạy khi nào | Khi thất bại |
+| --- | --- | --- | --- |
+| `startupProbe` | Ứng dụng đã khởi động xong chưa? | Từ lúc container start cho tới lần thành công đầu tiên | Kubelet kill container. `restartPolicy` của Pod quyết định có restart hay không |
+| `livenessProbe` | Ứng dụng còn hoạt động không? | Suốt vòng đời của container | Kubelet kill container. `restartPolicy` của Pod quyết định có restart hay không |
+| `readinessProbe` | Lúc này ứng dụng nhận traffic được chưa? | Suốt vòng đời của container | Container bị đánh dấu là chưa ready. Pod bị đưa ra khỏi các Service của nó. Không có gì bị restart |
+
+Cả ba đều là tùy chọn và được đặt cho từng container. Container không có probe được coi là healthy và ready ngay từ lúc start.
+
+Khi startup probe chưa thành công, kubelet không chạy liveness probe và readiness probe. Nhờ vậy liveness probe không kill một container khởi động chậm.
+
+```mermaid Các probe trong vòng đời của một container
+sequenceDiagram
+    participant K as kubelet
+    participant C as Container
+    participant E as EndpointSlice của Service
+
+    K->>C: Start container
+    loop mỗi periodSeconds
+        K->>C: startupProbe
+        C-->>K: thất bại, còn đang khởi động
+    end
+    C-->>K: startupProbe thành công
+    Note over K,C: Liveness probe và readiness probe bắt đầu chạy
+    K->>C: readinessProbe
+    C-->>K: thành công
+    K->>E: Pod condition Ready là True, endpoint chuyển sang ready
+    K->>C: livenessProbe, lặp lại
+    C-->>K: thất bại failureThreshold lần liên tiếp
+    K->>C: Kill container rồi restart
+```
+
+## Cơ chế kiểm tra
+
+Mỗi probe dùng đúng một trong bốn handler:
+
+| Handler | Cách kiểm tra | Thành công khi |
+| --- | --- | --- |
+| `httpGet` | Kubelet gửi HTTP GET request tới Pod IP, theo `port` và `path` | Status code từ 200 đến 399 |
+| `tcpSocket` | Kubelet mở một TCP connection tới `port` | Port chấp nhận connection |
+| `exec` | Kubelet chạy một `command` bên trong container | Exit code là 0 |
+| `grpc` | Kubelet gọi gRPC Health Checking Protocol trên `port` | Response có status `SERVING` |
+
+- `httpGet` và `tcpSocket` nhận số port hoặc tên của một container port. `grpc` chỉ nhận số.
+- `httpGet` mặc định dùng `scheme: HTTP`. Với `scheme: HTTPS`, kubelet không verify certificate. Thêm request header bằng `httpHeaders`.
+- `exec` tạo một process mới cho mỗi lần kiểm tra. Trên node có nhiều Pod và period ngắn, việc này tốn CPU, vì vậy hãy ưu tiên `httpGet` hoặc `tcpSocket` khi ứng dụng có port.
+
+## Một Deployment có ba probe
+
+```yaml title="web.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.28
+        ports:
+        - name: http
+          containerPort: 80
+        startupProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 2
+          failureThreshold: 30
+        livenessProbe:
+          tcpSocket:
+            port: http
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 5
+          failureThreshold: 2
+```
+
+- Startup probe cho container tối đa 60 giây để khởi động: 30 lần thất bại, mỗi lần cách nhau 2 giây.
+- Liveness probe chỉ kiểm tra port có mở hay không. Sau 3 lần thất bại liên tiếp, tức khoảng 30 giây, kubelet restart container.
+- Readiness probe cần một HTTP response thật. Sau 2 lần thất bại liên tiếp, Pod ngừng nhận traffic.
+
+## Các field và giá trị mặc định
+
+| Field | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `initialDelaySeconds` | 0 | Thời gian chờ từ lúc container start tới lần probe đầu tiên |
+| `periodSeconds` | 10 | Khoảng cách giữa hai lần probe. Giá trị nhỏ nhất là 1 |
+| `timeoutSeconds` | 1 | Probe không có phản hồi trong khoảng thời gian này bị tính là thất bại |
+| `successThreshold` | 1 | Số lần thành công liên tiếp cần có sau một lần thất bại. Với liveness probe và startup probe, giá trị này phải là 1 |
+| `failureThreshold` | 3 | Số lần thất bại liên tiếp trước khi kubelet hành động |
+| `terminationGracePeriodSeconds` | Giá trị của Pod (30) | Thời gian container được dùng để dừng sau khi liveness probe hoặc startup probe thất bại. Không dùng được cho readiness probe |
+
+Từ các field này suy ra hai con số:
+
+- Startup probe cho phép quá trình khởi động kéo dài `failureThreshold` nhân `periodSeconds`. Hãy đặt con số này bằng thời gian khởi động lâu nhất mà bạn dự tính.
+- Liveness probe cần khoảng `failureThreshold` nhân `periodSeconds` để phát hiện một container đã chết. Với giá trị mặc định, con số này là 30 giây.
+
+## Readiness và endpoint của Service
+
+Pod có condition `Ready` khi mọi container của nó đều ready. EndpointSlice controller theo dõi condition này. Khi Pod chưa ready, địa chỉ của nó vẫn nằm trong EndpointSlice của từng Service khớp với Pod, nhưng mang `ready: false`, và Service không gửi traffic tới nó. Cách Service dùng EndpointSlice nằm ở bài [Service](/learn/kubernetes/services-networking/services).
+
+Container có readiness probe khởi đầu ở trạng thái chưa ready. Nó chuyển sang ready sau lần probe thành công đầu tiên. Bạn thấy kết quả ở cột `READY`:
+
+```bash
+kubectl get pods -l app=web
+```
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE
+web-6d5c7f9b8c-4xk2p   1/1     Running   0          2m
+web-6d5c7f9b8c-9jw7d   0/1     Running   0          2m
+web-6d5c7f9b8c-tq5mn   1/1     Running   0          2m
+```
+
+`Running` đi kèm `0/1` là dấu hiệu cho thấy vấn đề nằm ở readiness probe. Số `RESTARTS` tăng dần là dấu hiệu cho thấy vấn đề nằm ở liveness probe hoặc startup probe. Event của Pod cho biết probe nào thất bại và vì sao:
+
+```bash
+kubectl describe pod web-6d5c7f9b8c-9jw7d
+```
+
+```text
+Warning  Unhealthy  4s (x6 over 29s)  kubelet  Readiness probe failed: HTTP probe failed with statuscode: 403
+```
+
+Readiness còn điều khiển rollout. Deployment chỉ tính một Pod mới là available khi Pod đó `Ready`, vì vậy rolling update dừng lại khi các Pod mới không bao giờ qua được readiness probe. Xem bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets).
+
+**Readiness gate** bổ sung các condition đến từ bên ngoài Pod. `spec.readinessGates` liệt kê thêm các condition type do một controller bên ngoài, ví dụ load balancer controller, ghi vào Pod status. Pod chỉ `Ready` khi mọi container đều ready và mọi condition này đều là `True`.
+
+## Những lỗi thường gặp
+
+- **Liveness probe quá khắt khe.** Timeout 1 giây cùng `failureThreshold` thấp khiến cả container chỉ đang chạy chậm vì tải cao cũng bị restart. Lần restart đó dồn tải sang các Pod khác, rồi đến lượt các Pod này thất bại.
+- **Liveness probe kiểm tra dependency.** Nếu probe thất bại khi database ngừng hoạt động, mọi Pod đều restart mà database vẫn chưa hoạt động lại. Liveness probe phải kiểm tra chính process của container. Hãy đưa việc kiểm tra dependency vào readiness probe.
+- **Cùng một phép kiểm tra với cùng thông số cho mọi probe.** Liveness probe và readiness probe có thể dùng chung một endpoint nhẹ, nhưng hãy đặt `failureThreshold` của liveness probe cao hơn. Khi đó Pod rời khỏi Service trước, một lúc sau mới bị kill.
+- **`initialDelaySeconds` dài thay cho startup probe.** Một khoảng chờ cố định thì quá ngắn trên node chậm và quá dài trên node nhanh. Hãy dùng startup probe trên cùng endpoint với liveness probe.
+- **Không có readiness probe.** Traffic tới ngay khi container start, trước khi ứng dụng kịp trả lời.
+
+<Callout type="warning" title="Liveness probe thất bại nghĩa là restart, không phải sửa lỗi">
+Restart chỉ có ích khi lỗi nằm bên trong process, ví dụ deadlock. Nếu process tự thoát được khi nó hỏng, có thể bạn không cần liveness probe, vì kubelet vốn đã restart container nào thoát.
+</Callout>
+
+## Lifecycle hook
+
+Hook chạy code ở hai thời điểm trong vòng đời của container. Chúng không phải health check, nhưng được khai báo ở cùng chỗ và thường được dùng cùng với probe.
+
+```yaml title="hooks.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hooks
+spec:
+  containers:
+  - name: web
+    image: nginx:1.28
+    lifecycle:
+      postStart:
+        exec:
+          command: ["sh", "-c", "echo started > /usr/share/nginx/html/started.txt"]
+      preStop:
+        sleep:
+          seconds: 5
+```
+
+- `postStart` chạy ngay sau khi container được tạo, cùng lúc với process chính. Nếu hook thất bại, kubelet kill container.
+- `preStop` chạy trước khi kubelet gửi tín hiệu TERM, ví dụ khi Pod bị xóa hoặc liveness probe thất bại. Thời gian chạy hook nằm trong `terminationGracePeriodSeconds`. Một `sleep` ngắn làm tín hiệu TERM đến muộn hơn, nhờ đó Service có thời gian ngừng gửi traffic tới Pod.
+
+Handler của hook là `exec`, `httpGet` hoặc `sleep`. Toàn bộ quá trình terminate nằm ở bài [Pod](/learn/kubernetes/workloads/pods).
+
+<Callout type="exam">
+kubectl không có flag nào để thêm probe. Hãy sinh workload bằng `kubectl create deployment web --image=nginx:1.28 --dry-run=client -o yaml`, rồi thêm probe vào bên dưới container. Copy block từ trang "Configure Liveness, Readiness and Startup Probes" trong tài liệu Kubernetes, hoặc đọc các field bằng `kubectl explain pod.spec.containers.livenessProbe`. Kiểm tra kết quả bằng `kubectl describe pod`: các probe được liệt kê bên dưới container, còn các lần thất bại nằm trong event.
+</Callout>
+
+## Thực hành
+
+<Lab title="Thêm ba probe rồi làm hỏng readiness probe">
+
+1. Tạo Deployment `web` gồm 3 replica chạy `nginx:1.28` với các probe sau trên port 80:
+   - Startup probe: HTTP GET `/`, mỗi 2 giây, tối đa 30 lần thất bại.
+   - Liveness probe: kiểm tra TCP, mỗi 10 giây.
+   - Readiness probe: HTTP GET `/`, mỗi 5 giây, chưa ready sau 2 lần thất bại.
+2. Expose Deployment bằng một Service `web` trên port 80.
+3. Trong một Pod, xóa file `/usr/share/nginx/html/index.html`. Chứng minh Pod này chưa ready, không bị restart và không phải là endpoint ready của Service.
+4. Làm cho Pod ready trở lại mà không xóa Pod.
+
+<Solution>
+
+Manifest `web.yaml` trong bài này có đúng các probe đó. Apply manifest rồi tạo Service:
+
+```bash
+kubectl apply -f web.yaml
+kubectl expose deployment web --port=80 --target-port=http
+kubectl rollout status deployment web
+```
+
+Liệt kê các endpoint của Service kèm giá trị `ready`. Cả ba đều hiện `true`:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=web \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+```
+
+Làm hỏng readiness probe trong một Pod. Khi không có `index.html`, nginx trả status 403 cho `/`:
+
+```bash
+POD=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+kubectl exec "$POD" -- rm /usr/share/nginx/html/index.html
+```
+
+Chờ 10 giây rồi xem Pod, event của nó và các endpoint:
+
+```bash
+kubectl get pods -l app=web -o wide
+kubectl describe pod "$POD"
+kubectl get endpointslices -l kubernetes.io/service-name=web \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+```
+
+Pod hiện `0/1 Running` với 0 lần restart. Event có dòng `Readiness probe failed: HTTP probe failed with statuscode: 403`. Endpoint mang IP của Pod này có giá trị `false`. Liveness probe vẫn thành công vì port vẫn mở, nên container không bị restart. Service tiếp tục hoạt động với hai Pod còn lại:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web
+```
+
+Đặt file trở lại. Sau lần probe thành công kế tiếp, Pod trở lại `1/1` và endpoint của nó ready trở lại:
+
+```bash
+kubectl exec "$POD" -- sh -c 'echo restored > /usr/share/nginx/html/index.html'
+kubectl get pods -l app=web
+```
+
+Nếu liveness probe cũng dùng `httpGet` với `/`, kubelet sẽ restart container sau 3 lần thất bại. Container mới start từ image với một `index.html` mới, nên lần restart đó sẽ che mất vấn đề.
+
+Dọn dẹp:
+
+```bash
+kubectl delete service web
+kubectl delete deployment web
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Startup probe bảo vệ quá trình khởi động chậm, liveness probe restart container bị hỏng, còn readiness probe đưa Pod ra khỏi các Service của nó mà không restart.
+- Các handler là `httpGet`, `tcpSocket`, `exec` và `grpc`. Giá trị mặc định: `periodSeconds` 10, `timeoutSeconds` 1, `failureThreshold` 3, `successThreshold` 1, `initialDelaySeconds` 0.
+- Pod chưa `Ready` vẫn nằm trong EndpointSlice với `ready: false` và không nhận traffic từ Service. Nó cũng chặn rolling update.
+- Giữ liveness probe đơn giản và không quá khắt khe. Chỉ kiểm tra dependency trong readiness probe.
+- Hook `postStart` và `preStop` chạy code sau khi container được tạo và trước khi container bị dừng.

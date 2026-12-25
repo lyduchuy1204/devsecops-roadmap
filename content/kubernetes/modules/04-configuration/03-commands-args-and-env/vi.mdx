@@ -1,0 +1,342 @@
+---
+title: Command, Args và Environment Variable
+description: Thay lệnh mặc định của image bằng command và args, và đặt environment variable từ literal, ConfigMap, Secret và Downward API.
+---
+
+Một image định nghĩa sẵn lệnh mặc định và các environment variable mặc định. Pod có thể thay lệnh đó, truyền argument khác và thêm variable mà không cần build image mới. Bài này giới thiệu các field để làm việc đó và cho biết mỗi giá trị đến từ đâu.
+
+## command và args
+
+Dockerfile có hai instruction quyết định container chạy gì. Container trong Pod có một field ứng với mỗi instruction (phía Dockerfile được giải thích trong bài [Container Image](/learn/kubernetes/workloads/container-images)):
+
+| Dockerfile | Field trong Pod | Ý nghĩa |
+| --- | --- | --- |
+| `ENTRYPOINT` | `command` | Chương trình cần chạy |
+| `CMD` | `args` | Các argument cho chương trình |
+
+Tên gọi dễ gây nhầm lẫn: `command` của Kubernetes là `ENTRYPOINT` của Docker, không phải `CMD` của Docker.
+
+Lấy ví dụ một image có `ENTRYPOINT ["/app"]` và `CMD ["--port=8080"]`. Có bốn trường hợp:
+
+| `command` trong Pod | `args` trong Pod | Lệnh được chạy |
+| --- | --- | --- |
+| không đặt | không đặt | `/app --port=8080` (mặc định của image) |
+| không đặt | `["--port=9090"]` | `/app --port=9090` |
+| `["/tool"]` | không đặt | `/tool` (`CMD` của image bị bỏ qua) |
+| `["/tool"]` | `["--check"]` | `/tool --check` |
+
+Quy tắc: `args` thay cho `CMD`. `command` thay cho `ENTRYPOINT` và đồng thời bỏ luôn `CMD` của image.
+
+```yaml title="cmd-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cmd-demo
+spec:
+  restartPolicy: Never
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["printenv"]
+    args: ["HOSTNAME", "HOME"]
+```
+
+```bash
+kubectl apply -f cmd-demo.yaml
+kubectl logs cmd-demo
+```
+
+```text
+cmd-demo
+/root
+```
+
+Cả hai field đều là list các chuỗi. Mỗi phần tử là một argument. `command: ["sleep 3600"]` là sai, vì runtime sẽ đi tìm một chương trình có tên `sleep 3600`. Hãy viết `command: ["sleep", "3600"]`. Bạn cũng có thể viết list theo kiểu block, mỗi dòng một `- item`.
+
+Bạn không đổi được `command` và `args` sau khi Pod đã được tạo.
+
+### Chạy lệnh trong shell
+
+Lệnh không chạy trong shell. Pipe, `&&`, redirect và `$VAR` không hoạt động trong một `command` thông thường. Khi cần chúng, hãy start một shell rồi đưa cả đoạn script cho nó dưới dạng một argument:
+
+```yaml title="shell-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shell-demo
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args: ["echo started on $HOSTNAME; while true; do date; sleep 10; done"]
+```
+
+Ở đây, `$HOSTNAME` do shell bên trong container thay, không phải do Kubernetes.
+
+### kubectl run
+
+`kubectl run` đưa mọi thứ đứng sau `--` vào container. Nếu không có flag nào khác, phần này thành `args`. Nếu có `--command`, phần này thành `command`.
+
+```bash
+# Đặt args: ENTRYPOINT của image được giữ nguyên
+kubectl run args-demo --image=busybox:1.36 -- sleep 3600
+
+# Đặt command: ENTRYPOINT của image bị thay
+kubectl run command-demo --image=busybox:1.36 --command -- sleep 3600
+
+# Sinh manifest có lệnh shell
+kubectl run shell-demo --image=busybox:1.36 --dry-run=client -o yaml --command -- sh -c "echo hello; sleep 3600" > shell-demo.yaml
+```
+
+Hãy đặt mọi flag của `kubectl` trước `--`. Mọi thứ đứng sau `--` đều đi vào container.
+
+## Environment variable
+
+Environment của một container có nhiều nguồn. Kubelet gộp chúng lại khi start container.
+
+```mermaid Lệnh và environment của container đến từ đâu
+flowchart LR
+    image["Image<br/>ENTRYPOINT, CMD, ENV"]
+    spec["Pod spec<br/>command, args, env value"]
+    cm["ConfigMap và Secret<br/>configMapKeyRef, secretKeyRef, envFrom"]
+    dapi["Field của Pod và container<br/>fieldRef, resourceFieldRef"]
+    svc["Các Service trong namespace<br/>WEB_SERVICE_HOST, WEB_SERVICE_PORT"]
+    kubelet["kubelet<br/>dựng lệnh và environment cuối cùng"]
+    ctr["Process của container"]
+    image --> kubelet
+    spec --> kubelet
+    cm --> kubelet
+    dapi --> kubelet
+    svc --> kubelet
+    kubelet --> ctr
+```
+
+| Nguồn | Field trong container |
+| --- | --- |
+| Giá trị literal | `env[].value` |
+| Một key của ConfigMap | `env[].valueFrom.configMapKeyRef` |
+| Một key của Secret | `env[].valueFrom.secretKeyRef` |
+| Tất cả các key của ConfigMap hoặc Secret | `envFrom[].configMapRef`, `envFrom[].secretRef` |
+| Một field của Pod | `env[].valueFrom.fieldRef` |
+| Một request hoặc limit của container | `env[].valueFrom.resourceFieldRef` |
+
+Bài [ConfigMap](/learn/kubernetes/configuration/configmaps) và bài [Secret](/learn/kubernetes/configuration/secrets) giải thích các dòng tương ứng. Còn hai nguồn nữa không cần field nào trong manifest:
+
+- Các instruction `ENV` của image.
+- Service variable. Với mỗi Service đang tồn tại trong namespace lúc container start, kubelet thêm các variable như `WEB_SERVICE_HOST` và `WEB_SERVICE_PORT`. Đặt `enableServiceLinks: false` trong Pod spec để tắt việc này. DNS là cách tốt hơn để tìm Service, xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns).
+
+Khi cùng một tên đến từ nhiều nguồn, `env` thắng `envFrom`, và cả hai thắng image. Value luôn là chuỗi, vì vậy hãy đặt dấu nháy cho số và boolean: `value: "8080"`.
+
+Kubernetes v1.38 còn đọc được variable từ một file do init container ghi vào volume `emptyDir`, bằng `env[].valueFrom.fileKeyRef`. Tính năng này đang ở giai đoạn beta (feature gate `EnvFiles`, bật mặc định).
+
+### Variable tham chiếu variable khác bằng $(VAR)
+
+Kubernetes thay `$(VAR_NAME)` bằng giá trị của variable đó. Cú pháp này dùng được ở ba chỗ: `env[].value`, `command` và `args`.
+
+```yaml title="env-demo.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: env-demo
+spec:
+  restartPolicy: Never
+  containers:
+  - name: main
+    image: busybox:1.36
+    env:
+    - name: API_HOST
+      value: api.demo.svc
+    - name: API_PORT
+      value: "8080"
+    - name: API_URL
+      value: "http://$(API_HOST):$(API_PORT)/v1"
+    command: ["echo"]
+    args: ["Calling $(API_URL)"]
+```
+
+```bash
+kubectl apply -f env-demo.yaml
+kubectl logs env-demo
+```
+
+```text
+Calling http://api.demo.svc:8080/v1
+```
+
+Các quy tắc:
+
+- Thứ tự khai báo có ảnh hưởng. Một variable chỉ dùng được những variable đứng **phía trên** nó trong list `env`. Variable đến từ `envFrom` thì luôn dùng được.
+- Nếu variable chưa được khai báo, đoạn text được giữ nguyên: `$(API_HOST)`. Container vẫn start.
+- `$$(VAR_NAME)` là cách escape. Nó cho ra đúng đoạn text `$(VAR_NAME)`.
+
+<Callout type="warning" title="$(VAR) và $VAR khác nhau">
+`$(VAR)` được Kubernetes thay trước khi container start. `$VAR` và `${VAR}` do shell bên trong container thay, nên chúng cần `sh -c`. Hãy cẩn thận với `$(...)` trong shell script: khi Kubernetes không biết tên đó, nó để nguyên đoạn text, và shell sẽ chạy đoạn đó như một lệnh.
+</Callout>
+
+## Downward API
+
+Đôi khi container cần biết thông tin về chính nó: tên Pod để ghi log, tên node, memory limit của nó. **Downward API** đưa các giá trị này cho container mà không cần gọi API server. Nó có hai dạng: environment variable và file trong volume `downwardAPI`.
+
+`fieldRef` đọc một field của Pod:
+
+| `fieldPath` | Giá trị | Environment variable | File trong volume |
+| --- | --- | --- | --- |
+| `metadata.name`, `metadata.namespace`, `metadata.uid` | Tên, namespace, UID của Pod | Có | Có |
+| `metadata.labels['KEY']`, `metadata.annotations['KEY']` | Một label hoặc annotation | Có | Có |
+| `metadata.labels`, `metadata.annotations` | Tất cả label hoặc annotation, mỗi mục một dòng | Không | Có |
+| `spec.nodeName`, `spec.serviceAccountName` | Node và ServiceAccount của Pod | Có | Không |
+| `status.podIP`, `status.podIPs`, `status.hostIP`, `status.hostIPs` | IP address của Pod và của node | Có | Không |
+
+`resourceFieldRef` đọc một request hoặc limit của container: `requests.cpu`, `limits.cpu`, `requests.memory`, `limits.memory`, và tương tự cho `ephemeral-storage` và `hugepages-*`.
+
+- `containerName` là tùy chọn với environment variable (mặc định là chính container đó) và bắt buộc với volume.
+- `divisor` đặt đơn vị. Mặc định là `1`: số core nguyên với CPU và byte với memory. CPU limit `250m` với divisor `1` cho ra `1`, vì giá trị được làm tròn lên. Dùng `divisor: 1m` để nhận `250`, và `divisor: 1Mi` để nhận memory tính bằng mebibyte.
+- Nếu container không có CPU limit hoặc memory limit, kubelet trả về lượng allocatable của node.
+
+Request và limit là chủ đề của bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+File trong volume `downwardAPI` được cập nhật khi giá trị gốc thay đổi, ví dụ khi bạn thêm label cho Pod. Environment variable giữ giá trị từ lúc container start.
+
+## Đổi variable bằng kubectl set env
+
+`kubectl set env` sửa list `env` của một workload mà không cần mở editor:
+
+```bash
+# Thêm hoặc đổi một variable
+kubectl set env deployment/web APP_COLOR=green
+
+# Liệt kê các variable
+kubectl set env deployment/web --list
+
+# Xóa một variable: tên kèm dấu trừ
+kubectl set env deployment/web APP_COLOR-
+
+# Import tất cả các key của một ConfigMap hoặc Secret
+kubectl set env deployment/web --from=configmap/web-config
+kubectl set env deployment/web --from=secret/db-cred --prefix=DB_
+```
+
+Lệnh này sửa Pod template của Deployment nên nó khởi động một rollout (xem bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets)). Environment của một Pod đã tồn tại thì không đổi được. Với Pod không có controller, hãy sửa manifest rồi tạo lại Pod bằng `kubectl replace --force -f pod.yaml`.
+
+<Callout type="exam">
+Hãy sinh Pod bằng `kubectl run NAME --image=IMAGE --dry-run=client -o yaml --command -- sh -c "..."` và thêm `--env=KEY=value` cho các variable literal. Sau đó thêm các phần `valueFrom` vào file. Nếu quên tên field, `kubectl explain pod.spec.containers.env.valueFrom --recursive` in ra tất cả. Kiểm tra kết quả bằng `kubectl exec POD -- printenv` hoặc `kubectl logs POD`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Một Pod in ra tên, node và limit của chính nó">
+
+Tạo Pod `whoami` trong namespace `default`:
+
+1. Image là `busybox:1.36`. Container có CPU limit `250m` và memory limit `64Mi`.
+2. Pod có các label `app=whoami` và `tier=demo`.
+3. Container có bốn environment variable: `POD_NAME`, `NODE_NAME`, `CPU_LIMIT_M` (CPU limit tính bằng millicore) và `MEM_LIMIT_MI` (memory limit tính bằng mebibyte).
+4. Lúc start, container in một dòng có dạng `pod=NAME node=NODE cpu=250m mem=64Mi` rồi sleep một giờ.
+5. Tất cả label của Pod nằm trong file `/etc/podinfo/labels` bên trong container.
+
+<Solution>
+
+```yaml title="whoami.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: whoami
+  labels:
+    app: whoami
+    tier: demo
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+    - |
+      echo "pod=$(POD_NAME) node=$(NODE_NAME) cpu=$(CPU_LIMIT_M)m mem=$(MEM_LIMIT_MI)Mi"
+      sleep 3600
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 64Mi
+    env:
+    - name: POD_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.name
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    - name: CPU_LIMIT_M
+      valueFrom:
+        resourceFieldRef:
+          resource: limits.cpu
+          divisor: 1m
+    - name: MEM_LIMIT_MI
+      valueFrom:
+        resourceFieldRef:
+          resource: limits.memory
+          divisor: 1Mi
+    volumeMounts:
+    - name: podinfo
+      mountPath: /etc/podinfo
+  volumes:
+  - name: podinfo
+    downwardAPI:
+      items:
+      - path: labels
+        fieldRef:
+          fieldPath: metadata.labels
+```
+
+Kubernetes thay bốn reference `$(...)` trong `args` trước khi shell start, vì cả bốn tên đều có trong list `env` của container.
+
+Tạo Pod và đọc output:
+
+```bash
+kubectl apply -f whoami.yaml
+kubectl logs whoami
+```
+
+```text
+pod=whoami node=worker1 cpu=250m mem=64Mi
+```
+
+Tên node trên cluster của bạn sẽ khác. Kiểm tra file chứa label:
+
+```bash
+kubectl exec whoami -- cat /etc/podinfo/labels
+```
+
+```text
+app="whoami"
+tier="demo"
+```
+
+Thêm một label rồi đọc lại file sau khoảng một phút. File có label mới, còn một variable lấy từ `fieldRef` thì vẫn giữ giá trị cũ:
+
+```bash
+kubectl label pod whoami version=v1
+kubectl exec whoami -- cat /etc/podinfo/labels
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete pod whoami
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- `command` thay cho `ENTRYPOINT` của image, còn `args` thay cho `CMD` của image. Nếu bạn chỉ đặt `command`, `CMD` của image bị bỏ qua.
+- Lệnh không chạy trong shell. Dùng `command: ["sh", "-c"]` khi cần pipe, vòng lặp và `$VAR`.
+- `kubectl run ... -- ARGS` đặt `args`. `kubectl run ... --command -- CMD ARGS` đặt `command`.
+- Variable lấy giá trị từ literal, ConfigMap, Secret hoặc Downward API (`fieldRef`, `resourceFieldRef`). `$(VAR)` dùng một variable được khai báo phía trên nó.
+- `kubectl set env` đổi variable của một workload và khởi động một rollout. Environment của Pod đang chạy thì không đổi được.

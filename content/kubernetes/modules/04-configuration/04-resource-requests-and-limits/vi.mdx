@@ -1,0 +1,320 @@
+---
+title: Resource Request và Limit
+description: Đặt request và limit cho CPU và memory, đọc QoS class của Pod và tìm ra vì sao một Pod bị Pending hoặc OOMKilled.
+---
+
+Nếu bạn không khai báo gì, một container có thể dùng hết CPU và memory của node. **Request** cho scheduler biết container cần bao nhiêu. **Limit** là mức tối đa container được dùng. Hai con số này quyết định Pod chạy ở node nào, điều gì xảy ra khi Pod dùng quá nhiều, và khi node đầy thì Pod nào bị loại trước.
+
+## Request và limit
+
+Bạn đặt cả hai cho từng container, trong field `resources`.
+
+| | `requests` | `limits` |
+| --- | --- | --- |
+| Ý nghĩa | Lượng tài nguyên dành riêng cho container | Mức tối đa container được dùng |
+| Ai dùng | `kube-scheduler`, để chọn node | Kubelet và Linux kernel (cgroups), ngay trên node |
+| Khi mức dùng vượt quá | Được phép, miễn là node còn chỗ trống | CPU bị throttle. Với memory, container bị kill |
+
+Scheduler không nhìn vào mức dùng thực tế. Nó cộng request của các Pod trên một node rồi so tổng đó với tài nguyên **allocatable** của node. Allocatable bằng capacity của node trừ đi phần dành cho hệ điều hành và kubelet.
+
+```mermaid Request được tính vào allocatable của node, limit giới hạn từng container
+flowchart TD
+    cap["Capacity của node<br/>4 CPU, 8Gi memory"] --> alloc["Allocatable<br/>capacity trừ phần dành cho hệ thống"]
+    alloc --> sched["kube-scheduler<br/>tổng request phải nằm trong allocatable"]
+    sched --> ctr["Container trên node"]
+    ctr --> req["requests: 250m CPU, 128Mi<br/>phần dành riêng cho container"]
+    ctr --> lim["limits: 500m CPU, 256Mi<br/>mức trần, áp dụng bằng cgroups"]
+    lim --> cpu["Vượt CPU limit:<br/>bị throttle"]
+    lim --> mem["Vượt memory limit:<br/>OOMKilled"]
+```
+
+Trong khoảng giữa request và limit, container dùng phần tài nguyên còn dư của node. Nó chỉ có được phần này khi các container khác không cần đến.
+
+## Đơn vị của CPU và memory
+
+- **CPU**: `1` là một core (hoặc một virtual core). `500m` là nửa core, còn `100m` bằng `0.1`. Giá trị nhỏ nhất là `1m`.
+- **Memory**: đơn vị là byte. `Ki`, `Mi`, `Gi` là lũy thừa của 2, còn `k`, `M`, `G` là lũy thừa của 10. `128Mi` là 134.217.728 byte, `128M` là 128.000.000 byte.
+
+<Callout type="warning" title="Chữ m thường không phải megabyte">
+API vẫn nhận `memory: 400m`, nhưng giá trị đó là 0,4 byte. Muốn 400 mebibyte thì viết `400Mi`. Hãy kiểm tra chữ hoa, chữ thường của từng hậu tố.
+</Callout>
+
+## Một Pod có request và limit
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.28
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+        ephemeral-storage: 100Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+        ephemeral-storage: 500Mi
+```
+
+- Request của một Pod là tổng request của các container trong Pod. Init container làm thay đổi phép tính này, xem bài [Pod nhiều container](/learn/kubernetes/workloads/multi-container-pods).
+- Nếu bạn đặt limit mà không đặt request, Kubernetes chép limit sang request.
+- Nếu bạn không đặt limit, container không bị giới hạn, trừ khi namespace có LimitRange với giá trị mặc định. Xem bài [LimitRange và ResourceQuota](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+- `ephemeral-storage` gồm writable layer của container, log của nó và các volume `emptyDir` nằm trên đĩa. Kubelet evict Pod nào dùng quá ephemeral storage limit của mình.
+
+## Điều gì xảy ra khi chạm limit
+
+**CPU** chia được theo thời gian. Khi container chạm CPU limit, kernel bắt nó chờ. Ứng dụng chạy chậm đi, nhưng Kubernetes không bao giờ kill container vì dùng nhiều CPU.
+
+**Memory** thì không lấy lại được từ một process đang chạy. Khi container dùng quá memory limit, OOM killer (out-of-memory killer) của kernel dừng một process trong container. Kubelet restart container nếu `restartPolicy` cho phép. Sau vài lần bị kill liên tiếp, Pod hiện `CrashLoopBackOff`.
+
+```bash
+kubectl describe pod web
+```
+
+```text
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  4
+```
+
+`OOMKilled` kèm exit code 137 nghĩa là limit quá thấp so với ứng dụng, hoặc ứng dụng bị memory leak. Hãy so limit với mức dùng thực tế lấy từ `kubectl top pod`, xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+
+## QoS class
+
+Kubernetes gán cho mỗi Pod một Quality of Service (QoS) class khi Pod được tạo. Class này được suy ra từ request và limit của CPU và memory, và không bao giờ đổi.
+
+| Class | Điều kiện |
+| --- | --- |
+| `Guaranteed` | Mọi container đều có request và limit cho cả CPU lẫn memory, và request bằng limit |
+| `Burstable` | Ít nhất một container có request hoặc limit cho CPU hoặc memory, nhưng Pod không đạt `Guaranteed` |
+| `BestEffort` | Không container nào có request hay limit cho CPU hoặc memory |
+
+```bash
+kubectl get pod web -o jsonpath='{.status.qosClass}'
+```
+
+Khi node sắp hết memory hoặc đĩa, kubelet evict Pod để bảo vệ node. Kubelet bắt đầu từ những Pod dùng nhiều hơn request, và xếp hạng chúng theo Pod priority và theo mức vượt request. Pod `BestEffort` không có request nên lúc nào cũng vượt. Pod `Guaranteed`, cùng với những Pod `Burstable` dùng dưới mức request, bị evict sau cùng. Trên thực tế, thứ tự là `BestEffort`, rồi `Burstable`, rồi `Guaranteed`.
+
+## Vì sao Pod cứ Pending
+
+Pod ở trạng thái `Pending` khi không node nào còn đủ CPU hoặc memory chưa bị giữ chỗ để đáp ứng request của nó. Event của Pod cho biết lý do:
+
+```bash
+kubectl describe pod api-5d8c7b9f4-x2x9k
+```
+
+```text
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  12s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient cpu.
+```
+
+`Insufficient cpu` nghĩa là CPU request của Pod lớn hơn phần allocatable còn trống trên các node này. Các node có thể gần như đang rảnh, vì scheduler chỉ tính request. Hãy kiểm tra lượng tài nguyên đã bị giữ chỗ trên một node:
+
+```bash
+kubectl describe node worker1
+```
+
+```text
+Allocatable:
+  cpu:                2
+  memory:             4005968Ki
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                1850m (92%)   2 (100%)
+  memory             1200Mi (30%)  2Gi (52%)
+```
+
+Node này còn 150m CPU cho request mới. Để sửa một Pod bị `Insufficient cpu` hoặc `Insufficient memory`, bạn giảm request của nó, bỏ bớt Pod khác hoặc thêm node. Một request lớn hơn allocatable của mọi node thì không bao giờ được schedule. Các bước scheduling nằm ở bài [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works).
+
+## Thay đổi request và limit
+
+### Workload
+
+`kubectl set resources` sửa Pod template của Deployment, StatefulSet hoặc DaemonSet. Sau đó controller thay các Pod bằng một rollout.
+
+```bash
+kubectl set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
+kubectl rollout status deployment api
+```
+
+Thêm `-c <container>` nếu chỉ muốn sửa một container.
+
+### In-place Pod resize
+
+Bạn cũng có thể đổi CPU và memory của một Pod đang chạy mà không cần tạo Pod mới. In-place Pod resize đã stable từ Kubernetes v1.35. Hãy gửi thay đổi tới subresource `resize` của Pod (cần kubectl v1.32 trở lên):
+
+```bash
+kubectl patch pod web --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"web","resources":{"requests":{"cpu":"200m"},"limits":{"cpu":"400m"}}}]}}'
+```
+
+- Kubelet áp dụng giá trị mới mà không restart container. Nếu muốn container restart khi một resource thay đổi, hãy đặt `resizePolicy` với `restartPolicy: RestartContainer` cho resource đó trong container spec.
+- Bạn chỉ đổi được CPU và memory, và QoS class phải giữ nguyên.
+- Nếu lúc này node chưa đủ chỗ, Pod nhận condition `PodResizePending` với reason `Deferred`, và kubelet sẽ thử lại sau. Reason `Infeasible` nghĩa là không thể resize trên node này.
+
+Nếu muốn điều chỉnh tự động, xem bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+
+### Pod-level resources
+
+Từ v1.38, Pod-level resources đã stable (ở mức beta và bật sẵn từ v1.34). `spec.resources` đặt một lượng CPU và memory cho cả Pod, và các container dùng chung lượng này:
+
+```yaml title="shared.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shared
+spec:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  containers:
+  - name: app
+    image: nginx:1.28
+  - name: helper
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+```
+
+Scheduler, QoS class và cgroup của Pod dùng giá trị ở mức Pod. Một container vẫn đặt được giá trị riêng, nhưng limit của nó không được cao hơn limit ở mức Pod.
+
+<Callout type="exam">
+Khi bị giới hạn thời gian, đừng gõ tay block `resources`. Dùng `kubectl set resources` với Deployment, hoặc sinh YAML của Pod bằng `kubectl run web --image=nginx:1.28 --dry-run=client -o yaml` rồi thêm block này vào. `kubectl explain pod.spec.containers.resources` cho bạn xem tên các field. Bạn không sửa được resources của một Pod đang chạy bằng `kubectl edit`. Hãy tạo lại Pod bằng `kubectl replace --force -f pod.yaml`, hoặc dùng subresource `resize`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Sửa một Deployment bị Pending và một Pod bị OOMKilled">
+
+Tạo các object của lab:
+
+```yaml title="lab.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - name: api
+        image: nginx:1.28
+        resources:
+          requests:
+            cpu: "100"
+            memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache
+  namespace: demo
+spec:
+  containers:
+  - name: cache
+    image: polinux/stress:1.0.4
+    command: ["stress"]
+    args: ["--vm", "1", "--vm-bytes", "250M", "--vm-hang", "1"]
+    resources:
+      requests:
+        memory: 50Mi
+      limits:
+        memory: 100Mi
+```
+
+```bash
+kubectl apply -f lab.yaml
+```
+
+Nhiệm vụ:
+
+1. Các Pod của Deployment `api` không start được. Tìm lý do. Sửa Deployment để container request 100m CPU và 64Mi memory, limit là 200m CPU và 128Mi memory. Cả hai replica phải ở trạng thái `Running`.
+2. Pod `cache` restart liên tục. Tìm lý do. Ứng dụng cần 250 MB memory. Làm cho Pod chạy mà không restart nữa, với memory request và memory limit đều là 300Mi.
+3. Cuối cùng mỗi Pod thuộc QoS class nào?
+
+<Solution>
+
+**Nhiệm vụ 1.** Xem các Pod và event của chúng:
+
+```bash
+kubectl -n demo get pods
+kubectl -n demo describe pod -l app=api
+```
+
+Các Pod đang `Pending` và event ghi `Insufficient cpu`. Container request `cpu: "100"`, tức 100 core chứ không phải 100m. Không node nào có nhiều CPU như vậy. Sửa Deployment:
+
+```bash
+kubectl -n demo set resources deployment api --requests=cpu=100m,memory=64Mi --limits=cpu=200m,memory=128Mi
+kubectl -n demo rollout status deployment api
+```
+
+**Nhiệm vụ 2.** Kiểm tra state của container:
+
+```bash
+kubectl -n demo get pod cache
+kubectl -n demo describe pod cache
+```
+
+`Last State` hiện `Reason: OOMKilled` và `Exit Code: 137`. Process cấp phát 250 MB, trong khi memory limit là 100Mi. Lưu manifest của Pod ra file, đổi cả hai giá trị memory thành `300Mi` rồi tạo lại Pod:
+
+```bash
+kubectl -n demo get pod cache -o yaml > cache.yaml
+# sửa cache.yaml: requests.memory và limits.memory thành 300Mi
+kubectl replace --force -f cache.yaml
+kubectl -n demo get pod cache
+```
+
+Pod ở trạng thái `Running` và restart count vẫn là 0.
+
+**Nhiệm vụ 3.** Đọc class từ status:
+
+```bash
+kubectl -n demo get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
+```
+
+Tất cả các Pod đều là `Burstable`. Các Pod `api` có request thấp hơn limit. Pod `cache` có memory request bằng limit, nhưng không có request và limit cho CPU nên không phải `Guaranteed`.
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Request dùng cho scheduling: tổng request trên một node không được lớn hơn tài nguyên allocatable của node. Limit được áp dụng ngay trên node.
+- Vượt CPU limit thì container bị throttle. Vượt memory limit thì container bị `OOMKilled` (exit code 137).
+- QoS class (`Guaranteed`, `Burstable`, `BestEffort`) được suy ra từ request và limit. Nó cho bạn biết khi node thiếu tài nguyên thì kubelet evict Pod nào trước.
+- `Pending` kèm `Insufficient cpu` hoặc `Insufficient memory` liên quan tới request chứ không liên quan tới mức dùng thực tế. Hãy xem `Allocated resources` trong `kubectl describe node`.
+- Sửa một workload bằng `kubectl set resources`. Một Pod đang chạy có thể được resize tại chỗ qua subresource `resize`.
