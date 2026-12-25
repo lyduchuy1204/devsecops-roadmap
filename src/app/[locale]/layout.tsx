@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next"
-import { JetBrains_Mono, Montserrat } from "next/font/google"
 import { notFound } from "next/navigation"
 
+import { fontVariables } from "@/app/fonts"
 import { Footer } from "@/components/layout/Footer"
 import { Header } from "@/components/layout/Header"
 import { SkipLink } from "@/components/layout/SkipLink"
@@ -11,18 +11,6 @@ import { isLocale, locales } from "@/lib/i18n"
 import { themeScript } from "@/lib/theme"
 
 import "../globals.css"
-
-const montserrat = Montserrat({
-  variable: "--font-montserrat",
-  subsets: ["latin", "vietnamese"],
-  display: "swap",
-})
-
-const jetbrainsMono = JetBrains_Mono({
-  variable: "--font-jetbrains-mono",
-  subsets: ["latin", "vietnamese"],
-  display: "swap",
-})
 
 export const ensureStatic = "navigation"
 
@@ -56,12 +44,7 @@ export default async function RootLayout({ children, params }: LayoutProps<"/[lo
   const dict = getDictionary(locale)
 
   return (
-    <html
-      lang={locale}
-      data-theme="light"
-      suppressHydrationWarning
-      className={`${montserrat.variable} ${jetbrainsMono.variable} h-full antialiased`}
-    >
+    <html lang={locale} data-theme="light" suppressHydrationWarning className={`${fontVariables} h-full antialiased`}>
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
