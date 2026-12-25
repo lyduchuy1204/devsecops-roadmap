@@ -3,7 +3,7 @@ title: kubectl Basics
 description: Use kubectl to read, create, change, and delete objects, pick the right output format, and generate manifests with a dry run.
 ---
 
-`kubectl` is the command line tool for the Kubernetes API. It reads a kubeconfig file, sends HTTPS requests to `kube-apiserver`, and prints the answer. You solve almost every task of the CKA and CKAD exams with it.
+`kubectl` is the command line tool for the Kubernetes API. It reads the address of the cluster and your credentials from a kubeconfig file, sends HTTPS requests to `kube-apiserver`, and prints the answer. You solve almost every task of the CKA and CKAD exams with it.
 
 ## How kubectl talks to the cluster
 
@@ -33,7 +33,7 @@ kubectl [command] [TYPE] [NAME] [flags]
 - `NAME`: the name of one object. Without a name, `get` and `describe` work on all objects of the type. `delete` needs a name, a label selector, or `--all`.
 - `flags`: options such as `-n demo` or `-o yaml`.
 
-The examples of this lesson use a Pod `web`, and a Deployment and a Service `api`. Create them now. The section "Create and change objects" explains these commands:
+The examples of this lesson use a Pod `web`, and a Deployment and a Service `api`. Create them now on your practice cluster. The section "Create and change objects" explains the first three commands. `kubectl wait` waits until the Pod is ready:
 
 ```bash
 kubectl run web --image=nginx:1.28 --port=80 --labels=app=web
@@ -61,7 +61,10 @@ Every command has built-in help with examples, for example `kubectl create deplo
 | Imperative object configuration | `kubectl create -f api.yaml`, `kubectl replace -f api.yaml` | Files in Git. You still choose the operation. |
 | Declarative object configuration | `kubectl apply -f api.yaml` | Files or whole directories. kubectl finds out what to create or change. |
 
-`kubectl create` fails with `AlreadyExists` when the object is already there. `kubectl apply` creates the object or updates it, so you can run it many times. `apply` also keeps changes that others made to the live object, while `replace` overwrites the whole object. Manage each object with one technique only.
+`kubectl create` fails with `AlreadyExists` when the object is already there. `kubectl apply` creates the object or updates it, so you can run it many times. Manage each object with one technique only, because they treat the changes of other people differently:
+
+- `apply` sets every field that is in your file. For example, `replicas: 3` in the file overwrites an earlier `kubectl scale`. A field that was never in your file, such as a label that a colleague added, keeps its value. When you delete a field from your file, the next `apply` removes it from the object, and its default counts again.
+- `replace` overwrites the whole object. The label of your colleague is gone.
 
 ## Read objects
 
@@ -73,7 +76,33 @@ kubectl describe pod web
 kubectl get pods --watch   # stop with Ctrl+C
 ```
 
-`get` prints a table with one line for each object. `describe` prints the details of an object in a readable form, with its recent events at the end. Read the events first when something does not work.
+`get` prints a table with one line for each object:
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE
+api-778c4fcf69-5dzw8   1/1     Running   0          14s
+api-778c4fcf69-r59kh   1/1     Running   0          14s
+api-778c4fcf69-x6drf   1/1     Running   0          14s
+web                    1/1     Running   0          14s
+```
+
+- `READY`: the number of ready containers and the number of all containers in the Pod.
+- `STATUS`: a short state, for example `Pending`, `Running`, or the reason for an error.
+- `RESTARTS`: how often containers of the Pod started again after they stopped.
+- `AGE`: the time since the Pod was created.
+
+`describe` prints the details of an object in a readable form. At the end you see its recent events, the steps that Kubernetes took. Read them first when something does not work:
+
+```text
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  15s   default-scheduler  Successfully assigned default/web to kind-worker2
+  Normal  Pulling    14s   kubelet            spec.containers{web}: Pulling image "nginx:1.28"
+  Normal  Pulled     11s   kubelet            spec.containers{web}: Successfully pulled image "nginx:1.28" in 3.498s ...
+  Normal  Created    11s   kubelet            spec.containers{web}: Container created
+  Normal  Started    11s   kubelet            spec.containers{web}: Container started
+```
 
 ### Output formats
 
@@ -114,14 +143,16 @@ To build a JSONPath expression, look at the object with `-o yaml` first. Then fo
 ```bash
 kubectl get pods -l app=web
 kubectl get pods -l 'env in (dev,qa)' --show-labels
-kubectl get pods -A --field-selector spec.nodeName=worker1
+kubectl get pods -A --field-selector spec.nodeName=kind-worker
 kubectl get pods --field-selector status.phase!=Running
 kubectl get pods --sort-by=.metadata.creationTimestamp
 kubectl get pv --sort-by=.spec.capacity.storage
 kubectl get pods --no-headers | wc -l
 ```
 
-`-l` filters by label, and `--field-selector` filters by field. `--sort-by` takes a JSONPath expression and sorts by that field. `--no-headers` removes the title line, so you can count the lines. Replace `worker1` with the name of one of your nodes.
+`-l` filters by label, and `--field-selector` filters by field. `--sort-by` takes a JSONPath expression and sorts by that field. `--no-headers` removes the title line, so you can count the lines. `pv` is the short name of PersistentVolume, a kind for storage. If your nodes have other names, replace `kind-worker`.
+
+Some of these commands print `No resources found`. This is not an error. No Pod here has the label `env`, for example, and a new cluster has no PersistentVolume.
 
 ## Create and change objects
 
@@ -137,7 +168,7 @@ kubectl create configmap app-config --from-literal=MODE=dev
 
 ### Generate a manifest with a dry run
 
-Many settings have no flag, for example probes and volumes. Do not start from an empty file. Let kubectl write the first version of the manifest:
+Many settings have no flag, for example health checks and storage. Do not start from an empty file. Let kubectl write the first version of the manifest:
 
 ```bash
 kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
@@ -201,9 +232,15 @@ kubectl replace -f api.yaml
 kubectl replace --force -f web.yaml
 ```
 
-- `edit` opens the live object in an editor and sends your change when you save. The editor comes from `KUBE_EDITOR` or `EDITOR`. On Linux the default is `vi`.
-- `patch` changes a few fields without an editor. The default type is `strategic`. The other types are `merge` and `json`.
+- `edit` opens the live object, the one in the cluster, in an editor and sends your change when you save. The editor comes from `KUBE_EDITOR` or `EDITOR`. On Linux the default is `vi`.
+- `patch` changes a few fields without an editor. The flag `--type` says how your data is combined with the object, see the table below.
 - `replace` sends the full object from a file. `replace --force` deletes the object and creates it again.
+
+| `--type` | What happens |
+| --- | --- |
+| `strategic` (default) | You send only the fields that change. In the list of containers, your entry changes the container with the same `name`, and the other containers stay. |
+| `merge` | You send only the fields that change. A list in your data replaces the whole old list. |
+| `json` | You send a list of operations. Each one has an `op`, such as `add`, `replace`, or `remove`, and the `path` of the field. |
 
 Most fields of a running Pod cannot be changed. When the API server rejects your `edit`, kubectl keeps your version in a temporary file and prints the path. Give this file to `kubectl replace --force -f` to create the Pod again with the change.
 
@@ -268,7 +305,7 @@ kubectl also reads its own preferences file, `~/.kube/kuberc`, which is stable s
 
 <Lab title="Generate manifests with a dry run and query with JSONPath">
 
-You need a running cluster and `kubectl`. Work in a new namespace named `lab-kubectl`.
+Use your practice cluster and work in a new namespace named `lab-kubectl`.
 
 1. Do not write YAML by hand. Generate a file `shop.yaml` for a Deployment named `shop` with the image `nginx:1.28` and 3 replicas. Add the label `tier: frontend` to the Pod template in the file, then create the Deployment from the file.
 2. Change the image in the file to `nginx:1.29`. Show the difference between the file and the cluster, then apply the file.
@@ -317,7 +354,7 @@ kubectl apply -f shop.yaml
 kubectl rollout status deployment/shop
 ```
 
-Change `nginx:1.28` to `nginx:1.29` in the file. Then compare and apply:
+`kubectl rollout status` waits until all Pods of the Deployment are ready. Change `nginx:1.28` to `nginx:1.29` in the file. Then compare and apply:
 
 ```bash
 kubectl diff -f shop.yaml
