@@ -51,6 +51,8 @@ Operator thường được cấp quyền trên toàn cluster, ví dụ đọc v
 
 cert-manager phù hợp để làm operator đầu tiên của bạn vì nó nhỏ và cho thấy kết quả chỉ sau vài giây. Bài này dùng bản v1.22.0. Hãy xem [trang cài đặt cert-manager](https://cert-manager.io/docs/installation/) để biết bản mới nhất.
 
+Hãy chọn một trong hai tab. Module tiếp theo dạy Helm chi tiết. Nếu bạn chưa dùng Helm, hãy chọn tab `kubectl apply`.
+
 <Tabs labels={["kubectl apply", "Helm"]}>
 <Tab>
 
@@ -155,6 +157,64 @@ kubectl get secret web-tls -n demo
 
 cert-manager thấy Secret của Certificate bị mất và cấp một certificate mới. Nó cũng gia hạn certificate trước khi certificate hết hạn. Không ai phải nhớ ngày hết hạn nữa.
 
+## Cấu hình operator
+
+Thiết lập của một operator nằm ở tối đa ba chỗ:
+
+- **Custom resource**: `spec` của từng object, ví dụ `spec.secretName`. Đây là chỗ bạn thay đổi thường xuyên nhất. Một số operator còn đọc thiết lập của chính nó từ một custom resource. Calico operator mà bạn đã cài trên [cluster kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) đọc object `Installation`.
+- **Deployment của controller**: flag, environment variable, số replica và resource của chính operator.
+- **Helm values**: nếu bạn cài operator bằng Helm, hãy đổi value rồi chạy `helm upgrade`. Đừng sửa Deployment. Lần upgrade sau sẽ ghi đè thay đổi của bạn hoặc dừng lại vì conflict.
+
+Xem các flag của cert-manager controller:
+
+```bash
+kubectl get deployment cert-manager -n cert-manager -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}'
+```
+
+```text
+--v=2
+--cluster-resource-namespace=$(POD_NAMESPACE)
+--leader-election-namespace=kube-system
+--acme-http01-solver-image=quay.io/jetstack/cert-manager-acmesolver:v1.22.0
+--max-concurrent-challenges=60
+```
+
+Mặc định, cert-manager giữ lại Secret khi bạn xóa Certificate của nó. Flag `--enable-certificate-owner-ref=true` đặt Certificate làm owner của Secret, nên Kubernetes xóa cả hai cùng lúc. Mở Deployment:
+
+```bash
+kubectl edit deployment cert-manager -n cert-manager
+```
+
+Thêm flag vào danh sách `args` của container. Các flag khác giữ nguyên:
+
+```yaml
+        args:
+        - --max-concurrent-challenges=60
+        - --enable-certificate-owner-ref=true
+```
+
+Sau đó chạy hai replica và chờ rollout:
+
+```bash
+kubectl scale deployment cert-manager -n cert-manager --replicas=2
+kubectl rollout status deployment cert-manager -n cert-manager
+kubectl get pods -n cert-manager
+```
+
+Chỉ một trong hai Pod làm việc. Pod còn lại chờ tới khi Pod đầu tiên gặp sự cố. Chúng dùng một Lease để thống nhất ai là leader, giống như scheduler và controller manager. Leader mới cần tới nửa phút. Hãy chạy lại lệnh này cho tới khi cột `HOLDER` có tên một Pod:
+
+```bash
+kubectl get lease cert-manager-controller -n kube-system
+```
+
+Bây giờ kiểm tra owner của Secret. Lệnh in ra `Certificate`:
+
+```bash
+kubectl get secret web-tls -n demo -o jsonpath='{.metadata.ownerReferences[*].kind}{"\n"}'
+```
+
+Nếu bạn apply lại manifest của bản phát hành, ví dụ khi nâng cấp, `kubectl apply` ghi lại các flag cũ và một replica. Vì vậy hãy sửa cả bản manifest mà bạn đang giữ.
+
 ## Kiểm tra và troubleshooting
 
 Khi một custom resource không hoạt động, hãy bắt đầu từ chính resource đó rồi đi dần tới controller.
@@ -219,7 +279,7 @@ Với cert-manager, `kubectl delete -f` dùng manifest của bản phát hành s
 Bạn viết operator khi không có operator nào phù hợp với ứng dụng của mình. Chương trình nào nói chuyện được với Kubernetes API cũng có thể làm controller. Phần lớn operator được viết bằng Go với **Kubebuilder** hoặc **Operator SDK**. Cả hai đều sinh sẵn cấu trúc project, manifest CRD từ Go type, RBAC rule và hàm reconcile để bạn viết phần xử lý. Các ngôn ngữ khác cũng có thư viện, ví dụ Kopf cho Python và Java Operator SDK. Trang [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) trong tài liệu Kubernetes liệt kê các thư viện này.
 
 <Callout type="exam">
-Trong kỳ thi bạn cài và dùng operator chứ không viết operator. Các bước thường gặp: apply một manifest hoặc cài một Helm chart, liệt kê các type mới bằng `kubectl get crd` và `kubectl api-resources`, đọc field bằng `kubectl explain`, tạo một custom resource, rồi đọc `kubectl describe` để biết vì sao nó chưa Ready. CRD mới không được phục vụ ngay lập tức. Nếu `kubectl apply` báo `no matches for kind`, hãy chờ vài giây rồi apply lại.
+Trong kỳ thi bạn cài, cấu hình và dùng operator chứ không viết operator. Các bước thường gặp: apply một manifest hoặc cài một Helm chart, liệt kê các type mới bằng `kubectl get crd` và `kubectl api-resources`, đọc field bằng `kubectl explain`, đổi một flag hoặc Helm value của operator, tạo một custom resource, rồi đọc `kubectl describe` để biết vì sao nó chưa Ready. CRD mới không được phục vụ ngay lập tức. Nếu `kubectl apply` báo `no matches for kind`, hãy chờ vài giây rồi apply lại.
 </Callout>
 
 ## Thực hành
@@ -251,6 +311,7 @@ spec:
 ```
 
 3. Certificate `api-tls` không chuyển sang Ready. Hãy tìm nguyên nhân, sửa manifest và bảo đảm Secret `api-tls` tồn tại trong namespace `lab`.
+4. Đổi cấu hình controller của cert-manager: nó chạy với hai replica và ghi log chi tiết hơn. Muốn vậy, flag `--v` phải có giá trị `4`.
 
 <Solution>
 
@@ -318,6 +379,16 @@ kubectl get secret api-tls -n lab
 
 Certificate giờ đã `Ready`, và Secret `api-tls` có type `kubernetes.io/tls`.
 
+Đổi flag `--v=2` thành `--v=4` trong Deployment, rồi scale:
+
+```bash
+kubectl edit deployment cert-manager -n cert-manager
+kubectl scale deployment cert-manager -n cert-manager --replicas=2
+kubectl rollout status deployment cert-manager -n cert-manager
+kubectl get deployment cert-manager -n cert-manager -o yaml | grep -e '--v='
+kubectl get pods -n cert-manager
+```
+
 Dọn dẹp. Xóa custom resource trước, rồi mới xóa operator cùng các CRD của nó:
 
 ```bash
@@ -335,5 +406,6 @@ kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download
 - Operator là CRD cộng với một controller reconcile các custom resource. Nó tự động hóa công việc của người vận hành ứng dụng.
 - Một bản cài operator mang theo CRD, Deployment của controller, các object RBAC và thường có cả webhook. Bạn cài bằng manifest thuần, Helm chart hoặc OLM.
 - Bạn dùng operator thông qua custom resource của nó. `kubectl api-resources` và `kubectl explain` cho biết bạn tạo được những gì.
+- Muốn cấu hình chính operator, hãy sửa Deployment của controller hoặc Helm values của nó.
 - Khi troubleshooting, đọc conditions và event của custom resource, lần theo các object do operator tạo, rồi kiểm tra Pod và log của controller.
 - Xóa CRD là xóa mọi custom resource của nó. Hãy xóa custom resource trước, rồi gỡ operator, và xóa CRD sau cùng.

@@ -51,6 +51,8 @@ An operator often gets cluster-wide rights, for example to read and write Secret
 
 cert-manager is a good first operator because it is small and you see the result in seconds. This lesson uses release v1.22.0. Check the [cert-manager installation page](https://cert-manager.io/docs/installation/) for the current release.
 
+Use one of the two tabs. The next module teaches Helm in detail. If you have not used Helm yet, use the tab `kubectl apply`.
+
 <Tabs labels={["kubectl apply", "Helm"]}>
 <Tab>
 
@@ -155,6 +157,64 @@ kubectl get secret web-tls -n demo
 
 cert-manager sees that the Secret of the Certificate is missing and issues a new certificate. It also renews the certificate before it expires. No person has to remember the date.
 
+## Configure the operator
+
+The settings of an operator are in up to three places:
+
+- **Custom resources**: the `spec` of each object, for example `spec.secretName`. You change these most often. Some operators also read their own settings from a custom resource. The Calico operator, which you installed on [the kubeadm cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster), reads the object `Installation`.
+- **The Deployment of the controller**: flags, environment variables, replicas, and resources of the operator itself.
+- **Helm values**: if you installed the operator with Helm, change the value and run `helm upgrade`. Do not edit the Deployment. The next upgrade overwrites your change or stops with a conflict.
+
+Look at the flags of the cert-manager controller:
+
+```bash
+kubectl get deployment cert-manager -n cert-manager -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}'
+```
+
+```text
+--v=2
+--cluster-resource-namespace=$(POD_NAMESPACE)
+--leader-election-namespace=kube-system
+--acme-http01-solver-image=quay.io/jetstack/cert-manager-acmesolver:v1.22.0
+--max-concurrent-challenges=60
+```
+
+By default, cert-manager keeps the Secret when you delete its Certificate. The flag `--enable-certificate-owner-ref=true` makes the Certificate the owner of the Secret, so Kubernetes deletes both together. Open the Deployment:
+
+```bash
+kubectl edit deployment cert-manager -n cert-manager
+```
+
+Add the flag to the list `args` of the container. The other flags stay as they are:
+
+```yaml
+        args:
+        - --max-concurrent-challenges=60
+        - --enable-certificate-owner-ref=true
+```
+
+Then run two replicas and wait for the rollout:
+
+```bash
+kubectl scale deployment cert-manager -n cert-manager --replicas=2
+kubectl rollout status deployment cert-manager -n cert-manager
+kubectl get pods -n cert-manager
+```
+
+Only one of the two Pods works. The other one waits until the first one fails. They use a Lease to agree on the leader, like the scheduler and the controller manager. The new leader needs up to half a minute. Repeat this command until the column `HOLDER` shows a Pod:
+
+```bash
+kubectl get lease cert-manager-controller -n kube-system
+```
+
+Now check the owner of the Secret. The command prints `Certificate`:
+
+```bash
+kubectl get secret web-tls -n demo -o jsonpath='{.metadata.ownerReferences[*].kind}{"\n"}'
+```
+
+If you apply the release manifest again, for example for an upgrade, `kubectl apply` writes the old flags and one replica back. So make the same change in your copy of the manifest.
+
 ## Inspect and troubleshoot
 
 When a custom resource does not work, start at the resource and go towards the controller.
@@ -219,7 +279,7 @@ For cert-manager, `kubectl delete -f` with the release manifest also deletes the
 You write an operator when no existing one fits your application. Any program that can talk to the Kubernetes API can be a controller. Most operators are written in Go with **Kubebuilder** or the **Operator SDK**. Both generate the project layout, the CRD manifests from Go types, the RBAC rules, and the reconcile function that you fill in. Libraries for other languages exist too, for example Kopf for Python and the Java Operator SDK. The page [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) in the Kubernetes documentation lists them.
 
 <Callout type="exam">
-In the exams you install and use operators, you do not write them. Typical steps are: apply a manifest or install a Helm chart, list the new types with `kubectl get crd` and `kubectl api-resources`, read the fields with `kubectl explain`, create a custom resource, and read `kubectl describe` to see why it is not Ready. A new CRD is not served at once. If `kubectl apply` says `no matches for kind`, wait a few seconds and apply again.
+In the exams you install, configure, and use operators, you do not write them. Typical steps are: apply a manifest or install a Helm chart, list the new types with `kubectl get crd` and `kubectl api-resources`, read the fields with `kubectl explain`, change a flag or a Helm value of the operator, create a custom resource, and read `kubectl describe` to see why it is not Ready. A new CRD is not served at once. If `kubectl apply` says `no matches for kind`, wait a few seconds and apply again.
 </Callout>
 
 ## Practice
@@ -251,6 +311,7 @@ spec:
 ```
 
 3. The Certificate `api-tls` does not become Ready. Find the reason, repair the manifest, and make sure the Secret `api-tls` exists in the namespace `lab`.
+4. Change the controller of cert-manager: it runs with two replicas and writes more details to its log. For this, the flag `--v` gets the value `4`.
 
 <Solution>
 
@@ -318,6 +379,16 @@ kubectl get secret api-tls -n lab
 
 The Certificate is now `Ready`, and the Secret `api-tls` has the type `kubernetes.io/tls`.
 
+Change the flag `--v=2` to `--v=4` in the Deployment, then scale it:
+
+```bash
+kubectl edit deployment cert-manager -n cert-manager
+kubectl scale deployment cert-manager -n cert-manager --replicas=2
+kubectl rollout status deployment cert-manager -n cert-manager
+kubectl get deployment cert-manager -n cert-manager -o yaml | grep -e '--v='
+kubectl get pods -n cert-manager
+```
+
 Clean up. Delete the custom resources first, then the operator with its CRDs:
 
 ```bash
@@ -335,5 +406,6 @@ kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download
 - An operator is a CRD plus a controller that reconciles the custom resources. It automates the work of a person who operates the application.
 - An installation brings CRDs, a controller Deployment, RBAC objects, and often webhooks. You install it with plain manifests, a Helm chart, or OLM.
 - You use an operator through its custom resources. `kubectl api-resources` and `kubectl explain` show what you can create.
+- To configure the operator itself, change the Deployment of its controller or its Helm values.
 - To troubleshoot, read the conditions and events of the custom resource, follow the objects that the operator creates, then check the Pods and logs of the controller.
 - Deleting a CRD deletes all its custom resources. Remove custom resources first, then the operator, and the CRDs last.
