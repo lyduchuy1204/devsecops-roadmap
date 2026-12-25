@@ -70,16 +70,26 @@ kubectl create deployment web --image=nginx:1.29 --replicas=3 --port=80
 kubectl get deployments,replicasets,pods -l app=web
 ```
 
-`kubectl create deployment` sets the label `app=web` on the Deployment and its Pods, and names the container after the image: `nginx`. Add `--dry-run=client -o yaml` to get a manifest instead of an object.
+`kubectl create deployment` sets the label `app=web` on the Deployment and its Pods, and names the container after the image: `nginx`. Add `--dry-run=client -o yaml` to get a manifest instead of an object. When the Pods are ready, the output is similar to this:
 
 ```text
 NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/web   3/3     3            3           30s
+deployment.apps/web   3/3     3            3           13s
+
+NAME                            DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-c5748c689   3         3         3       13s
+
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-c5748c689-2b4p6   1/1     Running   0          12s
+pod/web-c5748c689-ckvlt   1/1     Running   0          12s
+pod/web-c5748c689-cs5q8   1/1     Running   0          13s
 ```
 
 - `READY`: ready Pods and wanted Pods.
 - `UP-TO-DATE`: Pods that already use the current Pod template.
 - `AVAILABLE`: Pods that are ready for at least `minReadySeconds`.
+
+After the first update, the same command shows two ReplicaSets. The old one has `DESIRED` 0.
 
 Change the number of replicas:
 
@@ -87,7 +97,9 @@ Change the number of replicas:
 kubectl scale deployment web --replicas=5
 ```
 
-Scaling changes only the size of the current ReplicaSet. It does not start a rollout and does not create a revision. If you later run `kubectl apply` with a manifest that says `replicas: 3`, the Deployment goes back to 3. When a HorizontalPodAutoscaler controls the Deployment, leave `replicas` out of the manifest. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+Scaling changes only the size of the current ReplicaSet. It does not start a rollout and does not create a revision. If you later run `kubectl apply` with a manifest that says `replicas: 3`, the Deployment goes back to 3.
+
+A HorizontalPodAutoscaler is an object that changes `replicas` with the load. When one controls the Deployment, leave `replicas` out of the manifest. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
 
 ## Rolling update
 
@@ -141,7 +153,7 @@ Two fields set the speed and the safety of the update:
 Both accept a number or a percent of `replicas`. They cannot both be 0.
 
 - With 4 replicas and the defaults, both values are 1. The update keeps at least 3 Pods available and runs at most 5 Pods.
-- With 3 replicas and the defaults, `maxSurge` is 1 and `maxUnavailable` is 0. The update keeps 3 Pods available and runs at most 4.
+- With 3 replicas and the defaults, 25% of 3 is 0.75. `maxSurge` is rounded up to 1, and `maxUnavailable` is rounded down to 0. The update keeps 3 Pods available and runs at most 4.
 - `maxSurge: 1` with `maxUnavailable: 0` never reduces capacity. It needs room for one extra Pod.
 
 Pods that are shutting down are not part of these numbers. Until they have stopped, you can see more Pods than `replicas` plus `maxSurge`.
@@ -213,7 +225,7 @@ kubectl rollout restart deployment/web
 
 A rollout stops when the new Pods do not become ready, for example because of a wrong image tag, a failing readiness probe, or a ResourceQuota. The old Pods keep running within the limit of `maxUnavailable`, so the application often stays up.
 
-After `progressDeadlineSeconds` without progress, the Deployment gets the condition `Progressing` with the status `False` and the reason `ProgressDeadlineExceeded`. `kubectl rollout status` then ends with an error. Kubernetes does **not** roll back on its own. You decide: fix the template, or run `kubectl rollout undo`.
+After `progressDeadlineSeconds` without progress, the Deployment gets the condition `Progressing` with the status `False` and the reason `ProgressDeadlineExceeded`. `kubectl rollout status` then ends with an error. If you do not want to wait so long, add `--timeout=30s` to this command. Kubernetes does **not** roll back on its own. You decide: fix the template, or run `kubectl rollout undo`.
 
 ```bash
 kubectl describe deployment web
@@ -249,6 +261,18 @@ spec:
 
 With `Recreate`, the Deployment first stops all old Pods and then creates the new ones. The application is down between these two steps. Use it when two versions must never run at the same time, for example when both would write to the same data in a way that does not fit together. The lesson [Deployment strategies](/learn/kubernetes/workloads/deployment-strategies) compares it with rolling update, blue/green, and canary.
 
+An existing Deployment with the default strategy has the block `rollingUpdate`, because the API server fills in the default values. When you change only `type`, the API server rejects the change:
+
+```text
+The Deployment "web" is invalid: spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate'
+```
+
+In `kubectl edit`, set `type` to `Recreate` and delete the whole block `rollingUpdate`. This command does both. In a patch, the value `null` deletes a field:
+
+```bash
+kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
 <Callout type="exam">
 Rollout tasks are fast when you know five commands: `kubectl set image`, `kubectl rollout status`, `kubectl rollout history`, `kubectl rollout undo --to-revision=N`, and `kubectl scale`. For `set image` you need the container name. Get it with `kubectl get deployment web -o jsonpath='{.spec.template.spec.containers[*].name}'`. After a rollback, check the image in the Deployment before you move on.
 </Callout>
@@ -267,6 +291,7 @@ Work in the namespace `demo`.
 2. Update the image to `nginx:1.30`. Record the change cause `update to nginx 1.30`.
 3. Update the image to `nginx:1.300`, which does not exist, with the change cause `update to nginx 1.300`. Find out how many Pods still serve traffic.
 4. Roll back to the revision that runs `nginx:1.29`. Check that all 4 Pods run this image.
+5. From now on, two versions of `web` must never run at the same time. Change the existing Deployment, then update the image to `nginx:1.30` again.
 
 <Solution>
 
@@ -321,26 +346,26 @@ Update the image:
 
 ```bash
 kubectl set image deployment/web nginx=nginx:1.30 -n demo
-kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.30" --overwrite
+kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.30"
 kubectl rollout status deployment/web -n demo
 ```
 
-Update to the broken image. Give `rollout status` a timeout, because this rollout never finishes:
+Update to the broken image. This rollout never finishes, so give `rollout status` a timeout:
 
 ```bash
 kubectl set image deployment/web nginx=nginx:1.300 -n demo
-kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.300" --overwrite
+kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to nginx 1.300"
 kubectl rollout status deployment/web -n demo --timeout=30s
 kubectl get pods -n demo -l app=web
 ```
 
 ```text
-NAME                   READY   STATUS             RESTARTS   AGE
-web-6b7f8d9c5d-2xkqp   1/1     Running            0          3m
-web-6b7f8d9c5d-8ltzn   1/1     Running            0          3m
-web-6b7f8d9c5d-hw5vd   1/1     Running            0          3m
-web-6b7f8d9c5d-rj7mc   1/1     Running            0          3m
-web-85c4bd9f67-5p9ws   0/1     ImagePullBackOff   0          40s
+NAME                   READY   STATUS         RESTARTS   AGE
+web-5f6bdcdb7f-bf5h4   1/1     Running        0          32s
+web-5f6bdcdb7f-gr92j   1/1     Running        0          31s
+web-5f6bdcdb7f-h5pzx   1/1     Running        0          32s
+web-5f6bdcdb7f-lm4s2   1/1     Running        0          32s
+web-65744d4f9-q28nl    0/1     ErrImagePull   0          31s
 ```
 
 Four Pods with `nginx:1.30` still serve traffic. With `maxUnavailable: 0` the Deployment does not remove an old Pod before a new Pod is ready, and the one new Pod never becomes ready.
@@ -373,6 +398,25 @@ kubectl get pods -n demo -l app=web -o custom-columns='NAME:.metadata.name,IMAGE
 
 The Deployment shows `nginx:1.29`, and 4 Pods run this image. If the list still has Pods with `nginx:1.30`, they are stopping and disappear after a few seconds. In the history, revision 1 is now revision 4.
 
+Change the strategy, delete the block `rollingUpdate`, and update the image:
+
+```bash
+kubectl patch deployment web -n demo -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/web nginx=nginx:1.30 -n demo
+kubectl get pods -n demo -l app=web
+kubectl rollout status deployment/web -n demo
+```
+
+```text
+NAME                  READY   STATUS        RESTARTS   AGE
+web-c5748c689-6dg4l   1/1     Terminating   0          7s
+web-c5748c689-rvz4d   1/1     Terminating   0          6s
+web-c5748c689-t4d56   1/1     Terminating   0          7s
+web-c5748c689-z66kz   1/1     Terminating   0          6s
+```
+
+All old Pods stop at the same time. The Deployment creates the new Pods only after that.
+
 Clean up. The second command deletes the example Deployment of this lesson in the namespace `default`:
 
 ```bash
@@ -388,6 +432,6 @@ kubectl delete deployment web --ignore-not-found
 
 - A Deployment owns ReplicaSets, and a ReplicaSet keeps the wanted number of Pods running. You change the Deployment, never its ReplicaSets.
 - Only a change of the Pod template starts a rollout and creates a revision. Scaling does not.
-- `maxSurge` and `maxUnavailable` (both 25% by default) control a rolling update. `Recreate` stops all old Pods first and causes downtime.
+- `maxSurge` and `maxUnavailable` (both 25% by default) control a rolling update. `Recreate` stops all old Pods first and causes downtime. To change an existing Deployment to `Recreate`, also delete the block `rollingUpdate`.
 - `kubectl rollout status`, `history`, `undo`, `pause`, `resume`, and `restart` manage rollouts. The history lives in old ReplicaSets, limited by `revisionHistoryLimit`.
 - A stuck rollout is reported after `progressDeadlineSeconds`, but Kubernetes does not roll back by itself.
