@@ -61,6 +61,10 @@ A diagram is a JSON file in the `diagrams/` folder of a lesson. `src/lib/diagram
 
 Colors are CSS variables in `src/app/diagram.css`, so one SVG works in light and dark theme. `scripts/validate-diagrams.mjs` checks the layout in both languages. See the [diagram guide](DIAGRAM_GUIDE.md).
 
+### Headers
+
+`src/config/security-headers.ts` holds the security headers. `next.config.ts` adds them to every response and sends pages with `Cache-Control: no-transform`. Without it, the proxy in front of the site takes text such as `kind@v0.33.0` for an email address and replaces it.
+
 ### Server components first
 
 Pages and most components run on the server. A component has `"use client"` only when it needs the browser:

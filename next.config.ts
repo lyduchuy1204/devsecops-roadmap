@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
     return [
       { source: "/:path*", headers: securityHeaders },
       { source: "/images/:path*", headers: imageHeaders },
-      { source: `/:locale(${locales.join("|")})/learn/kubernetes/cluster-setup/kind`, headers: pageHeaders },
+      { source: `/:locale(${locales.join("|")})/:path*`, headers: pageHeaders },
     ]
   },
 }
