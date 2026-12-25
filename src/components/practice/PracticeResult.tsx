@@ -27,7 +27,7 @@ export function PracticeResult({ total, wrong, labels, quizLabels, onRetry, onRe
     <div className="rounded-2xl border border-border bg-surface p-6 sm:p-10">
       <div className="text-center">
         <h2 ref={focusHeading} tabIndex={-1} className="scroll-mt-10 outline-none">
-          <span className="block text-sm font-bold tracking-wide text-muted uppercase">{quizLabels.score}</span>
+          <span className="block text-sm font-bold tracking-wide text-muted uppercase">{quizLabels.score}</span>{" "}
           <span className="mt-2 block text-5xl font-extrabold tracking-tight">{Math.round(ratio * 100)}%</span>
         </h2>
         <p className="mt-2 font-semibold">{format(quizLabels.scoreValue, { correct, total })}</p>

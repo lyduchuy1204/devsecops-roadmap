@@ -79,7 +79,7 @@ export function QuestionCard({
           >
             {progress ? (
               <span className="mb-1 block text-xs font-bold tracking-wide text-muted uppercase">{progress}</span>
-            ) : null}
+            ) : null}{" "}
             <RichText text={item.question} />
           </Heading>
         </legend>

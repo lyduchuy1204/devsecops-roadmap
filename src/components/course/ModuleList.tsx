@@ -83,7 +83,7 @@ export function ModuleList({ modules, completedLabel, labels }: Props) {
                 onToggle={(event) => setOpen(item.slug, event.currentTarget.open)}
                 className="collapsible group overflow-hidden rounded-2xl border border-border bg-surface"
               >
-                <summary className="flex cursor-pointer list-none items-center gap-4 rounded-2xl bg-bg-soft px-4 py-4 -outline-offset-2 transition-colors sm:px-5 hover:bg-primary-soft [&::-webkit-details-marker]:hidden">
+                <summary className="flex cursor-pointer list-none items-center gap-4 rounded-2xl bg-bg-soft group-open:rounded-b-none px-4 py-4 -outline-offset-2 transition-colors sm:px-5 hover:bg-primary-soft [&::-webkit-details-marker]:hidden">
                   <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
                     <div className="min-w-0 flex-1">
                       <p className="font-mono text-xs font-bold tracking-wide text-muted uppercase">

@@ -128,7 +128,7 @@ export default async function LessonPage({ params }: Props) {
           </header>
 
           {toc.length > 0 ? (
-            <details className="group mt-6 rounded-xl border border-border bg-surface xl:hidden">
+            <details className="group mt-6 rounded-xl border border-border-control bg-surface xl:hidden">
               <summary className="flex h-12 cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 text-sm font-bold [&::-webkit-details-marker]:hidden">
                 {dict.lesson.onThisPage}
                 <ChevronDown className="size-4 text-muted transition-transform group-open:rotate-180" />
