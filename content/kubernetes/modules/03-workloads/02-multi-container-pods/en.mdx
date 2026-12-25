@@ -74,7 +74,9 @@ NAME   READY   STATUS     RESTARTS   AGE
 api    0/1     Init:0/1   0          12s
 ```
 
-`Init:0/1` means that 0 of 1 init containers have finished. `Init:Error` and `Init:CrashLoopBackOff` mean that an init container fails. Read its output with `kubectl logs api -c wait-for-db`.
+`Init:0/1` means that 0 of 1 init containers have finished. This Pod stays there, because the cluster has no Service `db`. This is the correct result: the application starts only when the dependency is there. `nc -z db 5432` only tries to open port 5432 of `db` and sends no data.
+
+`Init:Error` and `Init:CrashLoopBackOff` mean that an init container fails. Read its output with `kubectl logs api -c wait-for-db`.
 
 ## Sidecar containers
 
@@ -108,6 +110,13 @@ spec:
       emptyDir: {}
 ```
 
+You write a volume in two places:
+
+- `volumes` in the Pod `spec` creates the volume and gives it a name, here `logs`. It is on the same level as `containers`.
+- `volumeMounts` inside each container selects the volume by this name. `mountPath` is the directory where the container sees it.
+
+`emptyDir: {}` is an empty directory that lives as long as the Pod. The sidecar reads the log with `tail -F`, because it starts before the application has created the file. `tail -F` waits for the file. `tail -f` ends with an error.
+
 A sidecar behaves differently from a regular init container:
 
 - The kubelet does not wait for it to exit. When the sidecar has started, the kubelet goes on to the next entry of `initContainers` and then to the app containers. If the sidecar has a startup probe, this probe must succeed first.
@@ -119,6 +128,41 @@ A sidecar behaves differently from a regular init container:
 <Callout type="note" title="A helper in the containers list">
 You can also add a helper as a second entry in `spec.containers`. This still works, and older manifests use it. But you cannot control which container starts or stops first, and in a Job the helper keeps the Pod running after the main container ends. Use the `initContainers` form with `restartPolicy: Always` for new work.
 </Callout>
+
+### Add a sidecar to an existing Deployment
+
+An application that writes its log to a file shows nothing in `kubectl logs`. A sidecar can print this file. In a Deployment, the Pod is described under `spec.template.spec`, so all changes go there. For a Deployment `shop` that writes `/var/log/shop/shop.log`, you make three changes:
+
+1. Add an `emptyDir` volume to `volumes`.
+2. Mount this volume in the existing container, at the directory of the log file. Do not change anything else in this container.
+3. Add the sidecar to `initContainers` with `restartPolicy: Always` and mount the same volume.
+
+```yaml title="shop-sidecar.yaml"
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/shop/shop.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/shop
+              readOnly: true
+      containers:
+        - name: shop                   # the existing container
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/shop
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+Run `kubectl edit deployment shop` and add these lines. Or save them in a file and run `kubectl patch deployment shop --patch-file shop-sidecar.yaml`. The patch finds list items by their `name`, so the image and the command of `shop` stay as they are. `tail -n +1` prints the file from the first line.
+
+The Deployment then replaces its Pods with new ones. Read the log with `kubectl logs deployment/shop -c log-stream`. Wait until the old Pod is gone, because it has no container `log-stream`.
 
 ## Design patterns
 
@@ -147,7 +191,7 @@ Both commands print the same Pod IP.
 
 ### Files in a shared volume
 
-Each container has its own file system from its image. Containers see the same files only in a volume that both mount. An `emptyDir` volume is the usual choice: it is created empty when the Pod starts, it survives container restarts, and it is deleted with the Pod. The lesson [Volumes](/learn/kubernetes/storage/volumes) explains volume types.
+Each container has its own file system from its image. Containers see the same files only in a volume that both mount. The data in an `emptyDir` volume survives a restart of a container. It is deleted with the Pod. The lesson [Volumes](/learn/kubernetes/storage/volumes) explains volume types.
 
 ### Processes
 
@@ -319,6 +363,8 @@ tail: /var/log/nginx/access.log has appeared; following end of new file
 127.0.0.1 - - [25/Dec/2026:09:15:02 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
 ```
 
+In the image `nginx`, `access.log` is a link to standard output. The volume `logs` hides the directory with this link, so nginx creates a real file. For this reason, `kubectl logs web-logger -n demo -c web` does not show the request.
+
 `kubectl describe pod web-logger -n demo` shows the state of each container: `init-content` is `Terminated` with the reason `Completed`, and `log-shipper` and `web` are `Running`.
 
 Clean up. The second command deletes the example Pods of this lesson in the namespace `default`. Each command takes 30 to 45 seconds, because the busybox containers do not react to `SIGTERM` and stop only after the grace period:
@@ -332,10 +378,124 @@ kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 
 </Lab>
 
+<Lab title="Add a log sidecar to an existing Deployment">
+
+Create the start state:
+
+```yaml title="orders.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: orders
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /var/log/orders
+              while true; do
+                echo "$(date) new order" >> /var/log/orders/orders.log
+                sleep 2
+              done
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f orders.yaml
+```
+
+`kubectl logs deployment/orders -n demo` shows nothing, because the application writes to the file `/var/log/orders/orders.log`. Change the Deployment:
+
+1. A sidecar container `log-stream` with the image `busybox:1.37` starts before the container `orders`. It prints the log file to its standard output, from the first line on.
+2. Both containers share the directory of the log file through a volume `logs`. The sidecar cannot write to it.
+3. The image and the command of the container `orders` stay the same.
+
+<Solution>
+
+Add these lines with `kubectl edit deployment orders -n demo`, or save them in a file and use the file as a patch:
+
+```yaml title="orders-sidecar.yaml"
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/orders/orders.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/orders
+              readOnly: true
+      containers:
+        - name: orders
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/orders
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+```bash
+kubectl patch deployment orders -n demo --patch-file orders-sidecar.yaml
+kubectl rollout status deployment/orders -n demo
+kubectl get pods -n demo
+```
+
+The new Pod has two containers. The old Pod is still stopping:
+
+```text
+NAME                      READY   STATUS        RESTARTS   AGE
+orders-554fd5b79b-nm8b2   1/1     Terminating   0          1s
+orders-57d75b6bbd-7h8zz   2/2     Running       0          1s
+```
+
+When only the new Pod is left, read the log of the sidecar:
+
+```bash
+kubectl logs deployment/orders -n demo -c log-stream
+```
+
+```text
+tail: can't open '/var/log/orders/orders.log': No such file or directory
+Fri Dec 25 18:52:28 UTC 2026 new order
+tail: /var/log/orders/orders.log has appeared; following end of new file
+Fri Dec 25 18:52:30 UTC 2026 new order
+Fri Dec 25 18:52:32 UTC 2026 new order
+```
+
+If the Pod stays in `Init:0/1`, the line `restartPolicy: Always` is missing. The container is then a normal init container, and `tail` never ends.
+
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
 ## Summary
 
 - Containers in one Pod share the IP address, `localhost`, and the volumes that they mount. Each container keeps its own file system.
 - Init containers run one by one before the application and must exit with code 0.
 - A sidecar is an entry in `initContainers` with `restartPolicy: Always`. It starts before the app containers, runs next to them, and stops after them. This is stable since v1.33.
+- In a Deployment, you add the sidecar, the volume, and both `volumeMounts` under `spec.template.spec`.
 - Sidecar, ambassador, and adapter are three jobs for a helper container: add a feature, be a proxy for outgoing traffic, or convert output.
 - The effective request of a Pod is the higher of two values: the largest need during startup, and the sum of sidecars and app containers. Use `-c` to choose the container for `kubectl logs` and `kubectl exec`.

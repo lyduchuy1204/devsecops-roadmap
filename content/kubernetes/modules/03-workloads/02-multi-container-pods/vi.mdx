@@ -74,7 +74,9 @@ NAME   READY   STATUS     RESTARTS   AGE
 api    0/1     Init:0/1   0          12s
 ```
 
-`Init:0/1` nghĩa là 0 trên 1 init container đã xong. `Init:Error` và `Init:CrashLoopBackOff` nghĩa là một init container đang lỗi. Đọc output của nó bằng `kubectl logs api -c wait-for-db`.
+`Init:0/1` nghĩa là 0 trên 1 init container đã xong. Pod này đứng yên ở đó, vì cluster chưa có Service `db`. Đây là kết quả đúng: ứng dụng chỉ start khi dependency đã có. `nc -z db 5432` chỉ thử mở port 5432 của `db` và không gửi dữ liệu.
+
+`Init:Error` và `Init:CrashLoopBackOff` nghĩa là một init container đang lỗi. Đọc output của nó bằng `kubectl logs api -c wait-for-db`.
 
 ## Sidecar container
 
@@ -108,6 +110,13 @@ spec:
       emptyDir: {}
 ```
 
+Bạn khai báo một volume ở hai chỗ:
+
+- `volumes` trong `spec` của Pod tạo volume và đặt tên cho nó, ở đây là `logs`. Field này nằm ngang cấp với `containers`.
+- `volumeMounts` trong từng container chọn volume theo đúng tên đó. `mountPath` là thư mục mà container thấy volume.
+
+`emptyDir: {}` là một thư mục trống, tồn tại cùng với Pod. Sidecar đọc log bằng `tail -F`, vì nó start trước khi ứng dụng tạo file. `tail -F` chờ tới khi có file. `tail -f` thì báo lỗi rồi thoát.
+
 Sidecar hoạt động khác với một init container thông thường:
 
 - Kubelet không chờ nó thoát. Khi sidecar đã start, kubelet chuyển sang mục tiếp theo của `initContainers` rồi tới các app container. Nếu sidecar có startup probe, probe này phải thành công trước.
@@ -119,6 +128,41 @@ Sidecar hoạt động khác với một init container thông thường:
 <Callout type="note" title="Container phụ trong danh sách containers">
 Bạn vẫn có thể thêm container phụ thành mục thứ hai trong `spec.containers`. Cách này vẫn dùng được, và các manifest cũ hay dùng nó. Nhưng bạn không kiểm soát được container nào start hoặc dừng trước, và trong Job, container phụ giữ Pod chạy tiếp sau khi container chính đã kết thúc. Với manifest mới, hãy dùng dạng `initContainers` có `restartPolicy: Always`.
 </Callout>
+
+### Thêm sidecar vào một Deployment có sẵn
+
+Khi ứng dụng ghi log vào một file, `kubectl logs` không hiện gì. Một sidecar có thể in file này ra. Trong Deployment, phần mô tả Pod nằm dưới `spec.template.spec`, nên mọi thay đổi đều nằm ở đó. Với Deployment `shop` ghi log vào `/var/log/shop/shop.log`, bạn cần ba thay đổi:
+
+1. Thêm một volume `emptyDir` vào `volumes`.
+2. Mount volume này vào container có sẵn, tại thư mục chứa file log. Đừng sửa phần nào khác của container này.
+3. Thêm sidecar vào `initContainers` với `restartPolicy: Always` và mount cùng volume đó.
+
+```yaml title="shop-sidecar.yaml"
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/shop/shop.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/shop
+              readOnly: true
+      containers:
+        - name: shop                   # container có sẵn
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/shop
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+Chạy `kubectl edit deployment shop` rồi thêm các dòng này. Hoặc lưu chúng vào một file và chạy `kubectl patch deployment shop --patch-file shop-sidecar.yaml`. Patch tìm các mục trong list theo `name`, nên image và command của `shop` được giữ nguyên. `tail -n +1` in file từ dòng đầu tiên.
+
+Sau đó Deployment thay các Pod của nó bằng Pod mới. Đọc log bằng `kubectl logs deployment/shop -c log-stream`. Hãy chờ tới khi Pod cũ biến mất, vì Pod đó không có container `log-stream`.
 
 ## Design pattern
 
@@ -147,7 +191,7 @@ Cả hai lệnh in ra cùng một Pod IP.
 
 ### File trong volume dùng chung
 
-Mỗi container có file system riêng lấy từ image của nó. Các container chỉ thấy chung những file nằm trong một volume mà cả hai cùng mount. Volume `emptyDir` là lựa chọn thường gặp: nó được tạo rỗng khi Pod start, vẫn còn khi container restart, và bị xóa cùng Pod. Bài [Volume](/learn/kubernetes/storage/volumes) giải thích các loại volume.
+Mỗi container có file system riêng lấy từ image của nó. Các container chỉ thấy chung những file nằm trong một volume mà cả hai cùng mount. Dữ liệu trong volume `emptyDir` vẫn còn khi một container restart, và bị xóa cùng Pod. Bài [Volume](/learn/kubernetes/storage/volumes) giải thích các loại volume.
 
 ### Process
 
@@ -319,6 +363,8 @@ tail: /var/log/nginx/access.log has appeared; following end of new file
 127.0.0.1 - - [25/Dec/2026:09:15:02 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
 ```
 
+Trong image `nginx`, `access.log` là một link trỏ tới standard output. Volume `logs` che thư mục chứa link này, nên nginx tạo một file thật. Vì vậy `kubectl logs web-logger -n demo -c web` không hiện request này.
+
 `kubectl describe pod web-logger -n demo` cho thấy state của từng container: `init-content` ở `Terminated` với lý do `Completed`, còn `log-shipper` và `web` ở `Running`.
 
 Dọn dẹp. Lệnh thứ hai xóa các Pod ví dụ của bài này trong namespace `default`. Mỗi lệnh mất 30 đến 45 giây, vì các container busybox không phản ứng với `SIGTERM` và chỉ dừng khi hết grace period:
@@ -332,10 +378,124 @@ kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 
 </Lab>
 
+<Lab title="Thêm sidecar đọc log vào một Deployment có sẵn">
+
+Tạo trạng thái ban đầu:
+
+```yaml title="orders.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: orders
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /var/log/orders
+              while true; do
+                echo "$(date) new order" >> /var/log/orders/orders.log
+                sleep 2
+              done
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f orders.yaml
+```
+
+`kubectl logs deployment/orders -n demo` không hiện gì, vì ứng dụng ghi vào file `/var/log/orders/orders.log`. Hãy sửa Deployment:
+
+1. Sidecar container `log-stream` dùng image `busybox:1.37` và start trước container `orders`. Nó in file log ra standard output của mình, từ dòng đầu tiên.
+2. Hai container dùng chung thư mục chứa file log qua volume `logs`. Sidecar không ghi được vào volume này.
+3. Image và command của container `orders` giữ nguyên.
+
+<Solution>
+
+Thêm các dòng sau bằng `kubectl edit deployment orders -n demo`, hoặc lưu chúng vào một file rồi dùng file đó làm patch:
+
+```yaml title="orders-sidecar.yaml"
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: log-stream
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "tail -n +1 -F /var/log/orders/orders.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/orders
+              readOnly: true
+      containers:
+        - name: orders
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/orders
+      volumes:
+        - name: logs
+          emptyDir: {}
+```
+
+```bash
+kubectl patch deployment orders -n demo --patch-file orders-sidecar.yaml
+kubectl rollout status deployment/orders -n demo
+kubectl get pods -n demo
+```
+
+Pod mới có hai container. Pod cũ vẫn đang dừng:
+
+```text
+NAME                      READY   STATUS        RESTARTS   AGE
+orders-554fd5b79b-nm8b2   1/1     Terminating   0          1s
+orders-57d75b6bbd-7h8zz   2/2     Running       0          1s
+```
+
+Khi chỉ còn Pod mới, đọc log của sidecar:
+
+```bash
+kubectl logs deployment/orders -n demo -c log-stream
+```
+
+```text
+tail: can't open '/var/log/orders/orders.log': No such file or directory
+Fri Dec 25 18:52:28 UTC 2026 new order
+tail: /var/log/orders/orders.log has appeared; following end of new file
+Fri Dec 25 18:52:30 UTC 2026 new order
+Fri Dec 25 18:52:32 UTC 2026 new order
+```
+
+Nếu Pod đứng yên ở `Init:0/1`, bạn đã thiếu dòng `restartPolicy: Always`. Khi đó container này là một init container thông thường, và `tail` không bao giờ kết thúc.
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace demo
+```
+
+</Solution>
+
+</Lab>
+
 ## Tóm tắt
 
 - Các container trong một Pod dùng chung IP address, `localhost` và các volume mà chúng mount. Mỗi container giữ file system riêng.
 - Init container chạy lần lượt trước ứng dụng và phải thoát với code 0.
 - Sidecar là một mục trong `initContainers` có `restartPolicy: Always`. Nó start trước các app container, chạy bên cạnh chúng và dừng sau chúng. Tính năng này stable từ v1.33.
+- Trong Deployment, bạn thêm sidecar, volume và cả hai `volumeMounts` dưới `spec.template.spec`.
 - Sidecar, ambassador và adapter là ba nhiệm vụ của container phụ: thêm tính năng, làm proxy cho traffic đi ra, hoặc chuyển đổi output.
 - Effective request của Pod là giá trị lớn hơn giữa nhu cầu cao nhất lúc khởi động và tổng của sidecar với app container. Dùng `-c` để chọn container cho `kubectl logs` và `kubectl exec`.
