@@ -154,10 +154,10 @@ Lúc này `kubectl kustomize overlays/prod` in ra Deployment `prod-web` trong na
 | Field | Tác dụng |
 | --- | --- |
 | `resources` | Các file, thư mục có kustomization hoặc URL cần đưa vào. |
-| `namespace` | Đặt namespace cho mọi object. Field này không tạo Namespace. |
+| `namespace` | Đặt namespace cho mọi object có phạm vi namespace. Field này không tạo Namespace. |
 | `namePrefix`, `nameSuffix` | Thêm chuỗi vào mọi tên và cập nhật các tham chiếu giữa những object. |
 | `labels` | Thêm label vào mọi object. |
-| `commonAnnotations` | Thêm annotation vào mọi object. |
+| `commonAnnotations` | Thêm annotation vào mọi object và vào Pod template của mọi workload. Khi annotation đổi, một rollout bắt đầu. |
 | `images` | Đổi tên image (`newName`), tag (`newTag`) hoặc digest (`digest`) của những image khớp với `name`. |
 | `replicas` | Đặt số replica cho workload có tên được chỉ định. |
 | `configMapGenerator`, `secretGenerator` | Tạo ConfigMap và Secret từ literal, file hoặc env file. |
@@ -171,7 +171,7 @@ Những chi tiết cần nhớ:
 - `replicas` áp dụng cho Deployment, StatefulSet, ReplicaSet và ReplicationController. Với kind khác, hãy dùng patch.
 
 <Callout type="warning" title="Tên field cũ">
-Các kustomization cũ dùng `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars` và `bases`. Những field này đã deprecated: hãy dùng `labels`, `patches`, `replacements` và `resources`. Chúng vẫn chạy trong file `kustomize.config.k8s.io/v1beta1`, và `kustomize edit fix` chuyển đổi chúng giúp bạn. Hãy cẩn thận với `commonLabels`: nó luôn thêm label vào selector, mà selector của Deployment không đổi được sau khi tạo.
+Các kustomization cũ dùng `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars` và `bases`. Những field này đã deprecated: hãy dùng `labels`, `patches`, `replacements` và `resources`. Chúng vẫn chạy trong file `kustomize.config.k8s.io/v1beta1`, và `kustomize edit fix` chuyển đổi chúng giúp bạn (riêng `vars` cần thêm flag `--vars`). Hãy cẩn thận với `commonLabels`: nó luôn thêm label vào selector, mà selector của Deployment không đổi được sau khi tạo.
 </Callout>
 
 ## Sinh ConfigMap và Secret
@@ -195,7 +195,7 @@ secretGenerator:
       - secret.env
 ```
 
-`literals` nhận các cặp `KEY=value`, `files` lưu cả một file dưới một key, còn `envs` đọc các dòng `KEY=value` trong một file và tạo một key cho mỗi dòng. Ở đây `secret.env` là file trên máy mà bạn không đưa vào Git.
+`literals` nhận các cặp `KEY=value`, `files` lưu cả một file dưới một key, còn `envs` đọc các dòng `KEY=value` trong một file và tạo một key cho mỗi dòng. Ở đây `secret.env` là file trên máy mà bạn không đưa vào Git. Hãy tạo nó trước khi build overlay, với một dòng như `API_TOKEN=change-me`.
 
 Kustomize thêm hash của nội dung vào tên: `dev-web-config-<hash>`. Việc này có hai tác dụng:
 
@@ -236,6 +236,7 @@ kubectl diff -k overlays/prod
 kubectl apply -k overlays/prod
 kubectl get -k overlays/prod
 kubectl delete -k overlays/prod
+kubectl delete namespace prod
 ```
 
 `kubectl diff -k` so sánh kết quả build với các object đang chạy và không thay đổi gì.
@@ -243,6 +244,33 @@ kubectl delete -k overlays/prod
 <Callout type="exam">
 Hãy render bằng `kubectl kustomize <dir>` và đọc output trước khi chạy `kubectl apply -k <dir>`. Dùng `-k` với thư mục: `kubectl apply -f kustomization.yaml` sẽ lỗi, vì `Kustomization` không phải là một kind trong API của cluster. Nếu task cho sẵn base thì đừng sửa nó. Hãy đặt mọi thay đổi trong overlay.
 </Callout>
+
+## Cài một component của cluster
+
+`resources` cũng nhận URL của một manifest, nên Kustomize có thể cài một component đã được phát hành kèm theo những thay đổi của bạn. Kustomization này cài Metrics Server và thêm một flag mà cluster lab cần:
+
+```yaml title="metrics-server/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.2/components.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: metrics-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --kubelet-insecure-tls
+```
+
+```bash
+kubectl kustomize metrics-server
+kubectl apply -k metrics-server
+kubectl -n kube-system rollout status deployment/metrics-server
+```
+
+Hãy ghim version trong URL để lần build nào cũng cho cùng một kết quả. Nếu Metrics Server đã chạy từ Helm hoặc từ một manifest khác, hãy chỉ render kustomization này và đừng apply. `--kubelet-insecure-tls` chỉ dành cho cluster lab. Bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) giải thích lý do.
 
 ## Kustomize hay Helm
 
@@ -329,6 +357,13 @@ kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
 
 ```text
 debug
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete -k .
+kubectl delete namespace staging
 ```
 
 </Solution>
