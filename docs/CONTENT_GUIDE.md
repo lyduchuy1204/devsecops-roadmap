@@ -12,6 +12,7 @@ content/
     ├── official-images.json         List of official diagrams and their sources
     ├── exams/
     │   ├── cka.json                 Exam domains and the lessons that cover them
+    │   ├── cka/mock-1/              Mock exam, one folder for each task (see labs/README.md)
     │   └── ckad.json
     └── modules/
         └── 01-core-concepts/        Module folder: number + name
