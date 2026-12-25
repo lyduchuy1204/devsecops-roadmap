@@ -1,0 +1,254 @@
+---
+title: Node Components
+description: See what runs on every node, the kubelet, the container runtime, kube-proxy, and the CNI plugin, and learn to inspect a node with kubectl, crictl, and systemctl.
+---
+
+A node is a machine, virtual or physical, that runs Pods. Every node runs the same small set of components: the kubelet, a container runtime, usually kube-proxy, and a network plugin. This lesson shows what each one does and how you check it when a node has a problem.
+
+## How the parts of a node work together
+
+```mermaid Components on a node and how they connect
+flowchart TD
+    api["kube-apiserver<br/>control plane"] <--> kubelet["kubelet<br/>systemd service"]
+    kubelet -- "CRI over gRPC" --> runtime["Container runtime<br/>containerd or CRI-O"]
+    runtime -- "calls on Pod creation" --> cni["CNI plugin<br/>Pod IP and routes"]
+    runtime --> pod1["Pod: pause + app containers"]
+    runtime --> pod2["Pod: pause + app containers"]
+    proxy["kube-proxy<br/>DaemonSet Pod"] --> rules["iptables or nftables rules<br/>for Services"]
+    api --> proxy
+```
+
+The kubelet and the container runtime run as systemd services on the host. kube-proxy and most network plugins run as Pods from a DaemonSet, so the kubelet and the runtime must work before they can start.
+
+## kubelet
+
+The kubelet is the agent of the node. It works with **PodSpecs**: descriptions of Pods. It makes sure that the containers of each PodSpec run and stay healthy. It does not manage containers that were started outside the CRI, for example with Docker.
+
+### Where PodSpecs come from
+
+The kubelet gets PodSpecs from three sources:
+
+- **The API server**: the normal case. The kubelet watches for Pods that the scheduler bound to its node.
+- **A directory on the disk**: files in `staticPodPath`. These are **static Pods**. The kubelet checks the directory every 20 seconds by default. kubeadm runs the control plane this way, as you saw in [Control plane components](/learn/kubernetes/core-concepts/control-plane-components).
+- **An HTTP URL**: `staticPodURL`. This is rare.
+
+### Registration, heartbeats, and node status
+
+When the kubelet starts, it registers the node: it creates a Node object with the name of the host. After that it reports that the node is alive in two ways:
+
+- It renews a **Lease** object every 10 seconds. The Lease has the name of the node and lives in the `kube-node-lease` namespace. A Lease update is small and cheap.
+- It updates the `status` of the Node object when something changes, and at least every 5 minutes.
+
+The node controller in `kube-controller-manager` watches these heartbeats. If a node sends nothing for 50 seconds (the default `node-monitor-grace-period`), the controller sets the `Ready` condition to `Unknown` and adds the taint `node.kubernetes.io/unreachable`. After about 5 more minutes, the Pods of that node are evicted and recreated elsewhere.
+
+The node status has these conditions:
+
+| Condition | `True` means |
+| --- | --- |
+| `Ready` | The node is healthy and can run Pods. `False` means not healthy, `Unknown` means no heartbeat. |
+| `MemoryPressure` | Free memory on the node is low. |
+| `DiskPressure` | Free disk space is low. |
+| `PIDPressure` | There are too many processes on the node. |
+| `NetworkUnavailable` | The network of the node is not configured correctly. |
+
+### Configuration
+
+On a kubeadm node the kubelet takes its settings from these files:
+
+| File | Content |
+| --- | --- |
+| `/var/lib/kubelet/config.yaml` | The `KubeletConfiguration`: `staticPodPath`, `clusterDNS`, `containerRuntimeEndpoint`, eviction thresholds, and more. |
+| `/etc/kubernetes/kubelet.conf` | The kubeconfig that the kubelet uses to talk to the API server. |
+| `/var/lib/kubelet/kubeadm-flags.env` | Command line flags that kubeadm adds. |
+| `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | The systemd drop-in that starts the kubelet with the files above. |
+
+Most kubelet command line flags are deprecated in favor of the configuration file. After you change `config.yaml`, restart the service with `sudo systemctl restart kubelet`.
+
+The kubelet listens on port **10250**. The API server connects to it for `kubectl logs`, `kubectl exec`, and port forwarding.
+
+### The cgroup driver
+
+The kubelet and the container runtime use Linux cgroups to limit the CPU and memory of containers. Both must use the same **cgroup driver**. On a host with systemd and cgroup v2, use the `systemd` driver.
+
+You set the driver in the container runtime. For containerd 2.x this is the `SystemdCgroup` option in `/etc/containerd/config.toml`:
+
+```toml title="/etc/containerd/config.toml"
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+  SystemdCgroup = true
+```
+
+The runtime reports its driver to the kubelet through the CRI, and the kubelet uses that value. In v1.38 the `cgroupDriver` field of the kubelet configuration is deprecated, so a runtime that supports this report is required. The node preparation steps are in [Prepare nodes for kubeadm](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes).
+
+## Container runtime and the CRI
+
+The container runtime pulls images, creates containers, and runs them. The kubelet talks to it through the **Container Runtime Interface (CRI)**, a gRPC API on a local Unix socket. Because of the CRI, the kubelet works with any runtime that implements it. Since v1.26 the runtime must support the `v1` CRI API, or the kubelet does not register the node.
+
+| Runtime | Default CRI socket |
+| --- | --- |
+| containerd | `unix:///run/containerd/containerd.sock` |
+| CRI-O | `unix:///var/run/crio/crio.sock` |
+| Docker Engine through cri-dockerd | `unix:///run/cri-dockerd.sock` |
+
+Docker Engine does not implement the CRI. Kubernetes used a built-in adapter called dockershim for it, and that adapter was removed in v1.24. Images built with Docker still run on every runtime, because they follow the OCI image format.
+
+### The Pod sandbox and the pause container
+
+For each Pod, the runtime first creates a **sandbox**: the Linux namespaces that all containers of the Pod share, mainly the network namespace. A tiny `pause` container holds the sandbox open. Then the runtime calls the CNI plugin to give the sandbox an IP address, and only after that it starts the app containers inside the sandbox. This is why all containers of a Pod share one IP address and can reach each other on `localhost`.
+
+### crictl
+
+`kubectl` talks to the API server. `crictl` talks directly to the container runtime on the node. You use it when the API server is down or when you need to see what really runs on one node. Tell it the socket in `/etc/crictl.yaml`, because guessing the default endpoints is deprecated:
+
+```yaml title="/etc/crictl.yaml"
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+timeout: 10
+```
+
+Common commands:
+
+```bash
+sudo crictl ps                  # running containers
+sudo crictl ps -a               # all containers, also exited ones
+sudo crictl pods                # Pod sandboxes
+sudo crictl images              # images on this node
+sudo crictl logs <container-id> # logs of a container
+sudo crictl inspect <container-id>
+sudo crictl info                # runtime status and configuration
+```
+
+<Callout type="warning">
+Use crictl to look, not to create or remove workloads. The kubelet owns the containers on the node. It recreates what you delete with crictl, and it removes Pods that you create with crictl because the API server does not know them.
+</Callout>
+
+## kube-proxy
+
+kube-proxy runs on each node and turns Services into network rules. When a Pod connects to the virtual IP of a Service, these rules send the packet to one of the Pods behind the Service. kube-proxy watches Services and EndpointSlices and updates the rules when they change.
+
+| Mode | State in v1.38 |
+| --- | --- |
+| `iptables` | Default on Linux. |
+| `nftables` | Stable since v1.33. Needs Linux kernel 5.13 or later. A future version will make it the default. |
+| `ipvs` | Deprecated since v1.35. It will be disabled by default in v1.40 and removed in v1.43. Use `nftables` instead. |
+| `kernelspace` | The only mode on Windows nodes. |
+
+Because the default will change, the docs advise you to set the mode explicitly. On a kubeadm cluster, kube-proxy is a DaemonSet in `kube-system`, and its configuration is in a ConfigMap. An empty `mode` means the default:
+
+```bash
+kubectl -n kube-system get daemonset kube-proxy
+kubectl -n kube-system get configmap kube-proxy -o yaml | grep 'mode:'
+```
+
+kube-proxy is optional. Some network plugins, for example Cilium, can implement Services themselves, and then the node does not need kube-proxy. How Services work is explained in [Services](/learn/kubernetes/services-networking/services).
+
+## The CNI plugin
+
+The **Container Network Interface (CNI)** plugin gives each Pod an IP address and connects Pods across nodes. Kubernetes does not ship one. You install one, for example Calico, Cilium, or Flannel. The container runtime, not the kubelet, calls the plugin when it creates a Pod sandbox.
+
+- Plugin configuration: `/etc/cni/net.d/`
+- Plugin binaries: `/opt/cni/bin/`
+
+Until a CNI plugin is installed, the node stays `NotReady`, and new Pods stay in `ContainerCreating`. This is the first thing to check on a new kubeadm cluster. The details are in [Networking model](/learn/kubernetes/services-networking/networking-model).
+
+## The Node object: capacity and allocatable
+
+The kubelet reports the resources of the node in the Node object:
+
+- **Capacity**: everything the node has, for example 4 CPUs, 16 GiB of memory, and `pods: 110` (the default `maxPods`).
+- **Allocatable**: what is left for Pods. The kubelet subtracts the reservations for system daemons (`systemReserved`), for Kubernetes daemons (`kubeReserved`), and the eviction threshold from the capacity.
+
+The scheduler places Pods against **allocatable**, not capacity. It adds up the requests of the Pods on the node and never goes over allocatable.
+
+```bash
+kubectl describe node worker1
+```
+
+```text
+Capacity:
+  cpu:                4
+  memory:             16374584Ki
+  pods:               110
+Allocatable:
+  cpu:                4
+  memory:             16272184Ki
+  pods:               110
+...
+Allocated resources:
+  Resource           Requests     Limits
+  --------           --------     ------
+  cpu                750m (18%)   0 (0%)
+  memory             140Mi (0%)   340Mi (2%)
+```
+
+<Callout type="exam">
+When a node is `NotReady` in the CKA exam, work from the bottom up: `ssh` to the node, run `systemctl status kubelet` and `journalctl -u kubelet`, then `systemctl status containerd` and `crictl ps`. A stopped kubelet, a wrong path in `/var/lib/kubelet/config.yaml`, or a stopped runtime are common causes. After a fix, run `systemctl enable --now kubelet` so that the fix survives a reboot.
+</Callout>
+
+## Practice
+
+<Lab title="Inspect a node with kubectl, crictl, and systemctl">
+
+Use a kubeadm cluster with a worker called `worker1` (use your own node name). On a kind cluster, open a shell on a node with `docker exec -it kind-worker bash` and leave out `sudo`.
+
+1. Find the container runtime and its version, the kubelet version, and the allocatable CPU and memory of `worker1`.
+2. Find out which conditions of `worker1` are `True`.
+3. On `worker1`, check that the kubelet and containerd services are active and enabled.
+4. On `worker1`, list the running containers and find the kube-proxy container. Show its last 5 log lines with crictl.
+5. Find the Lease that carries the heartbeat of `worker1` and the time of its last renewal.
+
+<Solution>
+
+Step 1. The wide output shows the versions. `describe` shows allocatable:
+
+```bash
+kubectl get node worker1 -o wide
+kubectl describe node worker1 | grep -A 6 Allocatable
+```
+
+The `CONTAINER-RUNTIME` column shows a value such as `containerd://2.4.0`, and the `VERSION` column is the kubelet version.
+
+Step 2. Print each condition with its status:
+
+```bash
+kubectl get node worker1 -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+```
+
+On a healthy node only `Ready` is `True`. The pressure conditions and `NetworkUnavailable` are `False`.
+
+Step 3. Connect to the node and check both services:
+
+```bash
+ssh worker1
+sudo systemctl status kubelet
+sudo systemctl is-enabled kubelet containerd
+sudo systemctl is-active kubelet containerd
+```
+
+Step 4. Filter the containers by name, then read the logs with the container ID from the first column:
+
+```bash
+sudo crictl ps --name kube-proxy
+sudo crictl logs --tail=5 <container-id>
+```
+
+Step 5. Back on the machine with `kubectl`:
+
+```bash
+kubectl get lease worker1 -n kube-node-lease -o jsonpath='{.spec.renewTime}{"\n"}'
+```
+
+Run the command twice, about 10 seconds apart. The time changes, because the kubelet renews the Lease every 10 seconds.
+
+</Solution>
+
+</Lab>
+
+Node failures and maintenance are covered in [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+
+## Summary
+
+- The kubelet runs PodSpecs from the API server and from static Pod files, registers the node, and sends heartbeats with a Lease in `kube-node-lease` every 10 seconds.
+- The container runtime (containerd or CRI-O) runs containers and talks to the kubelet over the CRI. Dockershim was removed in v1.24. Use `crictl` to inspect the runtime on a node.
+- Each Pod gets a sandbox held by a `pause` container. The CNI plugin gives it an IP address. Without a CNI plugin the node is `NotReady`.
+- kube-proxy implements Services with `iptables` by default. `nftables` is the successor, and `ipvs` is deprecated.
+- The scheduler uses allocatable, which is capacity minus reserved resources and eviction thresholds.

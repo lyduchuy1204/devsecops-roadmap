@@ -1,0 +1,264 @@
+---
+title: Các component của control plane
+description: Đi sâu vào kube-apiserver, etcd, kube-scheduler và các controller manager, rồi xem kubeadm chạy chúng dưới dạng static Pod với port, Lease và health check ra sao.
+---
+
+Control plane là nhóm component lưu state của cluster và quyết định cần thay đổi điều gì. Bài [Cluster Architecture](/learn/kubernetes/core-concepts/cluster-architecture) đã điểm tên chúng. Bài này cho thấy từng component làm gì, kubeadm chạy chúng ra sao và cách bạn kiểm tra xem chúng có hoạt động hay không.
+
+## Các component và cách chúng kết nối
+
+```mermaid Mọi component nói chuyện với kube-apiserver, và chỉ kube-apiserver nói chuyện với etcd
+flowchart TD
+    clients["kubectl và các client khác"] --> api["kube-apiserver<br/>port 6443"]
+    sched["kube-scheduler"] --> api
+    kcm["kube-controller-manager"] --> api
+    ccm["cloud-controller-manager"] --> api
+    kubelet["kubelet trên mỗi node"] --> api
+    api --> etcd["etcd<br/>port 2379-2380"]
+    ccm --> cloud["API của cloud provider"]
+```
+
+Không component nào gọi trực tiếp component khác. Mỗi component đọc và ghi object thông qua API, đồng thời **watch** các thay đổi. Nhờ thiết kế này, bạn dễ thay thế từng component và dễ chạy nhiều bản của chúng.
+
+## kube-apiserver
+
+`kube-apiserver` phục vụ Kubernetes API qua HTTPS. Đây là component duy nhất đọc và ghi `etcd`. Bản thân nó không giữ state, nên bạn có thể chạy nhiều instance đằng sau một load balancer.
+
+### Đường đi của một request
+
+Mọi request đều đi qua cùng một chuỗi kiểm tra trước khi bất cứ thứ gì được lưu.
+
+```mermaid Đường đi của một request ghi qua kube-apiserver
+flowchart LR
+    client["Client<br/>kubectl, kubelet, controller"] --> authn["Authentication<br/>Bạn là ai?"]
+    authn --> authz["Authorization<br/>Bạn có được phép làm việc này không?"]
+    authz --> adm["Admission control<br/>sửa hoặc từ chối"]
+    adm --> val["Validation<br/>Các field có hợp lệ không?"]
+    val --> etcd["etcd<br/>object được lưu"]
+```
+
+1. **Authentication** xác định ai gửi request, dựa vào client certificate, ServiceAccount token hoặc một phương thức khác. Nếu không phương thức nào chấp nhận request, kết quả trả về là `401`. Xem bài [Authentication](/learn/kubernetes/security/authentication).
+2. **Authorization** kiểm tra user này có được thực hiện hành động này trên resource này hay không. Phần lớn cluster dùng RBAC cho việc đó. Request bị từ chối nhận mã `403`. Xem bài [RBAC](/learn/kubernetes/security/rbac).
+3. **Admission control** chỉ chạy với những request tạo, sửa, xóa hoặc connect tới một object. Các admission plugin có thể sửa object, ví dụ thêm giá trị mặc định, hoặc từ chối nó. Request chỉ đọc thì bỏ qua bước này. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
+4. **Validation** đối chiếu object với các quy tắc của kind tương ứng. Sau đó API server ghi object vào `etcd`.
+
+Ghi xong, API server gửi thay đổi tới mọi component đang watch loại object này.
+
+### API aggregation
+
+API server còn có thể chuyển tiếp một phần của API sang một server khác. Bạn đăng ký server đó bằng một object `APIService`, và `kube-apiserver` proxy những path tương ứng tới nó. Metrics Server dùng cơ chế này để thêm API `metrics.k8s.io`. Bạn liệt kê các API đã đăng ký bằng `kubectl get apiservices`.
+
+### Health endpoint
+
+API server báo tình trạng của chính nó qua hai endpoint:
+
+- `/livez`: process còn hoạt động. Nếu endpoint này báo lỗi, API server cần được restart.
+- `/readyz`: server đã sẵn sàng nhận traffic. Endpoint này báo lỗi khi server đang khởi động hoặc khi nó không kết nối được tới `etcd`.
+
+Endpoint cũ `/healthz` đã bị deprecated. Thêm `?verbose` để xem kết quả của từng check:
+
+```bash
+kubectl get --raw='/livez'
+kubectl get --raw='/readyz?verbose'
+```
+
+```text
+[+]ping ok
+[+]log ok
+[+]etcd ok
+...
+readyz check passed
+```
+
+Khi chính `kubectl` cũng không chạy được, hãy gọi endpoint ngay trên control plane node:
+
+```bash
+curl -k 'https://localhost:6443/livez?verbose'
+```
+
+## etcd
+
+`etcd` là một key-value store nhất quán và có tính sẵn sàng cao. Nó chứa toàn bộ dữ liệu của cluster: mọi Pod, Deployment, Secret, ConfigMap, RBAC rule và Lease. Các component khác không giữ dữ liệu nào mà chúng không dựng lại được từ `etcd`.
+
+Nhiều member `etcd` hợp thành một cluster và dùng thuật toán **Raft**. Các member bầu ra một leader. Một lệnh ghi chỉ được chấp nhận khi đa số member, gọi là **quorum**, đồng ý.
+
+| Số member | Quorum | Số member hỏng mà cluster chịu được |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+Member thứ tư không làm cluster an toàn hơn, vì vậy hãy chạy số lẻ: ba hoặc năm. Khi `etcd` mất quorum, cluster không thay đổi được state của mình. Các Pod đang chạy vẫn chạy tiếp, nhưng không có Pod mới nào được schedule và không có gì được sửa chữa.
+
+<Callout type="warning" title="Bảo vệ và backup etcd">
+Mọi object, kể cả Secret, đều nằm trong etcd. Có quyền truy cập etcd cũng tương đương có quyền root trên cluster, và mất etcd mà không có backup nghĩa là mất cluster. Hãy tạo snapshot theo lịch. Xem các bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore) và [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+</Callout>
+
+## kube-scheduler
+
+`kube-scheduler` watch các Pod chưa có node. Với mỗi Pod, nó làm việc theo hai bước:
+
+1. **Filtering**: tìm những node chạy được Pod. Node phải còn đủ CPU và memory cho request của Pod và phải thỏa các ràng buộc khác.
+2. **Scoring**: xếp hạng những node còn lại. Node có điểm cao nhất được chọn. Nếu nhiều node bằng điểm nhau, scheduler chọn ngẫu nhiên một node.
+
+Sau đó scheduler ghi quyết định vào API. Bước này gọi là **binding**. Scheduler không start container. Việc đó do kubelet trên node được chọn đảm nhận. Nếu không node nào qua được bước filtering, Pod vẫn ở trạng thái `Pending`. Chi tiết có trong bài [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works).
+
+## kube-controller-manager
+
+**Controller** là một vòng lặp không bao giờ kết thúc: watch các object, so sánh state hiện tại với state mong muốn, hành động, rồi lặp lại. `kube-controller-manager` là một binary chạy nhiều controller trong cùng một process.
+
+| Controller | Nhiệm vụ |
+| --- | --- |
+| Deployment | Tạo và cập nhật ReplicaSet để rollout một Deployment. |
+| ReplicaSet | Tạo và xóa Pod cho tới khi số Pod bằng `replicas`. |
+| Node | Theo dõi heartbeat của các node và phản ứng khi một node ngừng trả lời. |
+| Job | Tạo các Pod chạy một tác vụ cho tới khi hoàn thành. |
+| EndpointSlice | Điền dữ liệu cho các object EndpointSlice, cầu nối giữa một Service và các Pod của nó. |
+| ServiceAccount | Tạo ServiceAccount `default` trong mỗi namespace mới. |
+
+Danh sách này chưa đầy đủ. Còn có controller cho namespace, StatefulSet, DaemonSet, CronJob, PersistentVolume và nhiều loại khác. Nếu `kube-controller-manager` ngừng chạy, API vẫn trả lời nhưng không còn gì được reconcile: một Pod của Deployment bị xóa sẽ không được thay thế.
+
+## cloud-controller-manager
+
+`cloud-controller-manager` chứa những controller phải gọi API của cloud provider:
+
+- **Node controller** bổ sung dữ liệu của cloud vào Node object và xóa Node object khi server đã bị xóa trên cloud.
+- **Route controller** cấu hình route trong mạng của cloud để Pod trên các node khác nhau liên lạc được với nhau.
+- **Service controller** tạo cloud load balancer cho Service có type `LoadBalancer`.
+
+Cluster chạy trên server riêng của bạn, cũng như cluster kind hay minikube, không có cloud API nên không chạy component này.
+
+## kubeadm chạy control plane như thế nào
+
+kubeadm chạy `kube-apiserver`, `etcd`, `kube-scheduler` và `kube-controller-manager` dưới dạng **static Pod**. Static Pod do kubelet của một node quản lý, không phải do API server. Kubelet đọc manifest từ một thư mục trên đĩa:
+
+```bash
+sudo ls /etc/kubernetes/manifests
+```
+
+```text
+etcd.yaml  kube-apiserver.yaml  kube-controller-manager.yaml  kube-scheduler.yaml
+```
+
+Những điều cần nhớ khi làm việc hằng ngày:
+
+- Kubelet kiểm tra thư mục này định kỳ và start một Pod cho mỗi file. Khi bạn sửa một file, kubelet tạo lại Pod với thiết lập mới. Khi bạn bỏ một file ra khỏi thư mục, kubelet dừng Pod tương ứng.
+- Các flag của từng component nằm trong danh sách `command` của manifest tương ứng. Muốn đổi một flag của API server, bạn sửa file `kube-apiserver.yaml`.
+- Với mỗi static Pod, kubelet tạo một **mirror Pod** trong API, nhờ đó `kubectl get pods -n kube-system` hiển thị được nó. Tên Pod kết thúc bằng tên node, ví dụ `kube-apiserver-cp1`. Nếu bạn xóa mirror Pod bằng `kubectl`, container vẫn chạy và mirror Pod xuất hiện trở lại.
+- Các Pod này dùng `hostNetwork: true`, nên component lắng nghe trên chính các port của node. Chúng mang label `tier=control-plane` và `component=<name>`.
+
+Các dịch vụ managed như EKS, GKE và AKS chạy control plane thay bạn. Ở đó bạn không thấy những Pod và file này.
+
+<Callout type="exam">
+Trước khi sửa một file trong `/etc/kubernetes/manifests`, hãy copy nó sang một thư mục nằm ngoài thư mục này, ví dụ `/root/backup/`. Kubelet chạy mọi file trong thư mục manifest, nên một bản backup đặt cùng chỗ sẽ khiến kubelet start một Pod thứ hai bị lỗi. Sau khi bạn lưu `kube-apiserver.yaml`, `kubectl` sẽ lỗi trong chốc lát vì Pod đang restart. Hãy chờ, rồi kiểm tra bằng `kubectl get pods -n kube-system`.
+</Callout>
+
+## Port
+
+| Port | Component | Ai kết nối tới |
+| --- | --- | --- |
+| 6443 | `kube-apiserver` | Tất cả: user, node, mọi component |
+| 2379-2380 | `etcd` (traffic của client và của peer) | `kube-apiserver` và các member `etcd` khác |
+| 10250 | kubelet API | `kube-apiserver`, để lấy log, chạy `exec` và port forwarding |
+| 10257 | `kube-controller-manager` | Chính component đó: health check và metric qua HTTPS |
+| 10259 | `kube-scheduler` | Chính component đó: health check và metric qua HTTPS |
+
+Đây là các giá trị mặc định, và port nào cũng đổi được bằng flag. Firewall giữa các node phải cho phép 6443, 2379-2380 và 10250. Trên cluster dựng bằng kubeadm, 10257 và 10259 chỉ lắng nghe trên `127.0.0.1`. Kiểm tra những gì đang lắng nghe trên một control plane node:
+
+```bash
+sudo ss -tlnp | grep -E ':(6443|2379|2380|10250|10257|10259)\s'
+```
+
+## Leader election bằng Lease
+
+Trong cluster có nhiều control plane node, mỗi node chạy `kube-scheduler` và `kube-controller-manager` của riêng nó. Với mỗi component, chỉ một instance được phép hành động, nếu không, hai instance sẽ đưa ra cùng một quyết định hai lần. Các instance dùng một object **Lease** làm khóa:
+
+- Instance đang hoạt động, tức leader, ghi tên mình vào Lease và gia hạn Lease sau mỗi vài giây.
+- Các instance còn lại chờ. Nếu leader ngừng gia hạn, một instance khác chiếm Lease khi hết lease duration, mặc định là 15 giây.
+
+```bash
+kubectl get leases -n kube-system
+```
+
+```text
+NAME                                   HOLDER                                                                      AGE
+apiserver-07a5ea9b9b072c4a5f3d1c3702   apiserver-07a5ea9b9b072c4a5f3d1c3702_0c8914f7-0f35-440e-8676-7844977d3a05   3d
+kube-controller-manager                cp1_5a1d0b6e-3c1f-4b7e-9f0a-2d6c8e4b7a10                                    3d
+kube-scheduler                         cp1_c0f3b2a4-8d7e-4c55-b1a9-6e2f0d9c3b21                                    3d
+```
+
+Cột `HOLDER` bắt đầu bằng tên node nơi leader đang chạy. `kube-apiserver` không cần leader, vì mọi instance phục vụ request cùng lúc. Mỗi API server chỉ công bố định danh của mình trong một Lease tên `apiserver-<hash>`. `etcd` không dùng Lease. Nó bầu leader bằng Raft.
+
+## Thực hành
+
+<Lab title="Xem static Pod manifest và Lease của các component">
+
+Hãy dùng một cluster dựng bằng kubeadm và làm việc trên control plane node. Với cluster kind, bạn chạy các lệnh `kubectl` trên máy của mình, còn những lệnh khác thì chạy trong shell của node: `docker exec -it kind-control-plane bash`. Trong shell đó bạn đã là root, nên hãy bỏ `sudo`. Chỉ làm trên cluster luyện tập, vì bước 5 dừng scheduler trong chốc lát.
+
+1. Tìm thư mục chứa các static Pod manifest mà kubelet đọc, rồi liệt kê các file trong đó.
+2. Tìm địa chỉ `etcd` mà `kube-apiserver` dùng, và port mà `kube-apiserver` lắng nghe.
+3. Ghi holder của Lease `kube-scheduler` vào file `/tmp/scheduler-leader.txt`.
+4. Hiển thị kết quả của check `etcd` trong readiness endpoint của API server.
+5. Dừng static Pod `kube-scheduler` mà không dùng `kubectl`, xác nhận nó đã biến mất, rồi start lại.
+
+<Solution>
+
+Bước 1. File cấu hình của kubelet ghi đường dẫn này trong `staticPodPath`:
+
+```bash
+sudo grep staticPodPath /var/lib/kubelet/config.yaml
+sudo ls /etc/kubernetes/manifests
+```
+
+Bước 2. Các flag nằm trong manifest của API server:
+
+```bash
+sudo grep -E 'etcd-servers|secure-port' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --etcd-servers=https://127.0.0.1:2379
+    - --secure-port=6443
+```
+
+Bước 3. Holder nằm ở `spec.holderIdentity`:
+
+```bash
+kubectl get lease kube-scheduler -n kube-system -o jsonpath='{.spec.holderIdentity}' > /tmp/scheduler-leader.txt
+cat /tmp/scheduler-leader.txt
+```
+
+Bước 4. Lọc output ở chế độ verbose:
+
+```bash
+kubectl get --raw='/readyz?verbose' | grep etcd
+```
+
+Bước 5. Chuyển manifest ra khỏi thư mục. Kubelet dừng Pod và mirror Pod biến mất:
+
+```bash
+sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/
+kubectl get pods -n kube-system -l component=kube-scheduler
+```
+
+Trong lúc scheduler ngừng chạy, các Pod mới vẫn ở trạng thái `Pending`. Chuyển file về chỗ cũ rồi chờ tới khi Pod `Running` trở lại:
+
+```bash
+sudo mv /tmp/kube-scheduler.yaml /etc/kubernetes/manifests/
+kubectl get pods -n kube-system -l component=kube-scheduler --watch
+```
+
+</Solution>
+
+</Lab>
+
+Bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) có thêm nhiều tình huống lỗi của những component này.
+
+## Tóm tắt
+
+- `kube-apiserver` kiểm tra mọi request theo thứ tự: authentication, authorization, admission control, validation. Sau đó nó ghi vào `etcd`.
+- `etcd` chứa toàn bộ dữ liệu của cluster và cần quorum của các member. Hãy backup nó.
+- `kube-scheduler` lọc và chấm điểm các node rồi bind mỗi Pod vào một node. `kube-controller-manager` chạy các control loop để reconcile object.
+- kubeadm chạy control plane dưới dạng static Pod lấy từ `/etc/kubernetes/manifests`. Bạn sửa manifest thì kubelet tạo lại Pod.
+- Các port mặc định: 6443, 2379-2380, 10250, 10257, 10259. Các Lease trong `kube-system` cho biết leader của scheduler và của controller manager.

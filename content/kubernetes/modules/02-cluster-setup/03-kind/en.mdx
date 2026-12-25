@@ -1,0 +1,326 @@
+---
+title: kind
+description: Run Kubernetes clusters in Docker with kind. Create multi-node and HA clusters from a config file, pick the Kubernetes version, map ports, and load local images.
+---
+
+kind means "Kubernetes in Docker". It runs each node of a cluster as a container. A cluster with three nodes starts in a minute or two, and you delete it with one command. The Kubernetes project uses kind to test Kubernetes itself, and it is a good tool for daily practice.
+
+## How kind works
+
+Each node is a container that kind starts from a **node image** (`kindest/node`). The node image contains a container runtime (containerd), the kubelet, and kubeadm. kind runs `kubeadm init` in the first control plane node and `kubeadm join` in every other node. Inside the node containers, the control plane runs as static Pods, the same as on a cluster that you build with kubeadm.
+
+```mermaid kind architecture: every node is a container
+flowchart LR
+    kubectl["kubectl on your machine"] -->|"127.0.0.1:random port"| cp
+    subgraph docker["Docker (or Podman, nerdctl)"]
+        cp["Container lab-control-plane<br/>kubelet, containerd,<br/>control plane static Pods"]
+        w1["Container lab-worker<br/>kubelet, containerd"]
+        w2["Container lab-worker2<br/>kubelet, containerd"]
+    end
+    cp --- w1
+    cp --- w2
+```
+
+kind installs two things after kubeadm finishes: a simple network plugin (kindnetd) and a StorageClass for PersistentVolumeClaims. kind finds Docker, Podman, or nerdctl on your machine by itself. To force one, set `KIND_EXPERIMENTAL_PROVIDER` to `docker`, `podman`, or `nerdctl`.
+
+## Install kind
+
+kind needs Docker, Podman, or nerdctl. It does not need `kubectl`, but you need `kubectl` to use the cluster. See [Setup options](/learn/kubernetes/cluster-setup/setup-options).
+
+<Tabs labels={["Linux", "macOS", "Windows"]}>
+<Tab>
+
+The release binary for x86-64. On ARM64, replace `amd64` with `arm64`.
+
+```bash
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+```
+
+</Tab>
+<Tab>
+
+With Homebrew:
+
+```bash
+brew install kind
+```
+
+Or the release binary. This one is for Apple Silicon. On an Intel Mac, replace `arm64` with `amd64`.
+
+```bash
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-darwin-arm64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+```
+
+</Tab>
+<Tab>
+
+With a package manager, run one of these commands:
+
+```bash
+winget install Kubernetes.kind
+choco install kind
+```
+
+Or download the release binary in PowerShell and move it to a folder in your `PATH`:
+
+```bash
+curl.exe -Lo kind-windows-amd64.exe https://kind.sigs.k8s.io/dl/v0.33.0/kind-windows-amd64
+```
+
+</Tab>
+</Tabs>
+
+If you use Go, `go install sigs.k8s.io/kind@v0.33.0` works too. The packages of Homebrew, winget, and Chocolatey are maintained by the community, not by the kind project.
+
+```bash
+kind version
+```
+
+## Create and delete a cluster
+
+```bash
+kind create cluster
+```
+
+This command creates a cluster named `kind` with one node. The node is the control plane, and it also runs your Pods. kind adds a context named `kind-kind` to your kubeconfig file and makes it the current context.
+
+The most useful flags:
+
+| Flag | What it does |
+| --- | --- |
+| `--name lab` | Sets the cluster name. The context is then `kind-lab`. |
+| `--config kind.yaml` | Reads nodes and other settings from a config file |
+| `--image kindest/node:...` | Uses another node image, which sets the Kubernetes version |
+| `--wait 2m` | Waits until the control plane is ready. The value needs a time unit. |
+
+List clusters and nodes, then delete:
+
+```bash
+kind get clusters
+kind get nodes --name lab
+kind delete cluster --name lab
+```
+
+Without `--name`, `kind delete cluster` deletes the cluster named `kind`. Deleting a cluster that does not exist does not return an error.
+
+## Multi-node clusters with a config file
+
+A config file describes the nodes. This file creates one control plane node and two workers:
+
+```yaml title="kind-3nodes.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: lab
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+  labels:
+    disktype: ssd
+```
+
+```bash
+kind create cluster --config kind-3nodes.yaml
+```
+
+The file sets the name `lab`, so the nodes are the containers `lab-control-plane`, `lab-worker`, and `lab-worker2`. The `labels` field adds node labels, which you can use with `nodeSelector`. A flag on the command line wins over the same setting in the file, so `--name test` would replace `lab`.
+
+The worker containers share the CPU and memory of your machine. Extra workers do not add real capacity. They are useful to see scheduling, DaemonSets, drains, and rolling updates across nodes.
+
+### A highly available control plane
+
+Add more control plane nodes to test a control plane with several API servers:
+
+```yaml title="kind-ha.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: control-plane
+- role: control-plane
+- role: worker
+- role: worker
+```
+
+With more than one control plane node, kind also starts a container named `<name>-external-load-balancer`. It is a load balancer in front of the API servers, and it is not a Kubernetes node. See [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) for how this works on real machines.
+
+## Choose the Kubernetes version
+
+Each kind release has a default node image. For kind v0.33 it is Kubernetes v1.37.0. The release notes list the images that were built for the release, each with a `sha256` digest. Use the digest, because only the digest guarantees an image that matches your kind version.
+
+```yaml title="kind-version.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+- role: worker
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+```
+
+The same works on the command line with `--image`. The images of kind v0.33 cover v1.34 to v1.37.
+
+<Callout type="note" title="Kubernetes v1.38 on kind">
+When this lesson was written, kind v0.33 was the latest release and had no prebuilt v1.38 image. You can build one from the official release files with `kind build node-image --type release v1.38.0` and then pass the result with `--image`. Building needs more resources: the kind documentation asks for at least 6 GB, better 8 GB, of memory for the Docker virtual machine on macOS and Windows. Check the release notes first, because a newer kind release may already include a v1.38 image.
+</Callout>
+
+## Reach applications: port mappings
+
+The nodes are containers. On Linux without Docker Desktop, your machine can reach the node IP addresses directly. With Docker Desktop on macOS, Windows, or Linux it cannot, so you map ports from your machine to a node with `extraPortMappings`. The mapping is set when the cluster is created.
+
+This config sends port 8080 of your machine to port 30080 of the control plane node:
+
+```yaml title="kind-ports.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30080
+    hostPort: 8080
+    listenAddress: "127.0.0.1"
+    protocol: TCP
+- role: worker
+```
+
+For a NodePort Service, `containerPort` must be the same number as the `nodePort` of the Service:
+
+```yaml title="web-nodeport.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+  - port: 80
+    targetPort: 80
+    nodePort: 30080
+```
+
+Then `curl http://127.0.0.1:8080` reaches the Pods with the label `app: web`, wherever they run.
+
+### LoadBalancer Services and Ingress
+
+For Services of type LoadBalancer, the kind project offers **Cloud Provider KIND**. It is a separate program that you install on your machine (`go install sigs.k8s.io/cloud-provider-kind@latest` or a release binary) and keep running in a terminal. It watches your kind clusters and gives each LoadBalancer Service an external IP. Since its v0.9.0 it also implements Ingress and Gateway API, so a kind cluster does not need a third-party Ingress controller. You can still install another controller with its own documentation. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+
+The control plane node has the label `node.kubernetes.io/exclude-from-external-load-balancers`. If your Pods run on that node, as in a single-node cluster, remove the label so that load balancers can reach them:
+
+```bash
+kubectl label node kind-control-plane node.kubernetes.io/exclude-from-external-load-balancers-
+```
+
+## Load local images
+
+The nodes have their own containerd image store. An image that you build with Docker is not in the cluster until you load it:
+
+```bash
+docker build -t web:1.0 .
+kind load docker-image web:1.0 --name lab
+```
+
+The command copies the image into every node of the cluster `lab`. Without `--name` it uses the cluster `kind`. An image saved as a tar file loads with `kind load image-archive web.tar --name lab`.
+
+Check the images on a node with `crictl` inside the node container:
+
+```bash
+docker exec -it lab-control-plane crictl images
+```
+
+Do not use the tag `latest` for loaded images. For `latest`, or an image with no tag, the default `imagePullPolicy` is `Always`, and the kubelet tries the registry. Use a version tag, or set `imagePullPolicy: IfNotPresent` or `Never`.
+
+## kubeconfig and contexts
+
+kind writes the cluster to `$HOME/.kube/config`, or to the files in `KUBECONFIG` if this variable is set. The context, cluster, and user entries are named `kind-<cluster name>`.
+
+```bash
+kubectl config get-contexts
+kubectl cluster-info --context kind-lab
+kind get kubeconfig --name lab
+kind export kubeconfig --name lab
+```
+
+`kind get kubeconfig` prints the kubeconfig of the cluster. `kind export kubeconfig` writes it again into your kubeconfig file, for example after you deleted the entry by mistake. The API server listens on `127.0.0.1` and a random port by default, and the kind documentation recommends that you keep it on the loopback address. See [kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+<Callout type="tip" title="Limits of kind">
+kind is made for tests and learning, not for production. All nodes share the kernel, CPU, and memory of one machine. You cannot practice kubeadm upgrades or package installation on it, because the node image fixes the versions. The default network plugin can be replaced: set `networking.disableDefaultCNI: true` in the config and install another plugin, for example Calico.
+</Callout>
+
+## Practice
+
+<Lab title="Create a 3-node cluster from a config file">
+
+1. Write a kind config file that creates a cluster named `cka-lab` with one control plane node and two workers. The second worker must have the label `tier=backend`.
+2. Create the cluster and wait up to 3 minutes for the control plane.
+3. Show that three nodes are `Ready` and which node has the label.
+4. Show the containers that run the nodes.
+5. Delete the cluster.
+
+<Solution>
+
+The config file:
+
+```yaml title="cka-lab.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: cka-lab
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+  labels:
+    tier: backend
+```
+
+Create the cluster:
+
+```bash
+kind create cluster --config cka-lab.yaml --wait 3m
+```
+
+kind sets the current context to `kind-cka-lab`. Check the nodes and the label:
+
+```bash
+kubectl get nodes
+kubectl get nodes -l tier=backend
+```
+
+```text
+NAME                    STATUS   ROLES           AGE   VERSION
+cka-lab-control-plane   Ready    control-plane   75s   v1.37.0
+cka-lab-worker          Ready    <none>          55s   v1.37.0
+cka-lab-worker2         Ready    <none>          55s   v1.37.0
+```
+
+The second command lists only `cka-lab-worker2`. If a node is `NotReady`, wait a few seconds: the network plugin starts after the node joins.
+
+The nodes are containers:
+
+```bash
+kind get nodes --name cka-lab
+docker ps --filter name=cka-lab
+```
+
+Delete the cluster:
+
+```bash
+kind delete cluster --name cka-lab
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- kind runs each Kubernetes node as a container and bootstraps it with kubeadm.
+- A config file with `kind: Cluster` and `apiVersion: kind.x-k8s.io/v1alpha4` defines the nodes: one or more control planes and any number of workers.
+- The node image sets the Kubernetes version. Pin it with the `sha256` digest from the release notes.
+- `extraPortMappings` makes NodePorts reachable from your machine, and Cloud Provider KIND adds LoadBalancer, Ingress, and Gateway API support.
+- Load local images with `kind load docker-image`, and find the cluster in kubectl as the context `kind-<name>`.
