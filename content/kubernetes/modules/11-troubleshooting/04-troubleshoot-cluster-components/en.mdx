@@ -95,6 +95,29 @@ tail -n 20 /var/log/containers/kube-apiserver-*.log
 
 `crictl ps -a` also lists containers that exited. The `ATTEMPT` column counts restarts. If the runtime already removed the container, the log files in `/var/log/pods` and `/var/log/containers` still exist. The lesson [Logs](/learn/kubernetes/troubleshooting/logs) explains these paths.
 
+In this example the API server crashes again and again:
+
+```text
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                  NAMESPACE
+732b8e617531b       131d89117f3fd       14 seconds ago      Exited              kube-apiserver      4                   c13cdbbe0bbfa       kube-apiserver-cp1   kube-system
+```
+
+The output of `crictl ps -a --name kube-apiserver` tells you where to look next:
+
+- **`Running`**: the process works, so look behind it. Check etcd and the certificates.
+- **`Exited` and a growing `ATTEMPT`**: the process starts and stops, as in the example. Read `crictl logs`, the reason is in the last lines.
+- **No line**: the kubelet does not create the Pod. The reason is in the log of the kubelet:
+
+```bash
+journalctl -u kubelet --since "2 minutes ago" --no-pager | grep -i manifest | tail -n 3
+```
+
+```text
+"Could not process manifest file" err="/etc/kubernetes/manifests/kube-scheduler.yaml: couldn't parse as pod(yaml: line 10: could not find expected ':'), please check config file" path="/etc/kubernetes/manifests/kube-scheduler.yaml"
+```
+
+This example comes from `kube-scheduler.yaml`. The beginning of the line, with the date and the process, is left out.
+
 ## Errors in static Pod manifests
 
 Most control plane failures in the exam come from one wrong line in a file in `/etc/kubernetes/manifests`.
@@ -272,6 +295,94 @@ Clean up:
 kubectl delete pod test1
 kubectl delete deployment web
 ```
+
+</Solution>
+
+</Lab>
+
+In the scenarios above, the commands show you the fault. In the exam you only see the symptom. This script trains that.
+
+<Callout type="warning" title="Only for a practice cluster">
+The script breaks the control plane on purpose. Never run it on a cluster that other people use.
+</Callout>
+
+<Lab title="Find a random fault in the control plane">
+
+The script picks one of six faults and does not say which one. It changes only the files in `/etc/kubernetes/manifests` or `/var/lib/kubelet/config.yaml`, and it restarts the kubelet. Before that, it copies all these files to `/root/break-cp-backup`. Save it on `cp1`, and do not read the lines with `sed`:
+
+```bash title="/root/break-cp.sh"
+#!/usr/bin/env bash
+# bash break-cp.sh           breaks one part of the control plane at random
+# bash break-cp.sh 3         repeats fault 3
+# bash break-cp.sh restore   puts all files back
+set -eu
+manifests=/etc/kubernetes/manifests
+kubelet=/var/lib/kubelet/config.yaml
+backup=/root/break-cp-backup
+
+if [ "${1:-}" = restore ]; then
+  cp $backup/manifests/* $manifests/
+  cp $backup/config.yaml $kubelet
+  systemctl restart kubelet
+  rm -r $backup
+  exit
+fi
+
+mkdir $backup # stops here if the last round has no "restore"
+cp -r $manifests $kubelet $backup/
+
+case ${1:-$((RANDOM % 6 + 1))} in
+  1) sed -i 's#--client-ca-file=.*#--client-ca-file=/etc/kubernetes/pki/ca.pem#' $manifests/kube-apiserver.yaml ;;
+  2) sed -i 's#^  containers:#   containers:#' $manifests/kube-apiserver.yaml ;;
+  3) sed -i 's#--cert-file=.*#--cert-file=/etc/kubernetes/pki/etcd/serve.crt#' $manifests/etcd.yaml ;;
+  4) sed -i 's#--leader-elect=.*#--leader-elect=yess#' $manifests/kube-scheduler.yaml ;;
+  5) sed -i 's#--service-account-private-key-file=.*#--service-account-private-key-file=/etc/kubernetes/pki/sa.pem#' $manifests/kube-controller-manager.yaml ;;
+  6) sed -i 's#^staticPodPath:.*#staticPodPath: /etc/kubernetes/manifest#' $kubelet
+     systemctl restart kubelet ;;
+esac
+```
+
+Work as root on `cp1`:
+
+1. Break the control plane with `bash /root/break-cp.sh` and wait one minute.
+2. Find the fault and repair the file. You are done when `kubectl get nodes` works, all Pods in `kube-system` are `Running`, and a new Deployment `check` with two replicas gets both Pods. After a repair, this can take up to three minutes.
+3. Compare your repair with the backup. No output means that the files are the same as before:
+
+   ```bash
+   diff -r /root/break-cp-backup/manifests /etc/kubernetes/manifests
+   diff /root/break-cp-backup/config.yaml /var/lib/kubelet/config.yaml
+   ```
+
+4. Delete the Deployment `check` and end the round with `bash /root/break-cp.sh restore`. This command puts all files back, so it also helps when you are stuck. Then start the next round.
+
+<Solution>
+
+Faults 3 and 5 show why the first look is not enough: a component that starts and stops can be `Running` at the moment when you look. So always read `ATTEMPT` or `RESTARTS` too.
+
+The order is always the same. Try `kubectl get nodes`. If it works, look at the Pods in `kube-system`. If it does not work, use `crictl ps -a` on the node.
+
+| Fault | Symptom | Reason | Repair |
+| --- | --- | --- | --- |
+| 1 | `kubectl` fails. The container `kube-apiserver` is `Exited`. | `crictl logs`: `open /etc/kubernetes/pki/ca.pem: no such file or directory` | `--client-ca-file=/etc/kubernetes/pki/ca.crt` in `kube-apiserver.yaml` |
+| 2 | `kubectl` fails. There is no container `kube-apiserver`. | Log of the kubelet: `couldn't parse as pod` with the file name | Two spaces before `containers:` in `kube-apiserver.yaml` |
+| 3 | `kubectl` hangs or fails. `etcd` and `kube-apiserver` start and stop again and again. | `crictl logs` of `etcd`: `open /etc/kubernetes/pki/etcd/serve.crt: no such file or directory` | `--cert-file=/etc/kubernetes/pki/etcd/server.crt` in `etcd.yaml` |
+| 4 | `kubectl` works. New Pods stay `Pending`, and `kube-scheduler-cp1` is in `CrashLoopBackOff`. | `kubectl logs`: `invalid argument "yess" for "--leader-elect" flag` | `--leader-elect=true` in `kube-scheduler.yaml` |
+| 5 | `kubectl` works. A new Deployment gets no Pods. `kube-controller-manager-cp1` can show `Running` for some seconds, but `RESTARTS` grows. | `kubectl logs --previous`: `open /etc/kubernetes/pki/sa.pem: no such file or directory` | `--service-account-private-key-file=/etc/kubernetes/pki/sa.key` in `kube-controller-manager.yaml` |
+| 6 | `kubectl` fails. No container of the control plane runs, but the kubelet is `active`. | Log of the kubelet: `path does not exist, ignoring` with the path `/etc/kubernetes/manifest` | `staticPodPath: /etc/kubernetes/manifests` in `/var/lib/kubelet/config.yaml`, then `systemctl restart kubelet` |
+
+In fault 5, the last line of the log is `leaderelection lost/stopped`. This is only a consequence. The reason is a few lines above it, in the first line that starts with `E` and names a controller.
+
+Check the result after every repair:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system get pods
+kubectl create deployment check --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment check --timeout=120s
+kubectl delete deployment check
+```
+
+To train one fault again, give its number to the script, for example `bash /root/break-cp.sh 3`.
 
 </Solution>
 
