@@ -47,7 +47,10 @@ const schema = createKubernetesSchema({
       spec: object(
         {
           replicas: integer,
-          selector: object({ matchLabels: textMap }),
+          selector: object({
+            matchLabels: textMap,
+            matchExpressions: list(object({ key: text, operator: text, values: list(text) }, ["key", "operator"])),
+          }),
           template: object({ metadata: reference("Meta"), spec: reference("PodSpec") }),
         },
         ["selector", "template"],
@@ -92,6 +95,29 @@ test("reports a selector that does not match and a mount without a volume", () =
     "Deployment: selector app=web does not match the labels of the Pod template",
     'Deployment: container "web" mounts "data", which is not a volume',
   ])
+})
+
+test("checks the match expressions of a selector", () => {
+  const problemsOf = (...matchExpressions) => {
+    const template = { metadata: { labels: { app: "web" } }, spec: { containers: [{ name: "web" }] } }
+    const manifest = { apiVersion: "apps/v1", kind: "Deployment", spec: { selector: { matchExpressions }, template } }
+    return check(manifest).problems
+  }
+  const app = (operator, ...values) => ({ key: "app", operator, values })
+
+  assert.deepEqual(problemsOf(app("In", "web", "api"), app("NotIn", "db"), app("Exists")), [])
+  assert.deepEqual(problemsOf({ key: "tier", operator: "DoesNotExist" }), [])
+  assert.deepEqual(problemsOf(app("In", "api")), [
+    "Deployment: selector app In api does not match the labels of the Pod template",
+  ])
+  assert.equal(problemsOf(app("NotIn", "web"), app("DoesNotExist"), { key: "tier", operator: "Exists" }).length, 3)
+})
+
+test("reports a wrong type in place of a volume list", () => {
+  const manifest = { apiVersion: "v1", kind: "Pod", spec: { containers: [{ name: "web" }], volumes: {} } }
+  const { problems } = check(manifest)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /volumes/)
 })
 
 test("does not need all fields in a patch, but checks the fields that it has", () => {

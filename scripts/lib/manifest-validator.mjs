@@ -22,7 +22,8 @@ export function checkManifest(manifest, { title, isPatch }, schema) {
   const name = `${manifest.apiVersion} ${manifest.kind}`
   if (schema.kinds.has(name)) {
     const problems = findManifestProblems(schema, manifest, { partial: isPatch })
-    return { status: "checked", problems: isPatch ? problems : [...problems, ...findRuleProblems(manifest)] }
+    const hasValidShape = problems.length === 0
+    return { status: "checked", problems: hasValidShape && !isPatch ? findRuleProblems(manifest) : problems }
   }
   if (CLIENT_KINDS.has(name) || LEGACY_TITLE.test(title) || !isBuiltInVersion(schema, manifest.apiVersion)) {
     return { status: "skipped", problems: [] }

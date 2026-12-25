@@ -1,5 +1,12 @@
 const SELECTOR_KINDS = new Set(["DaemonSet", "Deployment", "ReplicaSet", "StatefulSet"])
 
+const expressionRules = {
+  In: (labels, { key, values = [] }) => values.includes(labels[key]),
+  NotIn: (labels, { key, values = [] }) => !values.includes(labels[key]),
+  Exists: (labels, { key }) => key in labels,
+  DoesNotExist: (labels, { key }) => !(key in labels),
+}
+
 function findPodSpec({ kind, spec }) {
   if (kind === "Pod") return spec
   const template = spec?.jobTemplate?.spec?.template ?? spec?.template
@@ -9,9 +16,16 @@ function findPodSpec({ kind, spec }) {
 function findSelectorProblems({ kind, spec }) {
   if (!SELECTOR_KINDS.has(kind)) return []
   const labels = spec?.template?.metadata?.labels ?? {}
-  return Object.entries(spec?.selector?.matchLabels ?? {})
+  const { matchLabels, matchExpressions } = spec?.selector ?? {}
+  const pairs = Object.entries(matchLabels ?? {})
     .filter(([name, value]) => labels[name] !== value)
-    .map(([name, value]) => `${kind}: selector ${name}=${value} does not match the labels of the Pod template`)
+    .map(([name, value]) => `${name}=${value}`)
+  const expressions = (matchExpressions ?? [])
+    .filter((expression) => expressionRules[expression.operator]?.(labels, expression) === false)
+    .map(({ key, operator, values = [] }) => [key, operator, values.join(", ")].filter(Boolean).join(" "))
+  return [...pairs, ...expressions].map(
+    (rule) => `${kind}: selector ${rule} does not match the labels of the Pod template`,
+  )
 }
 
 function findVolumeProblems(manifest) {
