@@ -1,7 +1,7 @@
 import type { MetadataRoute } from "next"
 
 import { siteConfig } from "@/config/site"
-import { getExams, getTracks, lessonPath } from "@/lib/content"
+import { getExams, getMockExams, getTracks, lessonPath, mockExamPath } from "@/lib/content"
 import { defaultLocale, locales, type Locale } from "@/lib/i18n"
 
 function pageUrl(locale: Locale, path: string): string {
@@ -18,7 +18,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     "/contribute",
     ...tracks.map((track) => `/learn/${track.id}`),
     ...tracks.flatMap((track) => track.lessons.map((lesson) => lessonPath(lesson))),
-    ...getExams().map((exam) => `/exams/${exam.id}`),
+    ...getExams().flatMap((exam) => [`/exams/${exam.id}`, ...getMockExams(exam).map(mockExamPath)]),
   ]
 
   return paths.flatMap((path) => {

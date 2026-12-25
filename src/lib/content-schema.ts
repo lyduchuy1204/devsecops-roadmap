@@ -79,6 +79,7 @@ export const examSchema = z.strictObject({
     kubernetesVersion: text.optional(),
   }),
   links: z.array(link).min(1),
+  guides: z.array(text).default([]),
   domains: z.array(domainSchema).superRefine((domains, context) => {
     const total = domains.reduce((sum, domain) => sum + domain.weight, 0)
     if (total !== TOTAL_WEIGHT) {
@@ -86,6 +87,21 @@ export const examSchema = z.strictObject({
     }
   }),
 })
+
+export const mockExamSchema = z.strictObject({
+  title: localized,
+  description: localized,
+})
+
+export const mockTaskSchema = z.strictObject({
+  cluster: text,
+  domain: text,
+  points: z.number().int().positive(),
+  minutes: z.number().int().positive(),
+  lessons: z.array(text).min(1, "needs at least one lesson to review"),
+})
+
+export const taskFrontmatterSchema = z.strictObject({ title: text })
 
 export const roadmapSchema = z.strictObject({
   stages: z.array(
@@ -112,4 +128,6 @@ export type LessonMeta = z.infer<typeof lessonMetaSchema>
 export type Frontmatter = z.infer<typeof frontmatterSchema>
 export type QuestionFile = z.infer<typeof questionSchema>
 export type ExamFile = z.infer<typeof examSchema>
+export type MockExamFile = z.infer<typeof mockExamSchema>
+export type MockTaskFile = z.infer<typeof mockTaskSchema>
 export type RoadmapFile = z.infer<typeof roadmapSchema>

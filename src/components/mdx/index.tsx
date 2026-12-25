@@ -143,7 +143,7 @@ export function getMdxComponents(locale: Locale, diagrams: LessonDiagrams) {
 
     Solution({ title, children }: BlockProps) {
       return (
-        <details className="group rounded-xl border border-border bg-surface">
+        <details className="solution group rounded-xl border border-border bg-surface">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-sm font-bold [&::-webkit-details-marker]:hidden">
             {title ?? labels.solution}
             <ChevronDown className="size-4 text-muted transition-transform group-open:rotate-180" />
