@@ -183,7 +183,7 @@ test("checks only the lessons of a path", async (context) => {
   assert.ok(file.report.errors.length > 0)
 
   const nothing = await validateContent({ root: site.root, filter: "content/none" })
-  assert.deepEqual(nothing.report.errors, ["content/none: no lesson found here"])
+  assert.deepEqual(nothing.report.errors, ["content/none: no lesson or mock exam found here"])
 })
 
 test("sets the exit code of the command", (context) => {
@@ -193,5 +193,5 @@ test("sets the exit code of the command", (context) => {
   append("[x](/exams/nope)")(site)
   const failed = run()
   assert.equal(failed.status, 1)
-  assert.match(failed.stdout, /2 lessons checked, 2 errors, 0 warnings/)
+  assert.match(failed.stdout, /2 lessons and 1 mock exams checked, 2 errors, 0 warnings/)
 })

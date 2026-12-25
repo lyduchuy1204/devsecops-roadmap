@@ -1,7 +1,7 @@
 import path from "node:path"
 
 import { locales } from "../../src/lib/i18n.ts"
-import { loadCatalog, selectLessons } from "./catalog.mjs"
+import { loadCatalog, selectLessons, selectMocks } from "./catalog.mjs"
 import { findManifestProblems, isBuiltInVersion, loadKubernetesSchema } from "./kubernetes-schema.mjs"
 import { readManifestBlocks } from "./lesson-manifests.mjs"
 import { collectLessonNodes } from "./lesson-nodes.mjs"
@@ -63,9 +63,11 @@ export async function validateManifests({ root, filter, loadSchema = loadKuberne
     const release = KUBERNETES_VERSION.exec(track.version)?.[1]
     if (!release) continue
     const schema = await loadSchema(release)
-    for (const lesson of selectLessons([track], { root, filter })) {
+    const lessonDirs = selectLessons([track], { root, filter }).map(({ dir }) => dir)
+    const taskDirs = selectMocks([track], { root, filter }).flatMap(({ tasks }) => tasks)
+    for (const dir of [...lessonDirs, ...taskDirs]) {
       for (const locale of locales) {
-        manifestCount += await checkFile(path.join(lesson.dir, `${locale}.mdx`), schema, context)
+        manifestCount += await checkFile(path.join(dir, `${locale}.mdx`), schema, context)
       }
     }
   }

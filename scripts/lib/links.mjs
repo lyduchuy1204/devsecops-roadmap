@@ -18,12 +18,16 @@ function findLessonProblem(url, lesson, hash, locale) {
   }
 }
 
-function findPageProblem(url, locale, { tracks, examIds }) {
+function findPageProblem(url, locale, { tracks, exams, examIds }) {
   const [pathname, hash] = url.split("#")
   const [section, ...rest] = pathname.replace(/\/$/, "").slice(1).split("/")
 
   if (rest.length === 0 && PAGES.has(section)) return null
   if (section === "exams" && rest.length === 1) return examIds.has(rest[0]) ? null : missing("an exam", url)
+  if (section === "exams" && rest.length === 2) {
+    const mocks = exams.find(({ id }) => id === rest[0])?.mocks ?? []
+    return mocks.some(({ id }) => id === rest[1]) ? null : missing("a mock exam", url)
+  }
   if (section === "learn" && (rest.length === 1 || rest.length === 3)) {
     const track = tracks.get(rest[0])
     if (!track) return missing("a track", url)

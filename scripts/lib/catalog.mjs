@@ -1,7 +1,7 @@
 import { existsSync, readdirSync } from "node:fs"
 import path from "node:path"
 
-import { examSchema, moduleSchema, roadmapSchema, trackSchema } from "../../src/lib/content-schema.ts"
+import { examSchema, mockExamSchema, moduleSchema, roadmapSchema, trackSchema } from "../../src/lib/content-schema.ts"
 import { readJson } from "./json-files.mjs"
 
 const FOLDER_NAME = /^\d+-([a-z0-9-]+)$/
@@ -33,6 +33,13 @@ function checkId(file, data, expected, report) {
   if (data && data.id !== expected) report.error(file, `id "${data.id}" must be "${expected}", as in the file path`)
 }
 
+function loadMocks(examDir, report) {
+  return listDirs(examDir).map((dir) => {
+    readJson(path.join(dir, "mock.json"), mockExamSchema, report)
+    return { id: path.basename(dir), dir, tasks: readNumberedDirs(dir, report).map((task) => task.dir) }
+  })
+}
+
 function loadExams(trackDir, report) {
   const dir = path.join(trackDir, "exams")
   if (!existsSync(dir)) return []
@@ -43,7 +50,7 @@ function loadExams(trackDir, report) {
       const id = path.basename(name, ".json")
       const data = readJson(file, examSchema, report)
       checkId(file, data, id, report)
-      return { id, file, data }
+      return { id, file, data, mocks: loadMocks(path.join(dir, id), report) }
     })
 }
 
@@ -102,9 +109,23 @@ export function selectLessons(tracks, { root, filter }) {
   return lessons.filter(({ dir }) => contains(target, dir) || contains(dir, target))
 }
 
+export function selectMocks(tracks, { root, filter }) {
+  const target = filter && path.resolve(root, filter)
+  return tracks.flatMap((track) =>
+    track.exams.flatMap(({ data: exam, mocks }) =>
+      mocks
+        .filter(({ dir }) => !target || contains(target, dir) || contains(dir, target))
+        .map((mock) => ({ ...mock, exam, lessons: track.lessons })),
+    ),
+  )
+}
+
 export function checkExamCoverage({ tracks }, report) {
   for (const { exams, lessons } of tracks.values()) {
     for (const { file, data } of exams) {
+      for (const ref of data?.guides ?? []) {
+        if (!lessons.has(ref)) report.missing(file, `lesson "${ref}" does not exist`)
+      }
       for (const competency of data?.domains.flatMap((domain) => domain.competencies) ?? []) {
         const unknown = competency.lessons.filter((ref) => !lessons.has(ref))
         for (const ref of unknown) report.missing(file, `lesson "${ref}" does not exist`)
