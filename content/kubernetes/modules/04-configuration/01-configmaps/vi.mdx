@@ -204,9 +204,22 @@ Các file khác trong `/usr/share/nginx/html` vẫn còn nguyên.
 Container mount ConfigMap bằng `subPath` không bao giờ nhận được các thay đổi về sau của ConfigMap. File giữ nguyên nội dung từ lúc container start.
 </Callout>
 
+### Các field này trong Deployment
+
+Trong Deployment, phần mô tả Pod nằm dưới `spec.template.spec`. Ở đó, `env`, `envFrom` và `volumeMounts` nằm bên trong container, còn `volumes` nằm ngang cấp với `containers`. Hãy thêm chúng vào một Deployment có sẵn bằng `kubectl edit deployment NAME`. Việc này sửa Pod template, nên Deployment tự thay các Pod của nó.
+
 ## Điều gì xảy ra khi ConfigMap thay đổi
 
-Bạn sửa ConfigMap bằng `kubectl edit configmap web-config` hoặc apply một manifest đã sửa. Các Pod đang chạy phản ứng theo những cách khác nhau:
+Bạn sửa ConfigMap bằng `kubectl edit configmap web-config` hoặc apply một manifest đã sửa. Khi nội dung mới nằm trong một file, `kubectl create configmap` báo lỗi `AlreadyExists`, vì ConfigMap đã tồn tại. Hãy để lệnh này sinh manifest từ file, rồi gửi manifest đó cho `kubectl replace`:
+
+```bash
+echo 'cache.enabled=false' > app.properties
+kubectl create configmap web-files --from-file=app.properties --dry-run=client -o yaml | kubectl replace -f -
+```
+
+`-f -` đọc manifest từ pipe. Cách này thay toàn bộ dữ liệu của ConfigMap, nên hãy ghi đủ mọi key bạn cần giữ. Cách làm cũng giống vậy với `kubectl create secret`.
+
+Các Pod đang chạy phản ứng với thay đổi theo những cách khác nhau:
 
 | Cách container dùng key | Có thấy giá trị mới mà không cần restart không? |
 | --- | --- |
@@ -217,7 +230,7 @@ Bạn sửa ConfigMap bằng `kubectl edit configmap web-config` hoặc apply m�
 
 Với volume, khoảng trễ có thể dài bằng kubelet sync period (mặc định một phút) cộng với độ trễ của cache trong kubelet. Kubelet ghi các file mới vào một thư mục mới rồi trỏ symbolic link sang thư mục đó, nên ứng dụng không bao giờ thấy file đang ghi dở. Tuy vậy, ứng dụng vẫn phải tự đọc lại file.
 
-Để một Deployment đọc giá trị mới của environment variable, hãy restart các Pod của nó, ví dụ bằng `kubectl rollout restart deployment/web`. Xem bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets).
+Khi bạn chỉ sửa ConfigMap thì không có rollout nào. Để một Deployment đọc giá trị mới của environment variable, hãy restart các Pod của nó bằng `kubectl rollout restart deployment/web`. Xem bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets).
 
 ## ConfigMap immutable
 
@@ -256,21 +269,28 @@ Static Pod không thể tham chiếu ConfigMap hay bất kỳ API object nào kh
 
 ## Thực hành
 
-<Lab title="Tạo hai ConfigMap và dùng chúng trong một Pod">
+<Lab title="Tạo hai ConfigMap và dùng chúng trong một Pod và một Deployment">
 
-Làm việc trong một namespace mới tên `demo`.
+Tạo trạng thái ban đầu:
+
+```bash
+kubectl create namespace demo
+kubectl -n demo create deployment api --image=nginx:1.29
+```
+
+Các yêu cầu trong namespace `demo`:
 
 1. Tạo ConfigMap `app-settings` có các key `LOG_LEVEL=debug` và `APP_PORT=8080`.
 2. Tạo file `index.html` có nội dung `Hello from a ConfigMap`. Tạo ConfigMap `web-content` từ file này.
 3. Tạo Pod `web` dùng image `nginx:1.29`. Container có environment variable `LOG_LEVEL` lấy giá trị từ key `LOG_LEVEL` của `app-settings`. ConfigMap `web-content` được mount tại `/usr/share/nginx/html`.
 4. Đổi `LOG_LEVEL` thành `info` và nội dung trang thành `Updated page`. Không restart Pod. Container thấy thay đổi nào trong hai thay đổi này?
+5. Đưa tất cả các key của `app-settings` vào container của Deployment `api` có sẵn dưới dạng environment variable. Sau đó đổi key `APP_PORT` thành `9090`, và làm cho các Pod của `api` dùng giá trị mới.
 
 <Solution>
 
-Tạo namespace và hai ConfigMap:
+Tạo hai ConfigMap:
 
 ```bash
-kubectl create namespace demo
 kubectl -n demo create configmap app-settings --from-literal=LOG_LEVEL=debug --from-literal=APP_PORT=8080
 echo "Hello from a ConfigMap" > index.html
 kubectl -n demo create configmap web-content --from-file=index.html
@@ -327,7 +347,7 @@ Hello from a ConfigMap
 Sửa cả hai ConfigMap:
 
 ```bash
-kubectl -n demo patch configmap app-settings --type merge -p '{"data":{"LOG_LEVEL":"info"}}'
+kubectl -n demo patch configmap app-settings -p '{"data":{"LOG_LEVEL":"info"}}'
 echo "Updated page" > index.html
 kubectl -n demo create configmap web-content --from-file=index.html --dry-run=client -o yaml | kubectl -n demo replace -f -
 ```
@@ -345,6 +365,43 @@ File trong volume đã đổi. Environment variable vẫn giữ giá trị cũ, 
 kubectl replace --force -f web.yaml
 kubectl -n demo wait --for=condition=Ready pod/web --timeout=120s
 kubectl -n demo exec web -- printenv LOG_LEVEL
+```
+
+Với yêu cầu 5, mở Deployment trong editor rồi thêm `envFrom` vào container:
+
+```bash
+kubectl -n demo edit deployment api
+```
+
+```yaml {7-9}
+spec:
+  template:
+    spec:
+      containers:
+      - image: nginx:1.29
+        name: nginx
+        envFrom:
+        - configMapRef:
+            name: app-settings
+```
+
+Deployment khởi động một rollout. Kiểm tra các giá trị, đổi ConfigMap rồi restart các Pod:
+
+```bash
+kubectl -n demo rollout status deployment api
+kubectl -n demo exec deployment/api -- printenv LOG_LEVEL APP_PORT
+kubectl -n demo patch configmap app-settings -p '{"data":{"APP_PORT":"9090"}}'
+kubectl -n demo rollout restart deployment api
+kubectl -n demo rollout status deployment api
+kubectl -n demo exec deployment/api -- printenv LOG_LEVEL APP_PORT
+```
+
+```text
+info
+8080
+...
+info
+9090
 ```
 
 Dọn dẹp. Hai lệnh cuối xóa các ví dụ của bài này trong namespace `default`:
