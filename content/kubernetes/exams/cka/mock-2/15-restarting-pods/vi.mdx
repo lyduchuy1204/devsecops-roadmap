@@ -1,0 +1,75 @@
+---
+title: Hai Deployment restart liên tục
+---
+
+Pod của hai Deployment `tracker` và `indexer` trong namespace `salmon` cứ restart hết lần này tới lần khác. Mỗi Deployment có một vấn đề riêng.
+
+1. Tìm lý do container của `tracker` restart. Ghi dòng event hoặc dòng status cho thấy lý do đó vào `~/cka-mock-2/15/tracker.txt`.
+2. Làm tương tự với `indexer`. Ghi dòng tìm được vào `~/cka-mock-2/15/indexer.txt`.
+3. Sửa cả hai Deployment. Các Pod phải ready và chạy mà không restart nữa.
+
+Không thay đổi image và command. Không bỏ health check nào. Trong namespace này, mỗi container được đặt memory limit tối đa 128Mi.
+
+<Solution>
+
+Hãy xem số lần restart trước, rồi xem last state của từng container và các event.
+
+```bash
+kubectl -n salmon get pods
+kubectl -n salmon describe pods -l app=tracker
+kubectl -n salmon describe pods -l app=indexer
+```
+
+Event của `tracker` có dòng `Liveness probe failed`, tiếp theo là `Container tracker failed liveness probe, will be restarted`. Last state của `indexer` có reason `OOMKilled`. Hãy lưu lại cả hai.
+
+```bash
+kubectl -n salmon get events --field-selector reason=Unhealthy | grep Liveness | tail -n 1 > ~/cka-mock-2/15/tracker.txt
+kubectl -n salmon describe pods -l app=indexer | grep OOMKilled | head -n 1 > ~/cka-mock-2/15/indexer.txt
+cat ~/cka-mock-2/15/tracker.txt ~/cka-mock-2/15/indexer.txt
+```
+
+**Deployment `tracker`.** Probe không sai, nhưng nó bắt đầu quá sớm. Log cho biết ứng dụng phải load dữ liệu trước, và command cho thấy việc này mất 25 giây. Liveness probe bắt đầu sau 5 giây và bỏ cuộc sau hai lần thất bại, nên kubelet kill container sau khoảng 10 giây.
+
+```bash
+kubectl -n salmon logs deployment/tracker
+kubectl -n salmon get deployment tracker -o jsonpath='{.spec.template.spec.containers[0].livenessProbe}'
+```
+
+Cách sửa tốt nhất là thêm startup probe. Liveness probe chờ tới khi startup probe thành công, và từ đó nó vẫn phát hiện nhanh một container bị hỏng. Probe dưới đây cho ứng dụng 60 giây để khởi động.
+
+```yaml title="tracker-patch.yaml"
+spec:
+  template:
+    spec:
+      containers:
+        - name: tracker
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 3
+            failureThreshold: 20
+```
+
+```bash
+kubectl -n salmon patch deployment tracker --patch-file tracker-patch.yaml
+```
+
+**Deployment `indexer`.** Command cần 90 MB, còn limit là 64Mi. Kernel kill process ngay khi nó dùng quá limit. Hãy nâng limit lên mức cao nhất được phép và đặt request sát với mức dùng thật.
+
+```bash
+kubectl -n salmon set resources deployment indexer --requests=memory=96Mi --limits=memory=128Mi
+```
+
+Chờ cả hai rollout xong, rồi kiểm tra rằng số lần restart vẫn là 0.
+
+```bash
+kubectl -n salmon rollout status deployment tracker --timeout=120s
+kubectl -n salmon rollout status deployment indexer --timeout=120s
+sleep 15
+kubectl -n salmon get pods
+```
+
+Tăng `initialDelaySeconds` của liveness probe cũng được, nhưng khi đó lần start nào cũng phải chờ hết khoảng thời gian này. Lỗi thường gặp là bỏ luôn liveness probe: Pod không restart nữa, nhưng khi ứng dụng bị treo thì không ai biết.
+
+</Solution>

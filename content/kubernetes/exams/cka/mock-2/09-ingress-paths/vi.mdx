@@ -1,0 +1,76 @@
+---
+title: Một host, hai path và HTTPS
+---
+
+Hai Service `orders` và `status` chạy trong namespace `lynx`. Hãy cho phép truy cập cả hai từ bên ngoài qua host `shop.lynx.example`. Certificate và key nằm ở `~/cka-mock-2/9/tls.crt` và `~/cka-mock-2/9/tls.key`.
+
+1. Tạo TLS Secret `shop-tls` trong namespace `lynx` từ hai file này.
+2. Tạo Ingress `shop` trong cùng namespace. Ingress dùng IngressClass của controller `proxy.example.com/public`.
+3. Request tới `/orders` và mọi path nằm dưới nó đi tới Service `orders` trên port 8080.
+4. Request tới đúng `/status`, không gồm path nào nằm dưới nó, đi tới Service `status` trên port 9090.
+5. Ingress phục vụ HTTPS cho host này bằng Secret `shop-tls`.
+
+Cluster này không chạy Ingress controller nào. Ingress sẽ không có địa chỉ và bạn không thử được bằng request. Điểm chỉ dựa trên các object bạn tạo.
+
+<Solution>
+
+Trước hết hãy tìm tên của class. Đề bài cho biết controller, còn `kubectl get ingressclass` cho biết class nào thuộc controller đó.
+
+```bash
+kubectl get ingressclass
+kubectl -n lynx get services
+```
+
+Class cần dùng là `cobalt`. Bây giờ hãy tạo Secret. Lệnh `kubectl create secret tls` có kiểm tra key và certificate có khớp nhau hay không.
+
+```bash
+kubectl -n lynx create secret tls shop-tls --cert=tls.crt --key=tls.key
+```
+
+`kubectl create ingress` viết trọn vẹn object. Dấu sao ở cuối path nghĩa là `pathType: Prefix`. Path không có dấu sao nhận `pathType: Exact`.
+
+```bash
+kubectl -n lynx create ingress shop --class=cobalt \
+  --rule="shop.lynx.example/orders*=orders:8080,tls=shop-tls" \
+  --rule="shop.lynx.example/status=status:9090"
+```
+
+Đọc lại kết quả. `describe` hiện từng path cùng Service và IP address của các Pod đứng sau.
+
+```bash
+kubectl -n lynx describe ingress shop
+kubectl -n lynx get ingress shop -o yaml
+```
+
+Manifest có dạng như sau:
+
+```text
+spec:
+  ingressClassName: cobalt
+  rules:
+  - host: shop.lynx.example
+    http:
+      paths:
+      - path: /orders
+        pathType: Prefix
+        backend:
+          service:
+            name: orders
+            port:
+              number: 8080
+      - path: /status
+        pathType: Exact
+        backend:
+          service:
+            name: status
+            port:
+              number: 9090
+  tls:
+  - hosts:
+    - shop.lynx.example
+    secretName: shop-tls
+```
+
+Lỗi thường gặp là quên dấu sao. API server vẫn nhận Ingress, nhưng khi đó `/orders/42` không khớp rule nào. Hãy đặt giá trị của `--rule` trong dấu ngoặc kép để shell không tự xử lý dấu sao.
+
+</Solution>

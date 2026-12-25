@@ -1,0 +1,93 @@
+---
+title: Bind claim vào đúng volume được chỉ định
+---
+
+Thư mục `/srv/badger-archive` trên node `cka-worker` chứa một kho lưu trữ cũ. Một Pod trong namespace `badger` cần đọc dữ liệu này.
+
+1. Tạo PersistentVolume `badger-archive` loại `hostPath` với path `/srv/badger-archive`. Volume có dung lượng 2Gi, access mode `ReadWriteOnce`, class `badger-disk` và reclaim policy `Retain`.
+2. Tạo PersistentVolumeClaim `archive` trong namespace `badger`. Claim xin 1Gi thuộc class `badger-disk` và phải bind vào đúng `badger-archive`. Không thay đổi PersistentVolume còn lại của class này.
+3. Tạo Pod `reader` trong namespace `badger` với image `busybox:1.36`. Pod chạy liên tục và mount claim tại `/archive`. Trong Pod phải đọc được file `/archive/index.txt`.
+
+<Solution>
+
+Trước hết hãy xem các volume của class này.
+
+```bash
+kubectl get pv
+kubectl get storageclass
+```
+
+`badger-scratch` có cùng class và dung lượng đúng 1Gi. Với claim xin 1Gi, control plane chọn volume nhỏ nhất vừa đủ, tức là `badger-scratch`. Vì vậy claim phải nêu tên volume trong `volumeName`. Không có StorageClass object nào tên `badger-disk` và cũng không cần có: với static volume, tên class chỉ cần giống nhau trên hai object.
+
+`kubectl create` không có generator cho các object này. Hãy copy manifest từ trang "Configure a Pod to Use a PersistentVolume for Storage" trong tài liệu rồi sửa các giá trị.
+
+```yaml title="volume.yaml"
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: badger-archive
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: badger-disk
+  hostPath:
+    path: /srv/badger-archive
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: archive
+  namespace: badger
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: badger-disk
+  volumeName: badger-archive
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl apply -f volume.yaml
+kubectl get pv
+kubectl -n badger get pvc archive
+```
+
+Claim đang `Bound` với `badger-archive`. Scheduler không biết thư mục này chỉ có trên `cka-worker`, vì volume loại `hostPath` không nêu node nào. Hãy chọn node ngay trong Pod.
+
+```yaml title="reader.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reader
+  namespace: badger
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: cka-worker
+  containers:
+    - name: reader
+      image: busybox:1.36
+      command: ["sleep", "infinity"]
+      volumeMounts:
+        - name: archive
+          mountPath: /archive
+  volumes:
+    - name: archive
+      persistentVolumeClaim:
+        claimName: archive
+```
+
+```bash
+kubectl apply -f reader.yaml
+kubectl -n badger wait --for=condition=Ready pod/reader --timeout=90s
+kubectl -n badger exec reader -- cat /archive/index.txt
+```
+
+`type: Directory` làm cho việc mount thất bại khi thư mục không tồn tại. Với `DirectoryOrCreate`, Pod chạy nhầm node vẫn start được với một thư mục rỗng, và lỗi này rất khó nhận ra.
+
+</Solution>

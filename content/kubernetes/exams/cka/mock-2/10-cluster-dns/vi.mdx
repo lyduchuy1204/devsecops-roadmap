@@ -1,0 +1,67 @@
+---
+title: Phân giải tên trong zone của công ty
+---
+
+Công ty có một DNS server cho zone `corp.internal`. Server này chạy sau Service `corp-dns` trong namespace `tapir` và trả lời trên port 53. Các Pod chưa phân giải được tên trong zone này, vì DNS của cluster chưa biết tới server đó.
+
+1. Thay đổi DNS của cluster để Pod ở mọi namespace phân giải được mọi tên trong `corp.internal`. Công ty thường xuyên đổi các record, nên đừng chép sẵn chúng vào cluster. Chính DNS server của công ty phải trả lời các tên này.
+2. Tên của các Service, ví dụ `kubernetes.default.svc.cluster.local`, vẫn phải phân giải được. Mọi CoreDNS Pod phải ready.
+3. Tra tên `db.corp.internal` từ Pod `client` trong namespace `tapir`. Ghi output vào `~/cka-mock-2/10/db.txt`.
+4. Tra tên `kubernetes.default.svc.cluster.local` từ chính Pod đó. Ghi output vào `~/cka-mock-2/10/kubernetes.txt`.
+
+Các task khác cũng dùng DNS của cluster này, vì vậy đừng làm hỏng nó.
+
+<Solution>
+
+Hãy xem hiện trạng trước. Server của công ty trả lời khi được hỏi trực tiếp, nhưng DNS của cluster không biết tên này.
+
+```bash
+kubectl -n tapir get service corp-dns
+kubectl -n tapir exec client -- nslookup db.corp.internal
+kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'
+```
+
+CoreDNS đọc cấu hình của nó, gọi là Corefile, từ ConfigMap `coredns`. Hãy lưu một bản sao trước khi sửa. Corefile hỏng sẽ làm cả cluster không phân giải được tên.
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml
+kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > Corefile
+```
+
+Thêm một server block thứ hai cho zone này. CoreDNS chọn block có zone cụ thể nhất, nên block mới chỉ nhận các tên trong `corp.internal`. Block đầu tiên giữ nguyên. `forward` nhận một IP address hoặc một file như `/etc/resolv.conf`, chứ không nhận tên của Service.
+
+```bash
+ADDRESS=$(kubectl -n tapir get service corp-dns -o jsonpath='{.spec.clusterIP}')
+cat >> Corefile <<EOF
+
+corp.internal:53 {
+    errors
+    cache 30
+    forward . $ADDRESS
+}
+EOF
+cat Corefile
+```
+
+Trong kỳ thi, cách nhanh nhất là `kubectl -n kube-system edit configmap coredns`: copy IP address rồi gõ block mới bên dưới block đầu tiên. Các lệnh sau làm đúng việc đó từ file.
+
+```bash
+kubectl -n kube-system create configmap coredns --from-file=Corefile --dry-run=client -o yaml | kubectl replace -f -
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns --timeout=120s
+```
+
+Plugin `reload` cũng nạp Corefile mới mà không cần restart, nhưng có thể mất tới hai phút. Restart vừa nhanh hơn, vừa cho thấy lỗi ngay: nếu Corefile sai, các Pod mới không start được và `rollout status` không kết thúc.
+
+`rollout status` không chờ các Pod cũ kết thúc. Chúng còn trả lời thêm vài giây với Corefile cũ. Hãy chờ một chút, rồi ghi kết quả hai lần tra vào file và đọc lại.
+
+```bash
+sleep 15
+kubectl -n tapir exec client -- nslookup db.corp.internal > ~/cka-mock-2/10/db.txt
+kubectl -n tapir exec client -- nslookup kubernetes.default.svc.cluster.local > ~/cka-mock-2/10/kubernetes.txt
+cat ~/cka-mock-2/10/db.txt ~/cka-mock-2/10/kubernetes.txt
+```
+
+Lỗi thường gặp là sửa dòng `forward . /etc/resolv.conf` trong block đầu tiên. Khi đó mọi tên bên ngoài đều được gửi tới server của công ty, mà server này chỉ trả lời các tên trong `corp.internal`.
+
+</Solution>

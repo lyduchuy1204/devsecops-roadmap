@@ -1,0 +1,65 @@
+---
+title: The API server does not start
+---
+
+Somebody changed the control plane of this cluster yesterday. Since then, every `kubectl` command fails. The cluster has one node. Open a shell on it with `docker exec -it edge-control-plane bash`.
+
+1. Find out why the API server does not start. Write one line of its log that shows the reason to `~/cka-mock-2/12/error.txt` on your computer.
+2. Bring the API server back. `kubectl get nodes` must show `edge-control-plane` as `Ready`.
+3. The API server must have the same functions as before the change. Correct the settings, do not remove them.
+
+Do not reset the cluster.
+
+<Solution>
+
+`kubectl` needs the API server, so work on the node. The kubelet and the container runtime do not depend on the API. Look at the kubelet, then at the container.
+
+```bash
+kubectl get nodes
+docker exec edge-control-plane systemctl is-active kubelet
+docker exec edge-control-plane crictl ps -a --name kube-apiserver
+```
+
+The kubelet runs. The container `kube-apiserver` is in the state `Exited`, and `ATTEMPT` grows. So the kubelet starts it, and the process stops by itself. The kubelet writes the log of each container to `/var/log/pods`. `crictl logs <container-id>` shows the same text, but the ID changes with every restart.
+
+```bash
+docker exec edge-control-plane sh -c 'tail -n 3 /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log'
+docker exec edge-control-plane sh -c 'grep -h "is unknown" /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log' | tail -n 1 > ~/cka-mock-2/12/error.txt
+cat ~/cka-mock-2/12/error.txt
+```
+
+The admission plugin `NodeRestrictions` does not exist. Its name is `NodeRestriction`. Copy the manifest to another directory first, because the kubelet runs every file in the manifests directory. Then correct the name.
+
+```bash
+docker exec edge-control-plane cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+docker exec edge-control-plane grep NodeRestrictions /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec edge-control-plane sed -i 's/NodeRestrictions/NodeRestriction/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+The kubelet sees the change and creates the Pod again. Wait, then look again. The API server still exits, but the log shows another reason.
+
+```bash
+sleep 45
+docker exec edge-control-plane crictl ps -a --name kube-apiserver
+docker exec edge-control-plane sh -c 'tail -n 3 /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log'
+```
+
+The process cannot open the client certificate for etcd. Compare the path in the manifest with the files on the node.
+
+```bash
+docker exec edge-control-plane grep etcd /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec edge-control-plane find /etc/kubernetes/pki -name 'apiserver-etcd-client.*'
+```
+
+The certificate is in `/etc/kubernetes/pki`, next to its key. Correct the path and wait for the API server.
+
+```bash
+docker exec edge-control-plane sed -i 's#pki/etcd/apiserver-etcd-client.crt#pki/apiserver-etcd-client.crt#' /etc/kubernetes/manifests/kube-apiserver.yaml
+until kubectl get --raw /readyz 2>/dev/null; do sleep 3; done
+kubectl wait --for=condition=Ready node/edge-control-plane --timeout=60s
+kubectl -n kube-system get pods
+```
+
+A typical mistake is to stop after the first error. One fix can show the next problem, so read the log again after each change. In the exam, use an editor on the node, and give the kubelet a minute before you change the file again.
+
+</Solution>

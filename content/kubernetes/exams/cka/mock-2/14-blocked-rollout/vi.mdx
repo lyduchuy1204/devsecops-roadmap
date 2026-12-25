@@ -1,0 +1,56 @@
+---
+title: Rollout không bao giờ bắt đầu
+---
+
+Phiên bản mới của Deployment `catalog` trong namespace `bison` vừa được apply. Rollout không tiến triển: các Pod cũ vẫn chạy và không có Pod mới nào xuất hiện.
+
+1. Tìm lý do các Pod mới không được tạo. Ghi message cho thấy lý do đó vào `~/cka-mock-2/14/reason.txt`.
+2. Hoàn tất rollout. Phải có ba Pod available với image mới `busybox:1.37`. Ứng dụng cần memory limit từ 100Mi trở lên.
+3. Chỉ thay đổi Deployment. Mọi object khác trong namespace giữ nguyên.
+
+<Solution>
+
+Deployment không tự tạo Pod. ReplicaSet của nó làm việc đó, nên lý do nằm trong event của ReplicaSet mới.
+
+```bash
+kubectl -n bison get deployments,replicasets,pods
+kubectl -n bison get events --field-selector reason=FailedCreate
+```
+
+```text
+Error creating: pods "catalog-9cb9b56fd-txz2g" is forbidden: maximum memory usage per Container is 192Mi, but limit is 256Mi
+```
+
+`kubectl -n bison describe replicaset <name>` cũng hiện các event này. Hãy ghi rõ tên: khi lệnh mô tả nhiều object cùng lúc, kubectl v1.37 không in event.
+
+Condition `ReplicaFailure` của Deployment chứa cùng message đó. Condition vẫn còn khi các event đã bị xóa sau một giờ.
+
+```bash
+kubectl -n bison get deployment catalog \
+  -o jsonpath='{.status.conditions[?(@.type=="ReplicaFailure")].message}' > ~/cka-mock-2/14/reason.txt
+cat ~/cka-mock-2/14/reason.txt
+```
+
+Quy tắc này đến từ một LimitRange. Trước khi chọn giá trị mới, hãy đọc mọi quy tắc của namespace, vì một ResourceQuota có thể từ chối lần thử tiếp theo.
+
+```bash
+kubectl -n bison describe limitrange,resourcequota
+```
+
+LimitRange cho mỗi container tối đa 192Mi. Quota cho phép tổng memory limit là 512Mi, và ba Pod cũ đang dùng 384Mi trong số đó. Rolling update tạo một Pod mới trước khi dừng một Pod cũ, nên Pod mới chỉ được có tối đa 128Mi. Với 192Mi thì LimitRange chấp nhận, nhưng quota lại từ chối Pod.
+
+```bash
+kubectl -n bison set resources deployment catalog --limits=memory=128Mi
+kubectl -n bison rollout status deployment catalog --timeout=120s
+```
+
+Kiểm tra image của các Pod và các con số của quota.
+
+```bash
+kubectl -n bison get pods -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,STATUS:.status.phase
+kubectl -n bison describe resourcequota
+```
+
+Nếu rolling update dùng `maxSurge: 0` và `maxUnavailable: 1`, một Pod cũ sẽ dừng trước và trả phần của nó lại cho quota. Khi đó mỗi Pod trong ba Pod có thể nhận tới 170Mi. Lỗi thường gặp là chỉ nhìn vào các Pod: chúng đều healthy và không có gì ở đó cho thấy vấn đề.
+
+</Solution>

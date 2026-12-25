@@ -1,0 +1,67 @@
+---
+title: Resolve the names of a company zone
+---
+
+The company has a DNS server for the zone `corp.internal`. It runs behind the Service `corp-dns` in the namespace `tapir` and answers on port 53. Pods cannot resolve the names of this zone yet, because the cluster DNS does not know the server.
+
+1. Change the cluster DNS so that Pods in all namespaces resolve every name in `corp.internal`. The company changes its records often, so do not copy them. The DNS server of the company must answer.
+2. Names of Services, such as `kubernetes.default.svc.cluster.local`, must still work. All CoreDNS Pods must be ready.
+3. Look up `db.corp.internal` from the Pod `client` in the namespace `tapir`. Write the output to `~/cka-mock-2/10/db.txt`.
+4. Look up `kubernetes.default.svc.cluster.local` from the same Pod. Write the output to `~/cka-mock-2/10/kubernetes.txt`.
+
+Other tasks use the DNS of this cluster too, so do not break it.
+
+<Solution>
+
+Look at the current state first. The company server answers when you ask it directly, but the cluster DNS does not know the name.
+
+```bash
+kubectl -n tapir get service corp-dns
+kubectl -n tapir exec client -- nslookup db.corp.internal
+kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'
+```
+
+CoreDNS reads its configuration, the Corefile, from the ConfigMap `coredns`. Save a copy before you change it. A broken Corefile stops name resolution in the whole cluster.
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml
+kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > Corefile
+```
+
+Add a second server block for the zone. CoreDNS uses the block with the most specific zone, so this block gets only names in `corp.internal`. The first block stays as it is. `forward` accepts an IP address or a file such as `/etc/resolv.conf`, but not the name of a Service.
+
+```bash
+ADDRESS=$(kubectl -n tapir get service corp-dns -o jsonpath='{.spec.clusterIP}')
+cat >> Corefile <<EOF
+
+corp.internal:53 {
+    errors
+    cache 30
+    forward . $ADDRESS
+}
+EOF
+cat Corefile
+```
+
+In the exam, `kubectl -n kube-system edit configmap coredns` is the fast way: copy the IP address and type the block below the first one. The next commands do the same with the file.
+
+```bash
+kubectl -n kube-system create configmap coredns --from-file=Corefile --dry-run=client -o yaml | kubectl replace -f -
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns --timeout=120s
+```
+
+The plugin `reload` also loads a new Corefile without a restart, but it can take two minutes. The restart is faster, and it shows errors at once: with a wrong Corefile the new Pods do not start, and `rollout status` does not finish.
+
+`rollout status` does not wait for the old Pods to end. They answer for some more seconds, with the old Corefile. Wait a moment, then write the two lookups to the files and read them.
+
+```bash
+sleep 15
+kubectl -n tapir exec client -- nslookup db.corp.internal > ~/cka-mock-2/10/db.txt
+kubectl -n tapir exec client -- nslookup kubernetes.default.svc.cluster.local > ~/cka-mock-2/10/kubernetes.txt
+cat ~/cka-mock-2/10/db.txt ~/cka-mock-2/10/kubernetes.txt
+```
+
+A typical mistake is to change the line `forward . /etc/resolv.conf` in the first block. Then all external names go to the company server, and it answers only names in `corp.internal`.
+
+</Solution>

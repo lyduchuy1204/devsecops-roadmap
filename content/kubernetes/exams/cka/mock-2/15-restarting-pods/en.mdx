@@ -1,0 +1,75 @@
+---
+title: Two Deployments that restart
+---
+
+The Pods of the Deployments `tracker` and `indexer` in the namespace `salmon` restart again and again. The two Deployments have different problems.
+
+1. Find out why the container of `tracker` restarts. Write the line of the events or of the status that shows the reason to `~/cka-mock-2/15/tracker.txt`.
+2. Do the same for `indexer`. Write the line to `~/cka-mock-2/15/indexer.txt`.
+3. Fix both Deployments. Their Pods must be ready and run without restarts.
+
+Do not change the images and the commands. Do not remove a health check. A container in this namespace can have a memory limit of at most 128Mi.
+
+<Solution>
+
+Look at the restarts first, then at the last state of each container and at the events.
+
+```bash
+kubectl -n salmon get pods
+kubectl -n salmon describe pods -l app=tracker
+kubectl -n salmon describe pods -l app=indexer
+```
+
+The events of `tracker` have the line `Liveness probe failed` and then `Container tracker failed liveness probe, will be restarted`. The last state of `indexer` has the reason `OOMKilled`. Save both.
+
+```bash
+kubectl -n salmon get events --field-selector reason=Unhealthy | grep Liveness | tail -n 1 > ~/cka-mock-2/15/tracker.txt
+kubectl -n salmon describe pods -l app=indexer | grep OOMKilled | head -n 1 > ~/cka-mock-2/15/indexer.txt
+cat ~/cka-mock-2/15/tracker.txt ~/cka-mock-2/15/indexer.txt
+```
+
+**The Deployment `tracker`.** The probe is right, but it starts too early. The log says that the application loads its data first, and the command shows that this takes 25 seconds. The liveness probe starts after 5 seconds and gives up after two failures, so the kubelet kills the container after about 10 seconds.
+
+```bash
+kubectl -n salmon logs deployment/tracker
+kubectl -n salmon get deployment tracker -o jsonpath='{.spec.template.spec.containers[0].livenessProbe}'
+```
+
+A startup probe is the best fix. The liveness probe waits until the startup probe succeeds, and after that it still finds a broken container quickly. This probe gives the application 60 seconds.
+
+```yaml title="tracker-patch.yaml"
+spec:
+  template:
+    spec:
+      containers:
+        - name: tracker
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 3
+            failureThreshold: 20
+```
+
+```bash
+kubectl -n salmon patch deployment tracker --patch-file tracker-patch.yaml
+```
+
+**The Deployment `indexer`.** The command needs 90 MB, and the limit is 64Mi. The kernel kills the process as soon as it uses more than the limit. Raise the limit to the highest allowed value, and set a request that is close to the real use.
+
+```bash
+kubectl -n salmon set resources deployment indexer --requests=memory=96Mi --limits=memory=128Mi
+```
+
+Wait for both rollouts, then check that the number of restarts stays at 0.
+
+```bash
+kubectl -n salmon rollout status deployment tracker --timeout=120s
+kubectl -n salmon rollout status deployment indexer --timeout=120s
+sleep 15
+kubectl -n salmon get pods
+```
+
+A higher `initialDelaySeconds` on the liveness probe also works, but then every start waits for the full delay. A typical mistake is to remove the liveness probe: the restarts stop, and nobody notices when the application hangs.
+
+</Solution>

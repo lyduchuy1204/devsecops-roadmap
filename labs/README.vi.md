@@ -8,7 +8,7 @@
 
 ### Trên trình duyệt
 
-[Mở repository trong GitHub Codespaces](https://codespaces.new/lyduchuy1204/devsecops-roadmap?quickstart=1). Lần đầu mất vài phút để cài đủ tool. Hãy stop codespace khi bạn nghỉ, vì chỉ thời gian đang chạy mới trừ vào số giờ miễn phí của tài khoản.
+[Mở repository trong GitHub Codespaces](https://codespaces.new/lyduchuy1204/devsecops-roadmap?quickstart=1). Lần đầu mất vài phút để cài đủ tool. Hãy stop codespace khi bạn nghỉ, vì chỉ thời gian codespace đang chạy mới bị trừ vào số giờ miễn phí của tài khoản.
 
 ### Trên máy của bạn
 
@@ -75,7 +75,7 @@ labs/exam.sh check cka mock-1 12
 
 - Node là container chứ không phải máy ảo, nên bạn không luyện được phần upgrade package bằng `apt`. Bài [Cluster upgrade](https://roadmap.devopssolution.site/vi/learn/kubernetes/cluster-setup/cluster-upgrade) hướng dẫn phần đó.
 - Bạn vào node bằng `docker exec` thay vì `ssh`.
-- Lab không chạy Ingress controller hay Gateway controller. Các task về chúng chỉ kiểm tra object của bạn.
+- Lab không chạy Ingress controller hay Gateway controller. Với các task về Ingress và Gateway, script chỉ kiểm tra object của bạn.
 
 ## Khi gặp lỗi
 
