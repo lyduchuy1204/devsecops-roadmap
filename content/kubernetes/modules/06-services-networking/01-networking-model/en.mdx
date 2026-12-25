@@ -49,7 +49,7 @@ Read the diagram from the bottom to the top:
 - The **pods** line is the Pod network. It crosses all nodes, so a Pod on one node reaches a Pod on another node as if both were on one network.
 - The **services** box holds virtual addresses. A Service address does not belong to any machine. It sends traffic to the Pods behind the Service.
 
-A cluster uses one address range (CIDR) for each of the three networks. The ranges must not overlap.
+A cluster uses one address range (CIDR) for each of the three networks. The ranges must not overlap. The examples in this module use nodes with `192.168.1.x` and the Pod CIDR `10.244.0.0/16`. The addresses in your cluster can be different.
 
 | Range | Who assigns the addresses | Where it is set |
 | --- | --- | --- |
@@ -57,7 +57,9 @@ A cluster uses one address range (CIDR) for each of the three networks. The rang
 | Pod CIDR | The network plugin | The plugin configuration. With kubeadm you also pass `--pod-network-cidr`. |
 | Service CIDR | `kube-apiserver` | The flag `--service-cluster-ip-range`. kubeadm uses `10.96.0.0/12` by default. |
 
-When you pass `--pod-network-cidr` to `kubeadm init`, the control plane also gives each node a slice of the Pod CIDR. You see it in the field `spec.podCIDR` of the Node object, for example `10.244.1.0/24` for the first worker. Some plugins use this slice. Other plugins manage their own address pools and ignore the field.
+When you pass `--pod-network-cidr` to `kubeadm init`, the control plane also gives each node a slice of the Pod CIDR. You see it in the field `spec.podCIDR` of the Node object, for example `10.244.1.0/24` for the first worker.
+
+Flannel and the default plugin of kind use this slice. Calico does not use it in its default configuration. It divides the Pod CIDR into small blocks and gives blocks to the nodes. So on a cluster with Calico, a Pod on `worker1` can have an address outside `spec.podCIDR` of `worker1`. This is not an error.
 
 <Callout type="warning" title="The Pod CIDR must match">
 The Pod CIDR that you give to kubeadm and the Pod CIDR in the configuration of the network plugin must be the same range. A mismatch is a common reason for Pods that cannot reach each other. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
@@ -82,16 +84,6 @@ The container runtime, not the kubelet, calls the plugin. It looks in two direct
 
 Most plugins run as a DaemonSet. The Pod of the plugin on each node writes the configuration file, installs the binaries, and sets up the routes or tunnels to other nodes.
 
-Common plugins:
-
-| Plugin | Notes |
-| --- | --- |
-| Calico | Networking and NetworkPolicy. It can run with an overlay or without one, with or without BGP. |
-| Cilium | Data plane built on eBPF. Native routing or overlay, NetworkPolicy, and it can replace `kube-proxy`. |
-| Flannel | A simple overlay network. It does not enforce NetworkPolicy. |
-
-The [Extension interfaces](/learn/kubernetes/extending-kubernetes/extension-interfaces) lesson compares CNI with the runtime and storage interfaces.
-
 ## How a packet travels between Pods
 
 <Diagram name="pod-to-pod-traffic" />
@@ -109,10 +101,21 @@ When Pod A sends a packet to Pod B, node `worker1` must send it to node `worker2
 | | Overlay network | Routed network (native routing) |
 | --- | --- | --- |
 | How it works | The node wraps the Pod packet in a second packet from node IP to node IP (VXLAN, IP-in-IP, or Geneve). | The node sends the Pod packet as it is. The network knows a route to the Pod CIDR of each node. |
-| Needs from the network | Only connectivity between nodes | Routes for the Pod ranges, from BGP or from cloud route tables |
+| Needs from the network | Only connectivity between nodes | Routes for the Pod ranges, for example from the routers or from the route tables of a cloud |
 | Cost | Some overhead for each packet and a smaller MTU | No encapsulation overhead |
 
 In both cases Pod B sees the real IP address of Pod A as the source. This is the "no NAT" rule of the model.
+
+### Common plugins
+
+| Plugin | Notes |
+| --- | --- |
+| Calico | Networking and NetworkPolicy. It runs with an overlay or with native routing. It can use BGP, the protocol that routers use to tell each other about routes. |
+| Cilium | Networking and NetworkPolicy with eBPF, small programs that run in the Linux kernel. It runs with an overlay or with native routing, and it can replace `kube-proxy`. |
+| Flannel | A simple overlay network. It does not enforce NetworkPolicy. |
+| kindnet | The default plugin of kind, made for local clusters. |
+
+The [Extension interfaces](/learn/kubernetes/extending-kubernetes/extension-interfaces) lesson compares CNI with the runtime and storage interfaces.
 
 ## Find the network settings of a cluster
 
@@ -163,6 +166,8 @@ kubectl get pods -A -o wide
 
 <Callout type="exam">
 In the CKA exam, "Pods cannot talk to each other" and "the node is `NotReady` after `kubeadm init`" often lead to the CNI plugin. Check that `/etc/cni/net.d` has a configuration file, that the plugin Pods run on every node, and that the Pod CIDR of the cluster matches the plugin configuration. Test connectivity with a Pod IP first, before you look at Services or DNS.
+
+If a task asks you to install a CNI plugin, read the requirements first. If it needs NetworkPolicy, do not choose Flannel. Download the manifest and set the Pod CIDR of your cluster before you apply it. By default, Flannel uses `10.244.0.0/16` and Calico uses `192.168.0.0/16`. The steps for Calico are in [kubeadm: Create the Cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
 ## Practice
@@ -185,13 +190,13 @@ kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet
 kubectl get daemonsets -A
 ```
 
-The DaemonSet list shows the plugin, for example `calico-node`, `cilium`, `kube-flannel-ds`, or `kindnet`. On a node, `ls /etc/cni/net.d/` confirms it. Write the values to the file. The values in this example come from one cluster. Yours can differ.
+The DaemonSet list shows the plugin, for example `calico-node`, `cilium`, `kube-flannel-ds`, or `kindnet`. On a node, `ls /etc/cni/net.d/` confirms it. Write the values to the file. The values in this example come from a kind cluster. Yours can be different.
 
 ```bash
 cat <<EOF > /tmp/network-info.txt
 pod-cidr: 10.244.0.0/16
-service-cidr: 10.96.0.0/12
-cni: calico
+service-cidr: 10.96.0.0/16
+cni: kindnet
 EOF
 ```
 

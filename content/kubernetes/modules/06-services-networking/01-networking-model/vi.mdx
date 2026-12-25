@@ -49,7 +49,7 @@ Pod có `hostNetwork: true` không nhận địa chỉ riêng. Pod đó dùng ne
 - Đường **pods** là Pod network. Nó chạy xuyên qua mọi node, nên Pod ở node này gọi Pod ở node khác như thể cả hai nằm trên cùng một network.
 - Khung **services** chứa các địa chỉ ảo. Địa chỉ của Service không thuộc về máy nào. Nó chuyển traffic tới các Pod đứng sau Service.
 
-Cluster dùng một dải địa chỉ (CIDR) cho mỗi network trong ba network trên. Các dải này không được chồng lên nhau.
+Cluster dùng một dải địa chỉ (CIDR) cho mỗi network trong ba network trên. Các dải này không được chồng lên nhau. Các ví dụ trong module này dùng node có địa chỉ `192.168.1.x` và Pod CIDR `10.244.0.0/16`. Địa chỉ trong cluster của bạn có thể khác.
 
 | Dải địa chỉ | Thành phần cấp địa chỉ | Nơi cấu hình |
 | --- | --- | --- |
@@ -57,7 +57,9 @@ Cluster dùng một dải địa chỉ (CIDR) cho mỗi network trong ba network
 | Pod CIDR | Network plugin | Cấu hình của plugin. Với kubeadm, bạn còn truyền `--pod-network-cidr`. |
 | Service CIDR | `kube-apiserver` | Flag `--service-cluster-ip-range`. Kubeadm mặc định dùng `10.96.0.0/12`. |
 
-Khi bạn truyền `--pod-network-cidr` cho `kubeadm init`, control plane còn cấp cho mỗi node một phần của Pod CIDR. Bạn thấy phần này trong field `spec.podCIDR` của Node object, ví dụ `10.244.1.0/24` cho worker đầu tiên. Một số plugin dùng phần này. Các plugin khác tự quản lý pool địa chỉ riêng và bỏ qua field đó.
+Khi bạn truyền `--pod-network-cidr` cho `kubeadm init`, control plane còn cấp cho mỗi node một phần của Pod CIDR. Bạn thấy phần này trong field `spec.podCIDR` của Node object, ví dụ `10.244.1.0/24` cho worker đầu tiên.
+
+Flannel và plugin mặc định của kind dùng phần này. Calico với cấu hình mặc định thì không. Nó tự chia Pod CIDR thành các block nhỏ và cấp block cho từng node. Vì vậy, trên cluster dùng Calico, Pod trên `worker1` có thể có địa chỉ nằm ngoài `spec.podCIDR` của `worker1`. Đó không phải là lỗi.
 
 <Callout type="warning" title="Pod CIDR phải khớp nhau">
 Pod CIDR bạn truyền cho kubeadm và Pod CIDR trong cấu hình của network plugin phải là cùng một dải. Hai giá trị lệch nhau là nguyên nhân thường gặp khiến các Pod không gọi được nhau. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
@@ -82,16 +84,6 @@ Thành phần gọi plugin là container runtime chứ không phải kubelet. Ru
 
 Phần lớn plugin chạy dưới dạng DaemonSet. Pod của plugin trên mỗi node ghi file cấu hình, cài binary và thiết lập route hoặc tunnel tới các node khác.
 
-Các plugin thường gặp:
-
-| Plugin | Ghi chú |
-| --- | --- |
-| Calico | Networking và NetworkPolicy. Calico chạy được khi có hoặc không có overlay, có hoặc không có BGP. |
-| Cilium | Data plane dựa trên eBPF. Hỗ trợ native routing hoặc overlay, NetworkPolicy, và có thể thay thế `kube-proxy`. |
-| Flannel | Một overlay network đơn giản. Flannel không thực thi NetworkPolicy. |
-
-Bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces) so sánh CNI với interface cho runtime và interface cho storage.
-
 ## Packet đi giữa các Pod như thế nào
 
 <Diagram name="pod-to-pod-traffic" />
@@ -109,10 +101,21 @@ Khi Pod A gửi packet tới Pod B, node `worker1` phải chuyển packet sang n
 | | Overlay network | Routed network (native routing) |
 | --- | --- | --- |
 | Cách hoạt động | Node bọc packet của Pod trong một packet thứ hai đi từ IP của node này tới IP của node kia (VXLAN, IP-in-IP hoặc Geneve). | Node gửi nguyên packet của Pod. Network biết route tới Pod CIDR của từng node. |
-| Yêu cầu với network | Chỉ cần các node kết nối được với nhau | Cần route cho các dải địa chỉ của Pod, lấy từ BGP hoặc từ route table của cloud |
+| Yêu cầu với network | Chỉ cần các node kết nối được với nhau | Cần route cho các dải địa chỉ của Pod, ví dụ từ các router hoặc từ route table của cloud |
 | Chi phí | Mỗi packet chịu thêm một ít overhead, và MTU nhỏ hơn | Không có overhead do encapsulation |
 
 Trong cả hai cách, Pod B đều thấy source là IP address thật của Pod A. Đây chính là quy tắc "không NAT" của model.
+
+### Các plugin thường gặp
+
+| Plugin | Ghi chú |
+| --- | --- |
+| Calico | Networking và NetworkPolicy. Chạy với overlay hoặc với native routing. Calico có thể dùng BGP, protocol mà các router dùng để báo route cho nhau. |
+| Cilium | Networking và NetworkPolicy bằng eBPF, tức các chương trình nhỏ chạy trong Linux kernel. Chạy với overlay hoặc với native routing, và có thể thay thế `kube-proxy`. |
+| Flannel | Một overlay network đơn giản. Flannel không thực thi NetworkPolicy. |
+| kindnet | Plugin mặc định của kind, dành cho cluster chạy trên máy cá nhân. |
+
+Bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces) so sánh CNI với interface cho runtime và interface cho storage.
 
 ## Tìm thông số network của một cluster
 
@@ -163,6 +166,8 @@ kubectl get pods -A -o wide
 
 <Callout type="exam">
 Trong kỳ thi CKA, các tình huống "Pod không gọi được nhau" và "node ở trạng thái `NotReady` sau `kubeadm init`" thường dẫn tới CNI plugin. Hãy kiểm tra `/etc/cni/net.d` có file cấu hình hay chưa, các Pod của plugin có chạy trên mọi node hay không, và Pod CIDR của cluster có khớp với cấu hình của plugin hay không. Hãy thử connectivity bằng Pod IP trước, sau đó mới xét tới Service và DNS.
+
+Nếu task yêu cầu cài CNI plugin, hãy đọc kỹ yêu cầu trước. Nếu task cần NetworkPolicy thì đừng chọn Flannel. Tải manifest về và đặt Pod CIDR của cluster vào đó trước khi apply. Mặc định, Flannel dùng `10.244.0.0/16`, còn Calico dùng `192.168.0.0/16`. Các bước cài Calico có trong bài [kubeadm: Tạo cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
 ## Thực hành
@@ -185,13 +190,13 @@ kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet
 kubectl get daemonsets -A
 ```
 
-Danh sách DaemonSet cho thấy plugin, ví dụ `calico-node`, `cilium`, `kube-flannel-ds` hoặc `kindnet`. Trên node, lệnh `ls /etc/cni/net.d/` xác nhận lại điều này. Ghi các giá trị vào file. Giá trị trong ví dụ này lấy từ một cluster cụ thể. Giá trị trong cluster của bạn có thể khác.
+Danh sách DaemonSet cho thấy plugin, ví dụ `calico-node`, `cilium`, `kube-flannel-ds` hoặc `kindnet`. Trên node, lệnh `ls /etc/cni/net.d/` xác nhận lại điều này. Ghi các giá trị vào file. Giá trị trong ví dụ này lấy từ một cluster kind. Giá trị trong cluster của bạn có thể khác.
 
 ```bash
 cat <<EOF > /tmp/network-info.txt
 pod-cidr: 10.244.0.0/16
-service-cidr: 10.96.0.0/12
-cni: calico
+service-cidr: 10.96.0.0/16
+cni: kindnet
 EOF
 ```
 
