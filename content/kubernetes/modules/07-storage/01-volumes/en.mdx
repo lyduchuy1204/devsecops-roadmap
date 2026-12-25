@@ -52,6 +52,36 @@ kubectl exec web -c nginx -- cat /usr/share/nginx/html/index.html
 
 The last command prints the date that `writer` wrote. The `name` of a volume mount must match the `name` of a volume in the same Pod. If it does not, the API server rejects the Pod.
 
+### Add a volume to a workload that already runs
+
+You cannot add a volume to a running Pod. Save its manifest, add `volumes` and `volumeMounts` in the file, and create the Pod again:
+
+```bash
+kubectl get pod web -o yaml > web.yaml
+# Add the volume in web.yaml
+kubectl replace --force -f web.yaml
+```
+
+`replace --force` deletes the old Pod, so the data in its `emptyDir` volumes is lost. The command waits until the old Pod is gone, here about 30 seconds.
+
+In a Deployment, the volume belongs to the Pod template. `volumes` is at the level of `containers`, and `volumeMounts` is inside the container:
+
+```yaml title="cache.yaml"
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          volumeMounts:
+            - name: cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: cache
+          emptyDir: {}
+```
+
+Add these lines with `kubectl edit deployment <name>`, or save them in a file and run `kubectl patch deployment <name> --patch-file cache.yaml`. Both ways start a rollout, and the new Pods have the volume.
+
 ## How long the data lives
 
 The volume type decides where the directory comes from and how long the data lives.
@@ -64,7 +94,7 @@ The volume type decides where the directory comes from and how long the data liv
 
 With every type, the data survives a container restart. The last group is the normal way to keep application data. It has its own lesson: [PersistentVolumes and PersistentVolumeClaims](/learn/kubernetes/storage/persistent-volumes-and-claims).
 
-Kubernetes no longer includes the old drivers for cloud disks, such as `awsElasticBlockStore`. Vendor storage now comes from a CSI driver, and you use it through a PersistentVolumeClaim. The `gitRepo` type is also gone.
+Kubernetes no longer includes the old drivers for cloud disks, such as `awsElasticBlockStore`. Vendor storage now comes from a **CSI driver**. CSI (Container Storage Interface) is the common standard that connects a storage system to Kubernetes, and the driver is the software that you install in the cluster for that system. You use this storage through a PersistentVolumeClaim.
 
 ## emptyDir
 
@@ -145,6 +175,8 @@ spec:
               expirationSeconds: 3600
 ```
 
+This manifest needs the ConfigMap `app-config` and the Secret `app-secret`. The second lab at the end creates both.
+
 Two details differ from the single volume types:
 
 - A Secret source uses the field `name`. A `secret` volume uses `secretName`.
@@ -198,6 +230,8 @@ A Pod with a `hostPath` volume can read node files such as kubelet credentials o
 
 An `ephemeral` volume holds a claim template inside the Pod spec. Kubernetes creates a PersistentVolumeClaim named `<pod name>-<volume name>`. The Pod owns that claim, so the claim is deleted with the Pod. Use it when scratch space must come from a storage driver, for example on a network disk. It needs dynamic provisioning, see [StorageClasses and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
 
+The fields in `volumeClaimTemplate` are the fields of a PersistentVolumeClaim. The next two lessons explain them, so you can come back to this part later:
+
 ```yaml
   volumes:
     - name: scratch
@@ -243,7 +277,9 @@ A `subPath` mount of a `configMap`, `secret`, `downwardAPI`, or `projected` volu
 
 ### readOnly
 
-`readOnly: true` stops this container from writing to the mount. Another container of the Pod can still mount the same volume read-write. On Linux, a read-only mount does not cover other file systems mounted below it. Set `recursiveReadOnly: Enabled` to make them read-only too.
+`readOnly: true` stops this container from writing to the mount. Another container of the Pod can still mount the same volume read-write.
+
+On Linux, `readOnly: true` applies only to the mount itself. If the node has another disk mounted in a subdirectory, for example `/var/log/audit` below `/var/log`, the container can still write there. Also set `recursiveReadOnly: Enabled` to make the subdirectory read-only.
 
 ### mountPropagation
 
@@ -257,7 +293,21 @@ kubectl get pod web -o jsonpath='{.spec.volumes[*].name}{"\n"}'
 kubectl exec web -c nginx -- df -h /usr/share/nginx/html
 ```
 
-`kubectl describe pod` lists the mounts of each container and, under `Volumes`, the type and source of each volume. A Pod that waits for a volume stays in `ContainerCreating`. The events show the reason, for example a ConfigMap that does not exist:
+`kubectl describe pod` lists the mounts of each container and, under `Volumes`, the type and source of each volume. These are the lines to read:
+
+```text
+    Mounts:
+      /usr/share/nginx/html from html (ro)
+Volumes:
+  html:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:
+    SizeLimit:  <unset>
+```
+
+`ro` means read-only and `rw` means read-write.
+
+A Pod that waits for a volume stays in `ContainerCreating`. The events show the reason, for example a ConfigMap that does not exist:
 
 ```text
 Warning  FailedMount  kubelet  MountVolume.SetUp failed for volume "config" : configmap "app-config" not found
@@ -265,57 +315,63 @@ Warning  FailedMount  kubelet  MountVolume.SetUp failed for volume "config" : co
 
 ## Practice
 
-<Lab title="Share an emptyDir between two containers">
+<Lab title="Give an existing Deployment a shared volume">
 
-In the namespace `demo`, create a Pod named `shared` with two containers that use the image `busybox:1.36`:
-
-- `writer` appends the current date to `/work/out.log` every 5 seconds.
-- `reader` runs `tail -F /logs/out.log` and must not be able to write to the volume.
-- Both containers use one volume named `work`. It is stored in memory and limited to 32Mi.
-
-<Solution>
+Create the start state:
 
 ```bash
 kubectl create namespace demo
+kubectl create deployment web -n demo --image=nginx:1.29
 ```
 
-```yaml title="shared.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: shared
-  namespace: demo
+Change the Deployment `web` without deleting it:
+
+1. Add a second container `writer` with the image `busybox:1.36`. It writes the current date to `/work/index.html` every 5 seconds.
+2. Both containers share one volume named `html`. It is stored in memory and limited to 32Mi.
+3. The container `nginx` serves the file from `/usr/share/nginx/html` and cannot write to the volume.
+
+<Solution>
+
+Put the container, the mounts, and the volume in a patch file. `kubectl edit deployment web -n demo` with the same lines works too:
+
+```yaml title="web-html.yaml"
 spec:
-  containers:
-    - name: writer
-      image: busybox:1.36
-      command: ["sh", "-c", "while true; do date >> /work/out.log; sleep 5; done"]
-      volumeMounts:
-        - name: work
-          mountPath: /work
-    - name: reader
-      image: busybox:1.36
-      command: ["sh", "-c", "tail -F /logs/out.log"]
-      volumeMounts:
-        - name: work
-          mountPath: /logs
-          readOnly: true
-  volumes:
-    - name: work
-      emptyDir:
-        medium: Memory
-        sizeLimit: 32Mi
+  template:
+    spec:
+      containers:
+        - name: writer
+          image: busybox:1.36
+          command: ["sh", "-c", "while true; do date > /work/index.html; sleep 5; done"]
+          volumeMounts:
+            - name: html
+              mountPath: /work
+        - name: nginx
+          volumeMounts:
+            - name: html
+              mountPath: /usr/share/nginx/html
+              readOnly: true
+      volumes:
+        - name: html
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
 ```
 
 ```bash
-kubectl apply -f shared.yaml
-kubectl wait -n demo --for=condition=Ready pod/shared
-kubectl logs -n demo shared -c reader --tail=3
-kubectl exec -n demo shared -c reader -- touch /logs/test
-kubectl exec -n demo shared -c reader -- df -h /logs
+kubectl patch deployment web -n demo --patch-file web-html.yaml
+kubectl rollout status deployment web -n demo
+kubectl get pods -n demo
 ```
 
-The logs of `reader` show the dates that `writer` wrote. The `touch` command fails with `Read-only file system`. The `df` command shows a `tmpfs` file system.
+When only the new Pod with two containers is left, check the result:
+
+```bash
+kubectl exec -n demo deployment/web -c nginx -- cat /usr/share/nginx/html/index.html
+kubectl exec -n demo deployment/web -c nginx -- touch /usr/share/nginx/html/test
+kubectl exec -n demo deployment/web -c nginx -- df -h /usr/share/nginx/html
+```
+
+The first command prints the date that `writer` wrote. The `touch` command fails with `Read-only file system`. The `df` command shows a `tmpfs` file system.
 
 </Solution>
 
@@ -395,12 +451,12 @@ kubectl delete pod web
 </Lab>
 
 <Callout type="exam">
-`kubectl run` cannot add volumes. Generate the Pod with `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > pod.yaml`, then add `volumes` and `volumeMounts` by hand. If you forget a field name, run `kubectl explain pod.spec.volumes.emptyDir` or `kubectl explain pod.spec.containers.volumeMounts`. Check that both names match and that `volumes` is at the level of `containers`, not inside a container.
+`kubectl run` cannot add volumes. Generate the Pod with `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > pod.yaml`, then add `volumes` and `volumeMounts` by hand. If you forget a field name, run `kubectl explain pod.spec.volumes.emptyDir` or `kubectl explain pod.spec.containers.volumeMounts`. Check that both names match.
 </Callout>
 
 ## Summary
 
-- A volume is declared in `spec.volumes` and mounted per container in `volumeMounts`. Data in any volume survives a container restart.
+- A volume is declared in `spec.volumes` and mounted per container in `volumeMounts`. In a Deployment, both are in the Pod template. Data in any volume survives a container restart.
 - `emptyDir` lives as long as the Pod stays on its node. `medium: Memory` uses RAM that counts against the memory limit, and `sizeLimit` caps the size.
 - `configMap`, `secret`, `downwardAPI`, and `projected` volumes mount API data as read-only files. A `subPath` mount of them does not get updates.
 - `hostPath` uses the file system of one node. It is a security risk, so keep it for node agents and static Pods.
