@@ -16,6 +16,7 @@ type NodeProps = {
 }
 
 type Props = {
+  label: string
   className?: string
 }
 
@@ -78,13 +79,13 @@ function Node({ x, name }: NodeProps) {
   )
 }
 
-export function ClusterDiagram({ className }: Props) {
+export function ClusterDiagram({ label, className }: Props) {
   return (
     <svg
       viewBox="0 0 520 380"
       className={className}
       role="img"
-      aria-label="Kubernetes cluster: a control plane with kube-apiserver, etcd, kube-scheduler and controller managers, connected to three nodes that run kubelet, kube-proxy and Pods"
+      aria-label={label}
       fontFamily="var(--font-jetbrains-mono), monospace"
     >
       <rect x={20} y={16} width={480} height={138} rx={14} {...box} />

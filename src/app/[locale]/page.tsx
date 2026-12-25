@@ -14,6 +14,7 @@ import { format } from "@/lib/format"
 import { isLocale, locales } from "@/lib/i18n"
 import { pageMetadata } from "@/lib/metadata"
 
+const FEATURED_TRACKS = 6
 const stepIcons = [BookOpen, FlaskConical, ListChecks, ScrollText]
 
 export async function generateMetadata({ params }: PageProps<"/[locale]">): Promise<Metadata> {
@@ -34,7 +35,11 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
   const roadmap = getRoadmap()
   const kubernetes = getTrack("kubernetes")
   const exams = getExams().filter((exam) => exam.trackId === "kubernetes")
-  const tracks = roadmap.stages.flatMap((stage) => stage.tracks)
+  const allTracks = roadmap.stages.flatMap((stage) => stage.tracks)
+  const tracks = [
+    ...allTracks.filter((track) => track.status === "available"),
+    ...allTracks.filter((track) => track.status === "planned"),
+  ].slice(0, FEATURED_TRACKS)
 
   const stats = kubernetes
     ? [
@@ -73,9 +78,9 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
             </div>
 
             {stats.length > 0 ? (
-              <dl className="mt-12 grid max-w-lg grid-cols-4 gap-4">
+              <dl className="mt-12 grid max-w-lg grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-4">
                 {stats.map((stat) => (
-                  <div key={stat.label}>
+                  <div key={stat.label} className="flex flex-col">
                     <dt className="order-2 mt-1 text-xs leading-4 text-white/70">{stat.label}</dt>
                     <dd className="text-2xl font-extrabold text-gold sm:text-3xl">{stat.value}</dd>
                   </div>
@@ -84,7 +89,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
             ) : null}
           </div>
 
-          <ClusterDiagram className="mx-auto w-full max-w-xl" />
+          <ClusterDiagram label={dict.home.diagram} className="mx-auto hidden w-full max-w-xl sm:block" />
         </div>
       </section>
 
@@ -142,7 +147,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
           </Link>
         </div>
         <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {tracks.slice(0, 6).map((track) => {
+          {tracks.map((track) => {
             const available = track.status === "available"
             return (
               <TrackCard
