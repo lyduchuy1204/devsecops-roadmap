@@ -3,7 +3,7 @@ title: Topology, Priority và Preemption
 description: Dàn đều Pod qua các zone và node, cho Pod quan trọng priority cao hơn, và bảo vệ Pod đang chạy khi drain bằng PodDisruptionBudget.
 ---
 
-Các bài trước nói về cách chọn node cho từng Pod. Bài này xét một nhóm Pod và cả cluster. Bạn sẽ dàn đều replica qua các zone, quyết định Pod nào được ưu tiên khi cluster đã đầy, và giới hạn số Pod mà một lần drain có thể gỡ cùng lúc.
+Các bài trước nói về cách chọn node cho từng Pod. Bài này xét một nhóm Pod và cả cluster. Bạn sẽ dàn đều replica qua các zone, quyết định Pod nào được ưu tiên khi cluster đã đầy, và giới hạn số Pod mà một lần drain có thể gỡ cùng lúc. Đây là ba công cụ riêng biệt. Nếu ôn thi CKA, hãy học PriorityClass và cách drain khi có PodDisruptionBudget trước, sau đó tới `topologySpreadConstraints`.
 
 ## Dàn đều Pod qua zone và node
 
@@ -136,7 +136,7 @@ Nếu không schedule được một Pod có priority cao hơn, scheduler thử 
 Một số chi tiết quan trọng trong thực tế:
 
 - Các Pod bị preempt được dừng theo cơ chế graceful termination. Pod P phải chờ chúng dừng hẳn, nên không được schedule ngay.
-- Pod P không phải lúc nào cũng được đặt lên node đã được nominate. Nếu một node khác có chỗ trước, scheduler có thể dùng node đó.
+- Scheduler ghi node đã chọn vào `status.nominatedNodeName` của Pod P. Đây mới chỉ là node dự kiến. Nếu một node khác có chỗ trước, scheduler có thể đặt Pod P lên node khác đó.
 - Scheduler cố gắng chọn Pod để preempt sao cho không vi phạm PodDisruptionBudget, nhưng không bảo đảm điều này.
 - Scheduler chỉ gỡ Pod trên một node. QoS class không được xét đến, chỉ priority mới quan trọng.
 
@@ -174,7 +174,7 @@ kubectl create pdb web-pdb --selector=app=web --min-available=3
 kubectl get pdb web-pdb
 ```
 
-Cột `ALLOWED DISRUPTIONS` cho biết hiện tại có thể evict bao nhiêu Pod khớp selector. Với năm replica healthy và `minAvailable: 3`, cột này hiển thị 2. Nếu không Pod nào khớp selector, cột này hiển thị 0.
+Cột `ALLOWED DISRUPTIONS` cho biết hiện tại có thể evict bao nhiêu Pod khớp selector. Với năm replica healthy và `minAvailable: 3`, cột này hiển thị 2. Lúc này cluster của bạn chưa có Pod healthy nào khớp selector, nên bạn thấy 0.
 
 PDB chỉ có tác dụng qua **Eviction API**. `kubectl drain` dùng API này. Khi một lần evict làm vi phạm budget, API server trả về HTTP 429 và drain thử lại cho đến khi budget cho phép. Lệnh `kubectl delete pod` trực tiếp không dùng Eviction API, nên bỏ qua PDB. Scale down một Deployment cũng bỏ qua PDB.
 
@@ -205,13 +205,13 @@ Hãy nhớ các lệnh nhanh: `kubectl create priorityclass NAME --value=1000 --
 
 <Lab title="Dàn đều, ưu tiên và bảo vệ một Deployment">
 
-Dùng một cluster có các node `cp1`, `worker1` và `worker2`. Trên cluster kind, ba tên này là `kind-control-plane`, `kind-worker` và `kind-worker2`. Tạo Deployment `stock` mà bạn sẽ sửa ở task cuối:
+Dùng cluster luyện tập với các node `kind-control-plane`, `kind-worker` và `kind-worker2`. Tạo Deployment `stock` mà bạn sẽ sửa ở task cuối:
 
 ```bash
 kubectl create deployment stock --image=nginx:1.29 --replicas=4
 ```
 
-1. Đặt `worker1` vào zone `zone-a` và `worker2` vào zone `zone-b` bằng label `topology.kubernetes.io/zone`.
+1. Đặt `kind-worker` vào zone `zone-a` và `kind-worker2` vào zone `zone-b` bằng label `topology.kubernetes.io/zone`.
 2. Tạo một PriorityClass tên `shop-high` với giá trị `100000`. Class này không được là global default.
 3. Tạo một Deployment tên `shop` có 4 replica với image `nginx:1.29`, dùng `shop-high`. Số Pod giữa hai zone không được chênh nhau quá 1. Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`.
 4. Tạo một PodDisruptionBudget tên `shop-pdb` giữ ít nhất 3 Pod `shop` luôn sẵn sàng. Kiểm tra xem lúc này một lần drain có thể evict bao nhiêu Pod.
@@ -223,8 +223,8 @@ kubectl create deployment stock --image=nginx:1.29 --replicas=4
 Gắn label cho node và tạo class:
 
 ```bash
-kubectl label node worker1 topology.kubernetes.io/zone=zone-a
-kubectl label node worker2 topology.kubernetes.io/zone=zone-b
+kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
+kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
 kubectl create priorityclass shop-high --value=100000 --description="Shop services"
 ```
 
@@ -263,7 +263,7 @@ kubectl get pods -l app=shop -o wide
 kubectl get pods -l app=shop -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
 ```
 
-Hai Pod chạy trên `worker1` và hai Pod chạy trên `worker2`. Node `cp1` không có label zone nên constraint bỏ qua node này. Mọi Pod đều có priority 100000.
+Hai Pod chạy trên `kind-worker` và hai Pod chạy trên `kind-worker2`. Node `kind-control-plane` không có label zone nên constraint bỏ qua node này. Mọi Pod đều có priority 100000.
 
 Tạo PDB và kiểm tra:
 
@@ -279,7 +279,7 @@ kubectl scale deployment shop --replicas=3
 kubectl get pdb shop-pdb
 ```
 
-Lệnh scale down không bị chặn, vì scale không dùng Eviction API. Lúc này `ALLOWED DISRUPTIONS` là 0, nên drain `worker1` hoặc `worker2` sẽ phải chờ đến khi bạn thêm replica hoặc sửa PDB.
+Lệnh scale down không bị chặn, vì scale không dùng Eviction API. Lúc này `ALLOWED DISRUPTIONS` là 0, nên drain `kind-worker` hoặc `kind-worker2` sẽ phải chờ đến khi bạn thêm replica hoặc sửa PDB.
 
 Với task cuối, cả hai field đều nằm trong Pod template của Deployment đã có:
 
@@ -319,7 +319,119 @@ Dọn dẹp:
 kubectl delete pdb shop-pdb
 kubectl delete deployment shop stock
 kubectl delete priorityclass shop-high
-kubectl label node worker1 worker2 topology.kubernetes.io/zone-
+kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Để một Pod khẩn cấp chiếm chỗ của Pod khác">
+
+Trong lab này, hai Pod cùng muốn chạy trên một node nhưng node chỉ đủ chỗ cho một Pod. Mỗi Pod request khoảng 60 phần trăm CPU của `kind-worker`. Các file dùng `2400m` cho node có 4 CPU. Hãy đổi con số này nếu node của bạn có nhiều hoặc ít CPU hơn.
+
+1. Đọc CPU allocatable của `kind-worker`. Tạo PriorityClass `low` với value 1000 và `urgent` với value 100000. Tạo class thứ ba `urgent-wait` với value 100000, class này không bao giờ gỡ Pod khác.
+2. Tạo Deployment `filler` với một replica của `nginx:1.29`. Deployment dùng class `low`, chạy trên `kind-worker` và request 60 phần trăm CPU.
+3. Tạo Pod `pay` có cùng image, node và request, nhưng dùng class `urgent`. Pod của `filler` bị gì? Hãy tìm event cho biết điều đó.
+4. Xóa `pay` và chờ tới khi `filler` chạy lại. Tạo `pay` với class `urgent-wait`. Lần này có gì khác?
+
+<Solution>
+
+```bash
+kubectl get node kind-worker -o jsonpath='{.status.allocatable.cpu}{"\n"}'
+kubectl create priorityclass low --value=1000
+kubectl create priorityclass urgent --value=100000
+kubectl create priorityclass urgent-wait --value=100000 --preemption-policy=Never
+```
+
+```yaml title="filler.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: filler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: filler
+  template:
+    metadata:
+      labels:
+        app: filler
+    spec:
+      priorityClassName: low
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
+      containers:
+      - name: nginx
+        image: nginx:1.29
+        resources:
+          requests:
+            cpu: 2400m
+```
+
+```yaml title="pay.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pay
+spec:
+  priorityClassName: urgent
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker
+  containers:
+  - name: nginx
+    image: nginx:1.29
+    resources:
+      requests:
+        cpu: 2400m
+```
+
+Tạo Deployment trước, rồi tạo Pod khẩn cấp:
+
+```bash
+kubectl apply -f filler.yaml
+kubectl rollout status deployment filler
+kubectl apply -f pay.yaml
+kubectl wait --for=condition=Ready pod/pay --timeout=90s
+kubectl get pods
+kubectl get events --field-selector reason=Preempted
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   0/1     Pending   0          36s
+pay                       1/1     Running   0          36s
+LAST SEEN   TYPE     REASON      OBJECT                        MESSAGE
+36s         Normal   Preempted   pod/filler-559b9d6fdc-ptxc4   Preempted by pod 2af8508a-805d-4549-9ab2-7c6a7b4009ae on node kind-worker
+```
+
+Scheduler đã gỡ Pod của `filler`. Deployment tạo ngay một Pod mới, nhưng Pod này có priority thấp hơn và node không còn chỗ, nên nó nằm ở `Pending`. Còn `pay` thì chạy.
+
+Với task cuối, hãy đổi class rồi tạo lại Pod:
+
+```bash
+kubectl delete pod pay
+kubectl rollout status deployment filler
+sed -i 's/priorityClassName: urgent/priorityClassName: urgent-wait/' pay.yaml
+kubectl apply -f pay.yaml
+kubectl get pods
+kubectl describe pod pay | grep FailedScheduling
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   1/1     Running   0          42s
+pay                       0/1     Pending   0          5s
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). preemption: not eligible due to preemptionPolicy=Never.
+```
+
+Giờ `pay` phải chờ, dù priority của nó cao hơn. `preemptionPolicy: Never` chỉ đưa Pod lên đầu hàng đợi. Dọn dẹp:
+
+```bash
+kubectl delete pod pay
+kubectl delete deployment filler
+kubectl delete priorityclass low urgent urgent-wait
 ```
 
 </Solution>
