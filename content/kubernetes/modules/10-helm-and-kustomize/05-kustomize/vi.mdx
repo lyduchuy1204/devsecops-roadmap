@@ -206,6 +206,45 @@ Field `patches` nhận một danh sách. Mỗi phần tử là một file (`path
 
 `target` chọn object theo `group`, `version`, `kind`, `name`, `namespace`, `labelSelector` hoặc `annotationSelector`. Với target chỉ có `kind: Deployment`, một patch thay đổi mọi Deployment trong lần build.
 
+### Path trong JSON 6902 patch
+
+`path` chỉ ra field cần đổi, các cấp cách nhau bằng dấu `/`:
+
+- Số là vị trí trong list, bắt đầu từ 0: `/spec/template/spec/containers/0/image`.
+- `-` ở cuối nghĩa là thêm vào cuối list: `/spec/template/spec/containers/0/args/-`. List phải có sẵn. Nếu không, bước build báo lỗi `doc is missing path`. Khi đó hãy dùng path `/spec/template/spec/containers/0/args` và đặt cả list vào `value`.
+- Dấu `/` nằm trong tên key được viết thành `~1`. Annotation `example.com/team` có path là `/metadata/annotations/example.com~1team`.
+
+Patch sau xóa các port của container đầu tiên và thêm annotation đó:
+
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/containers/0/ports
+      - op: add
+        path: /metadata/annotations/example.com~1team
+        value: shop
+```
+
+### Bỏ một object của base
+
+Overlay cũng bỏ được một object đến từ base. Hãy viết một strategic merge patch có `$patch: delete`:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: web
+      $patch: delete
+```
+
+Bây giờ output của bước build không còn Service. Nhưng nếu Service đã chạy trong cluster, nó vẫn ở đó, vì `kubectl apply -k` chỉ tạo và cập nhật object. Hãy tự xóa nó, ví dụ bằng `kubectl -n prod delete service prod-web`. Bạn cũng phải làm vậy khi bỏ một file khỏi `resources`.
+
 ## Component, replacement và Helm chart
 
 - **Component.** Component là một kustomization có `apiVersion: kustomize.config.k8s.io/v1alpha1` và `kind: Component`. Nó chứa một tính năng tùy chọn, ví dụ các patch và generator cho một database bên ngoài. Overlay đưa nó vào bằng field `components`.
@@ -229,7 +268,7 @@ kubectl delete namespace prod
 `kubectl diff -k` so sánh kết quả build với các object đang chạy và không thay đổi gì.
 
 <Callout type="exam">
-Hãy render bằng `kubectl kustomize <dir>` và đọc output trước khi chạy `kubectl apply -k <dir>`. Dùng `-k` với thư mục: `kubectl apply -f kustomization.yaml` sẽ lỗi, vì `Kustomization` không phải là một kind trong API của cluster. Nếu task cho sẵn base thì đừng sửa nó. Hãy đặt mọi thay đổi trong overlay.
+Hãy render bằng `kubectl kustomize <dir>` và đọc output trước khi chạy `kubectl apply -k <dir>`. Dùng `-k` với thư mục: `kubectl apply -f kustomization.yaml` sẽ lỗi, vì `Kustomization` không phải là một kind trong API của cluster. Đặt thay đổi của một môi trường trong overlay của nó. Chỉ sửa base khi task muốn thay đổi ở mọi môi trường. Nếu task bỏ một object, hãy xóa cả object đó trong cluster.
 </Callout>
 
 ## Cài một component của cluster
@@ -276,11 +315,18 @@ Hai tool này dùng chung với nhau được. Một cách làm phổ biến là
 
 <Lab title="Viết overlay cho staging">
 
-Thư mục `~/app/base` chứa base của bài này. Đừng sửa nó. Hãy tạo overlay `~/app/overlays/staging` rồi apply. Kết quả cần đạt:
+Tạo thư mục `~/app/base` và lưu vào đó ba file của phần "Tạo base". Sau đó đừng sửa chúng nữa.
+
+**Phần 1.** Tạo overlay `~/app/overlays/staging` rồi apply. Kết quả cần đạt:
 
 - Mọi object nằm trong namespace `staging`.
 - Deployment `web` có 3 replica và chạy image `nginx:1.29`.
 - Một ConfigMap `web-config` được sinh ra, chứa `LOG_LEVEL=debug`, và container `nginx` nhận mọi key của nó dưới dạng environment variable.
+
+**Phần 2.** Thay đổi overlay đã được apply:
+
+- Staging không cần Service `web` nữa. Service này không còn trong output của overlay và cũng không còn trong cluster.
+- Deployment có annotation `example.com/team` với giá trị `shop`.
 
 <Solution>
 
@@ -346,6 +392,39 @@ kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
 debug
 ```
 
+Với phần 2, hãy thêm vào danh sách `patches`. Patch mới đầu tiên bỏ Service, patch thứ hai thêm annotation:
+
+```yaml title="overlays/staging/kustomization.yaml (end)"
+patches:
+  - path: env-patch.yaml
+  - patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: web
+      $patch: delete
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      - op: add
+        path: /metadata/annotations/example.com~1team
+        value: shop
+```
+
+```bash
+kubectl kustomize .
+kubectl apply -k .
+kubectl -n staging get deployment,service
+kubectl -n staging get deployment web -o jsonpath='{.metadata.annotations.example\.com/team}{"\n"}'
+```
+
+Annotation đã có, nhưng Service vẫn chạy. Hãy xóa nó:
+
+```bash
+kubectl -n staging delete service web
+```
+
 Dọn dẹp:
 
 ```bash
@@ -362,5 +441,6 @@ kubectl delete namespace staging
 - Kustomization là một thư mục có file `kustomization.yaml`. Overlay trỏ về một base và thêm các thay đổi. File nguồn được giữ nguyên.
 - `kubectl kustomize <dir>` render, `kubectl apply -k <dir>` render rồi apply, còn `diff`, `get` và `delete` cũng nhận `-k`.
 - `namespace`, `namePrefix`, `labels`, `images` và `replicas` dùng cho các thay đổi thường gặp. `patches` dùng cho phần còn lại, dưới dạng strategic merge patch hoặc JSON 6902 patch.
+- `kubectl apply -k` không bao giờ xóa object. Sau khi bỏ một object khỏi kustomization, hãy tự xóa nó trong cluster.
 - Generator thêm hash của nội dung vào tên ConfigMap hoặc Secret, nên dữ liệu thay đổi sẽ kích hoạt một rollout.
 - Hãy dùng `labels` và `patches`, đừng dùng các field đã deprecated là `commonLabels`, `patchesStrategicMerge` và `patchesJson6902`.
