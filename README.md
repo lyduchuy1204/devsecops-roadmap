@@ -95,7 +95,7 @@ The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CK
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) 22 or later
+- [Node.js](https://nodejs.org/) 22.18 or later
 - npm, which comes with Node.js
 
 ### Installation
@@ -119,8 +119,10 @@ Open <http://localhost:3000>.
 | `npm run lint` | Check the code with ESLint |
 | `npm run typecheck` | Check TypeScript types |
 | `npm run format` | Format the code with Prettier |
+| `npm test` | Run the tests |
 | `npm run validate` | Check lessons: structure, writing rules, quiz format, MDX syntax, language parity |
 | `npm run validate:strict` | Same checks, and fail on broken links between lessons and exam files |
+| `npm run validate:manifests` | Check YAML manifests in lessons against the Kubernetes API |
 | `npm run diagrams:preview` | Draw diagrams of a lesson folder into an HTML page |
 | `npm run images:fetch` | Download the official diagrams listed in `official-images.json` |
 

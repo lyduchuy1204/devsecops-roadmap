@@ -220,7 +220,8 @@ Commands and manifests that solve the task, and how to check the result.
 </Lab>
 ```
 
-Every lesson about a resource or a tool needs at least one lab.
+- `title` is required and stands on the same line as `<Lab`. It appears in the table of contents, so two labs in one lesson need different titles.
+- Every lesson about a resource or a tool needs at least one lab.
 
 ### Code blocks
 
@@ -234,6 +235,7 @@ kind: Deployment
 - Always set the language: `bash`, `yaml`, `json`, `text`, `dockerfile`, `ini`, `toml`, `go`.
 - `title="..."` shows a file name above the block.
 - `{5-6}` highlights lines.
+- Curly braces in normal text need code marks: `` `{name}` ``. The validator rejects JavaScript expressions in lessons.
 
 ### Links
 
@@ -261,8 +263,9 @@ Adapt the structure for setup guides (use `Steps`) and troubleshooting lessons (
 ## Check your change
 
 ```bash
-npm run validate        # structure, quiz format, MDX syntax, en/vi parity
-npm run build           # full site build
+npm run validate             # structure, quiz format, MDX syntax, en/vi parity, diagrams
+npm run validate:manifests   # YAML manifests against the Kubernetes API
+npm run build                # full site build
 ```
 
 To check one module or lesson only:
@@ -270,6 +273,11 @@ To check one module or lesson only:
 ```bash
 node scripts/validate-content.mjs content/kubernetes/modules/03-workloads
 ```
+
+The manifest check has two exceptions:
+
+- A manifest with an API version that Kubernetes removed is only allowed when the title of the code block contains `legacy`, for example `title="legacy.yaml"`.
+- A Kustomize patch does not need all required fields. The check finds patches by their file name in `patches` of a Kustomization in the same lesson.
 
 Run `npm run dev` and open the lesson to check the result in both languages and both themes.
 

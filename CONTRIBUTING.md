@@ -41,7 +41,9 @@ Thank you for helping. This project is a shared knowledge base, and every page c
 
    ```bash
    npm run validate
+   npm run validate:manifests
    npm run lint
+   npm test
    npm run build
    ```
 
