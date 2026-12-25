@@ -45,7 +45,7 @@ Bài này dựng topology stacked.
 
 ## Quorum của etcd
 
-etcd dùng giao thức Raft. Một thao tác ghi chỉ thành công khi đa số member (quorum) đồng ý. Nếu cluster mất quorum, etcd ngừng nhận thao tác ghi, và API server không thay đổi được object nào.
+etcd dùng giao thức Raft. Một thao tác ghi chỉ thành công khi đa số member (quorum) đồng ý. Nếu cluster mất quorum, etcd ngừng nhận thao tác ghi. Thao tác đọc thông thường cũng thất bại, vì nó cũng cần đa số member. Khi đó API server không làm việc được nữa.
 
 | Số etcd member | Đa số | Số member được phép hỏng |
 | --- | --- | --- |
@@ -123,7 +123,15 @@ backend apiserverbackend
     server cp3 10.0.0.13:6443 check verify none
 ```
 
-Trên `lb`, cài HAProxy từ package của bản phân phối, copy file này vào rồi chạy `sudo systemctl enable --now haproxy`. Sau đó sửa `/etc/hosts` trên mọi máy để `k8s-api` trỏ tới load balancer:
+Trên `lb`, cài HAProxy từ package của bản phân phối và copy file này vào. Trên hệ thống họ RHEL, SELinux không cho HAProxy dùng port 6443, vì vậy hãy chạy `sudo setsebool -P haproxy_connect_any 1` trước. Sau đó kiểm tra file và restart service. Chỉ `enable --now` là không đủ, vì Debian và Ubuntu đã start HAProxy với file mặc định ngay trong lúc cài đặt:
+
+```bash
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+sudo systemctl enable haproxy
+sudo systemctl restart haproxy
+```
+
+Tiếp theo, sửa `/etc/hosts` trên mọi máy để `k8s-api` trỏ tới load balancer:
 
 ```text title="/etc/hosts"
 10.0.0.10 k8s-api
@@ -144,6 +152,8 @@ Khi chưa có API server nào chạy, HAProxy chấp nhận kết nối rồi đ
 
 ## Dựng một cluster HA mới
 
+Làm theo các bước này khi bạn chưa có cluster nào. Nếu cluster ở bài trước đang chạy, hãy dùng phần tiếp theo, "Chuyển một cluster có sẵn sang HA".
+
 <Steps>
 
 ### Khởi tạo control plane node đầu tiên và upload certificate
@@ -153,6 +163,7 @@ Trên `cp1`:
 ```bash
 sudo kubeadm init \
   --control-plane-endpoint=k8s-api:6443 \
+  --apiserver-advertise-address=10.0.0.11 \
   --upload-certs \
   --pod-network-cidr=192.168.0.0/16 \
   --kubernetes-version=v1.38.0
@@ -161,11 +172,15 @@ sudo kubeadm init \
 `--upload-certs` mã hóa các certificate mà mọi control plane node dùng chung (cluster CA, etcd CA, front-proxy CA và cặp key của service account) rồi lưu vào Secret `kubeadm-certs` trong `kube-system`. Output in ra một certificate key và hai lệnh join:
 
 ```text
-You can now join any number of control-plane node by running the following command on each as a root:
-    kubeadm join k8s-api:6443 --token <token> --discovery-token-ca-cert-hash sha256:<hash> --control-plane --certificate-key <key>
+You can now join any number of control-plane nodes running the following command on each as root:
+
+  kubeadm join k8s-api:6443 --token <token> \
+        --discovery-token-ca-cert-hash sha256:<hash> \
+        --control-plane --certificate-key <key>
 
 Please note that the certificate-key gives access to cluster sensitive data, keep it secret!
-As a safeguard, uploaded-certs will be deleted in two hours; If necessary, you can use kubeadm init phase upload-certs to reload certs afterward.
+As a safeguard, uploaded-certs will be deleted in two hours; If necessary, you can use
+"kubeadm init phase upload-certs --upload-certs" to reload certs afterward.
 ```
 
 Nếu dùng file cấu hình, hãy đặt key vào field `certificateKey` của `InitConfiguration` và `JoinConfiguration`. Hai flag `--config` và `--certificate-key` không dùng chung được.
@@ -200,7 +215,16 @@ kubectl get nodes
 
 ## Chuyển một cluster có sẵn sang HA
 
-Cluster ở bài trước được tạo với `--control-plane-endpoint=k8s-api:6443`, nên bạn có thể mở rộng nó. Trước tiên hãy dựng load balancer với `cp1` làm backend và trỏ `k8s-api` tới `10.0.0.10` trên mọi máy. Sau đó, trên `cp1`, upload certificate và in lệnh join cho control plane:
+Cluster ở bài trước được tạo với `--control-plane-endpoint=k8s-api:6443`, nên bạn có thể mở rộng nó. Trước tiên hãy dựng load balancer với `cp1` làm backend và trỏ `k8s-api` tới `10.0.0.10` trên mọi máy.
+
+Sau đó hãy restart kube-proxy. Các Pod của nó dùng network của host, và kubelet chỉ copy `/etc/hosts` vào những Pod như vậy lúc container khởi động. Nếu không restart, mọi kube-proxy vẫn giữ địa chỉ cũ của `k8s-api` và mất kết nối tới API server khi `cp1` hỏng:
+
+```bash
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+```
+
+Trên `cp1`, upload certificate và in lệnh join cho control plane:
 
 ```bash
 sudo kubeadm init phase upload-certs --upload-certs
@@ -257,7 +281,9 @@ Giả sử `cp2` mất điện:
 - Nếu `cp2` đang giữ Lease của scheduler hoặc controller manager, Lease đó hết hạn và một instance trên node khác tiếp quản.
 - `cp2` chuyển sang `NotReady`, và các Pod của nó (không tính static Pod) bị evict sang node khác sau thời gian toleration mặc định là năm phút.
 
-Nếu control plane node thứ hai hỏng, etcd mất quorum. API server không ghi được, nên cluster không thay đổi được cho tới khi một member hoạt động trở lại. Các container đang chạy trên worker vẫn tiếp tục chạy. Để gỡ hẳn một control plane node hỏng, hãy chạy `kubeadm reset` trên node đó nếu nó còn khởi động được, lệnh này cũng gỡ etcd member của nó. Nếu không, hãy gỡ member bằng `etcdctl member remove <id>` và xóa Node object, rồi join một node thay thế.
+Nếu control plane node thứ hai hỏng, etcd mất quorum. API server cuối cùng không đọc và không ghi được vào etcd, health check của nó thất bại, và HAProxy không còn backend nào healthy. `kubectl` không hoạt động cho tới khi một member chạy trở lại. Các container đang chạy trên worker vẫn tiếp tục chạy.
+
+Để gỡ hẳn một control plane node hỏng, hãy chạy `kubeadm reset` trên node đó nếu nó còn khởi động được, lệnh này cũng gỡ etcd member của nó. Nếu không, hãy gỡ member bằng `etcdctl member remove <id>`. Trong cả hai trường hợp, hãy xóa Node object bằng `kubectl delete node` rồi join một node thay thế.
 
 <Callout type="exam">
 Với kỳ thi CKA, hãy thuộc các lệnh HA: `kubeadm init --control-plane-endpoint ... --upload-certs`, `kubeadm join ... --control-plane --certificate-key ...`, và `kubeadm init phase upload-certs --upload-certs` khi key đã hết hạn. Hãy nhớ ba etcd member chịu được một member hỏng, còn năm member chịu được hai.
@@ -278,15 +304,20 @@ Hãy làm cho control plane có tính sẵn sàng cao:
 
 <Solution>
 
-Trên mọi máy, sửa dòng `k8s-api` trong `/etc/hosts`, rồi kiểm tra load balancer:
+Trên mọi máy, sửa dòng `k8s-api` trong `/etc/hosts`:
 
 ```bash
 sudo sed -i 's/^10\.0\.0\.11 k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
 getent hosts k8s-api
-kubectl get nodes
 ```
 
-Certificate của API server có chứa tên `k8s-api`, nên client vẫn tin tưởng nó khi tên này trỏ tới load balancer.
+Certificate của API server có chứa tên `k8s-api`, nên client vẫn tin tưởng nó khi tên này trỏ tới load balancer. Trên `cp1`, hãy kiểm tra đường đi qua load balancer, rồi restart kube-proxy để nó cũng dùng địa chỉ mới:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+```
 
 Trên `cp1`, upload certificate và tạo lệnh join cho control plane:
 

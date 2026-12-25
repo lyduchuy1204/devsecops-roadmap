@@ -205,8 +205,8 @@ kubectl -n kube-system rollout restart deployment coredns
 kubectl -n kube-system rollout status deployment coredns
 ```
 
-<Callout type="warning" title="Corefile hỏng làm mọi việc phân giải tên ngừng lại">
-CoreDNS không start được khi Corefile có lỗi cú pháp. Lúc đó không Pod nào trong cluster phân giải được tên. Hãy lưu một bản sao trước khi sửa: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. Sau `kubeadm upgrade apply`, hãy kiểm tra xem những thay đổi của bạn với CoreDNS có còn hay không.
+<Callout type="warning" title="Corefile hỏng có thể làm mọi việc phân giải tên ngừng lại">
+Khi Corefile có lỗi cú pháp, các CoreDNS Pod đang chạy giữ cấu hình cũ và ghi lỗi vào log. CoreDNS Pod mới hoặc vừa restart thì không start được. Khi không còn CoreDNS Pod nào chạy, không Pod nào trong cluster phân giải được tên. Hãy đọc log sau mỗi lần thay đổi, và lưu một bản sao trước khi sửa: `kubectl -n kube-system get configmap coredns -o yaml > coredns-backup.yaml`. Sau `kubeadm upgrade apply`, hãy kiểm tra xem những thay đổi của bạn với CoreDNS có còn hay không.
 </Callout>
 
 ## Kiểm tra DNS từ một Pod
@@ -215,6 +215,7 @@ Tạo một Pod thử nghiệm và tra một tên. Các ví dụ DNS chính th�
 
 ```bash
 kubectl run dnstest --image=busybox:1.28 --restart=Never --command -- sleep 3600
+kubectl wait --for=condition=Ready pod/dnstest --timeout=120s
 kubectl exec dnstest -- nslookup kubernetes.default
 kubectl exec dnstest -- cat /etc/resolv.conf
 ```
@@ -231,6 +232,7 @@ Nếu cần `dig`, hãy dùng Pod `dnsutils` trong tài liệu Kubernetes. `dig`
 
 ```bash
 kubectl apply -f https://k8s.io/examples/admin/dns/dnsutils.yaml
+kubectl wait --for=condition=Ready pod/dnsutils --timeout=120s
 kubectl exec dnsutils -- dig +short web.demo.svc.cluster.local
 kubectl exec dnsutils -- dig +short SRV _http._tcp.web.demo.svc.cluster.local
 kubectl exec dnsutils -- dig +search +short web.demo
@@ -279,15 +281,17 @@ kubectl create namespace team-b
 kubectl create deployment api -n team-a --image=nginx:1.29 --port=80
 kubectl expose deployment api -n team-a --port=80
 kubectl run client -n team-b --image=busybox:1.28 --restart=Never --command -- sleep 3600
+kubectl wait -n team-b --for=condition=Ready pod/client --timeout=120s
 ```
 
 **Phần 1.** Từ Pod `client`, tra các tên `api`, `api.team-a` và `api.team-a.svc.cluster.local`. Giải thích lần tra nào thành công. Ghi output của lần tra cuối vào `/tmp/api-dns.txt`.
 
-**Phần 2.** Chạy hai lệnh dưới đây. Chúng đưa một lỗi vào cấu hình của CoreDNS. Sau đó tìm hiểu vì sao `client` không phân giải được `api.team-a`, rồi sửa lỗi.
+**Phần 2.** Chạy các lệnh dưới đây. Chúng đưa một lỗi vào cấu hình của CoreDNS. Sau đó tìm hiểu vì sao `client` không phân giải được `api.team-a`, rồi sửa lỗi.
 
 ```bash
 kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl replace -f -
 kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
 ```
 
 <Solution>
@@ -317,7 +321,7 @@ kubectl exec -n team-b client -- nslookup api.team-a.svc.cluster.local > /tmp/ap
 cat /tmp/api-dns.txt
 ```
 
-**Phần 2.** Sau hai lệnh trên, lần tra thất bại. Làm theo checklist:
+**Phần 2.** Sau các lệnh trên, lần tra thất bại. Làm theo checklist:
 
 ```bash
 kubectl exec -n team-b client -- nslookup api.team-a
@@ -352,6 +356,7 @@ Dọn dẹp:
 
 ```bash
 kubectl delete namespace team-a team-b
+kubectl delete pod dnstest dnsutils --ignore-not-found
 ```
 
 </Solution>

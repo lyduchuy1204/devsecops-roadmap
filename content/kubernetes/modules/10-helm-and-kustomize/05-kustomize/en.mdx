@@ -154,10 +154,10 @@ spec:
 | Field | Effect |
 | --- | --- |
 | `resources` | Files, directories with a kustomization, or URLs to include. |
-| `namespace` | Sets the namespace of every object. It does not create the Namespace. |
+| `namespace` | Sets the namespace of every namespaced object. It does not create the Namespace. |
 | `namePrefix`, `nameSuffix` | Adds text to every name and updates the references between objects. |
 | `labels` | Adds labels to every object. |
-| `commonAnnotations` | Adds annotations to every object. |
+| `commonAnnotations` | Adds annotations to every object and to the Pod template of every workload. A change starts a rollout. |
 | `images` | Changes the image name (`newName`), the tag (`newTag`), or the digest (`digest`) of images that match `name`. |
 | `replicas` | Sets the replica count of the workload with this name. |
 | `configMapGenerator`, `secretGenerator` | Creates ConfigMaps and Secrets from literals, files, or env files. |
@@ -171,7 +171,7 @@ Details that matter:
 - `replicas` works for Deployments, StatefulSets, ReplicaSets, and ReplicationControllers. Use a patch for other kinds.
 
 <Callout type="warning" title="Old field names">
-Older kustomizations use `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars`, and `bases`. These fields are deprecated: use `labels`, `patches`, `replacements`, and `resources`. They still work in `kustomize.config.k8s.io/v1beta1` files, and `kustomize edit fix` converts them. Take care with `commonLabels`: it always adds the labels to selectors, and the selector of a Deployment cannot change after creation.
+Older kustomizations use `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars`, and `bases`. These fields are deprecated: use `labels`, `patches`, `replacements`, and `resources`. They still work in `kustomize.config.k8s.io/v1beta1` files, and `kustomize edit fix` converts them (`vars` only with the flag `--vars`). Take care with `commonLabels`: it always adds the labels to selectors, and the selector of a Deployment cannot change after creation.
 </Callout>
 
 ## Generate ConfigMaps and Secrets
@@ -195,7 +195,7 @@ secretGenerator:
       - secret.env
 ```
 
-`literals` takes `KEY=value` pairs, `files` stores a whole file under one key, and `envs` reads `KEY=value` lines from a file and makes one key for each line. Here `secret.env` is a local file that you keep out of Git.
+`literals` takes `KEY=value` pairs, `files` stores a whole file under one key, and `envs` reads `KEY=value` lines from a file and makes one key for each line. Here `secret.env` is a local file that you keep out of Git. Create it before you build the overlay, with a line such as `API_TOKEN=change-me`.
 
 Kustomize adds a hash of the content to the name: `dev-web-config-<hash>`. This has two effects:
 
@@ -236,6 +236,7 @@ kubectl diff -k overlays/prod
 kubectl apply -k overlays/prod
 kubectl get -k overlays/prod
 kubectl delete -k overlays/prod
+kubectl delete namespace prod
 ```
 
 `kubectl diff -k` compares the build with the live objects and changes nothing.
@@ -243,6 +244,33 @@ kubectl delete -k overlays/prod
 <Callout type="exam">
 Render with `kubectl kustomize <dir>` and read the output before you run `kubectl apply -k <dir>`. Use `-k` with the directory: `kubectl apply -f kustomization.yaml` fails, because `Kustomization` is not a kind in the cluster API. If a task gives you a base, do not edit it. Put every change in the overlay.
 </Callout>
+
+## Install a cluster component
+
+`resources` also accepts the URL of a manifest, so Kustomize can install a published component together with your changes. This kustomization installs Metrics Server and adds a flag that lab clusters need:
+
+```yaml title="metrics-server/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.2/components.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: metrics-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --kubelet-insecure-tls
+```
+
+```bash
+kubectl kustomize metrics-server
+kubectl apply -k metrics-server
+kubectl -n kube-system rollout status deployment/metrics-server
+```
+
+Pin the version in the URL, so every build gives the same result. If Metrics Server already runs from Helm or from another manifest, only render this kustomization and do not apply it. `--kubelet-insecure-tls` is for lab clusters only. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) explains why.
 
 ## Kustomize or Helm
 
@@ -329,6 +357,13 @@ kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
 
 ```text
 debug
+```
+
+Clean up:
+
+```bash
+kubectl delete -k .
+kubectl delete namespace staging
 ```
 
 </Solution>

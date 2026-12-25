@@ -5,6 +5,8 @@ description: Upgrade a kubeadm cluster from v1.37 to v1.38 in the supported orde
 
 The Kubernetes project maintains only the three most recent minor releases, and each release gets about one year of patches. A cluster that is not upgraded soon runs a version without security fixes. This lesson upgrades the kubeadm cluster of this course (`cp1`, `worker1`, `worker2`) from v1.37.4 to v1.38.0.
 
+The previous lessons install v1.38.0 directly, so that cluster has nothing to upgrade. To practice, build the same cluster with v1.37 first. New virtual machines are the easiest way. Use `v1.37` instead of `v1.38` in the package repository when you [prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes), and set `kubernetesVersion: v1.37.4` in the `kubeadm-config.yaml` of the [next lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+
 ## Versions and the skew policy
 
 A Kubernetes version has the form `x.y.z`: major, minor, patch.
@@ -57,10 +59,11 @@ The new kubeadm binary comes first, because it knows how to configure the new ve
 - Read the [release notes](https://git.k8s.io/kubernetes/CHANGELOG) of the new version. Look for removed APIs and changed defaults.
 - Check that every node is `Ready` with `kubectl get nodes`. `kubeadm upgrade` checks this too, together with the health of the control plane.
 - Save an etcd snapshot. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
-- `kubeadm upgrade` does not touch your workloads, but all containers restart after the upgrade, because the container spec hash changes.
+- Check the container runtime on every node with `kubectl get nodes -o wide`. containerd 1.x cannot report its cgroup driver to the kubelet. The kubelet v1.38 still has a fallback for this case, but the project plans to remove it in v1.39. Move to containerd 2.x in time.
+- `kubeadm upgrade` does not touch your workloads. Your Pods move to other nodes because you drain each node. The official upgrade page also says that all containers restart, because the hash of the container spec changes. This is not true for current versions: the kubelet calculates the hash only from the name and the image of a container, so a new kubelet version does not restart running containers.
 
 <Callout type="warning" title="cgroup v2 is required by default">
-In v1.38 the kubelet configuration option `failCgroupV1` is `true` by default, so the kubelet on Linux supports only cgroup v2. Run `stat -fc %T /sys/fs/cgroup/` on each node before the upgrade. The output must be `cgroup2fs`.
+Since v1.35 the kubelet configuration option `failCgroupV1` is `true` by default, so the kubelet does not start on a Linux node with cgroup v1. This matters when you come from an older release. Run `stat -fc %T /sys/fs/cgroup/` on each node before the upgrade. The output must be `cgroup2fs`.
 </Callout>
 
 ## Upgrade the first control plane node
@@ -280,6 +283,8 @@ Run this command on `cp1`, where `kubectl` has admin access:
 kubectl drain worker1 --ignore-daemonsets
 ```
 
+If the command stops with an error, the section "What drain does" below explains which flag you need.
+
 ### Upgrade the kubelet
 
 Back on `worker1`:
@@ -348,7 +353,7 @@ The drain blocks until the budget allows the eviction. A PDB with `minAvailable:
 ## When the upgrade fails
 
 - `kubeadm upgrade` is idempotent. If it stopped in the middle, for example after a reboot, run the same command again.
-- `sudo kubeadm upgrade apply --force` repairs a bad state without a change of version.
+- `sudo kubeadm upgrade apply v1.38.0 --force` repairs a bad state without a change of version. Give the version that the cluster already runs. Without a version, the command stops with an error.
 - kubeadm writes backups to `/etc/kubernetes/tmp`: the folder `kubeadm-backup-etcd-...` holds the etcd data of this node, and `kubeadm-backup-manifests-...` holds the old static Pod manifests. If the automatic rollback fails, copy them back to `/var/lib/etcd` and `/etc/kubernetes/manifests`. Delete the folders yourself after a good upgrade.
 - If the kubelet does not start after the upgrade, read `systemctl status kubelet` and `journalctl -xeu kubelet`.
 
@@ -367,11 +372,12 @@ Do not upgrade the worker nodes.
 
 <Solution>
 
-Connect to the node and become root:
+Connect to the node, become root, and give `kubectl` the admin kubeconfig. The root user has no `~/.kube/config`:
 
 ```bash
 ssh cp1
 sudo -i
+export KUBECONFIG=/etc/kubernetes/admin.conf
 ```
 
 Switch the repository and upgrade kubeadm:
@@ -412,7 +418,7 @@ kubectl get nodes
 kubectl -n kube-system get pods -o wide
 ```
 
-`cp1` shows `Ready` and `v1.38.0`, without `SchedulingDisabled`. The workers still show `v1.37.4`, which the skew policy allows. If `kubectl` as root has no configuration, run `export KUBECONFIG=/etc/kubernetes/admin.conf` first.
+`cp1` shows `Ready` and `v1.38.0`, without `SchedulingDisabled`. The workers still show `v1.37.4`, which the skew policy allows.
 
 </Solution>
 

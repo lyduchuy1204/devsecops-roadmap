@@ -66,10 +66,10 @@ sudo grep admission-plugins /etc/kubernetes/manifests/kube-apiserver.yaml
 kubectl -n kube-system exec kube-apiserver-cp1 -- kube-apiserver -h | grep enable-admission-plugins
 ```
 
-Khi bạn lưu thay đổi trong manifest, kubelet dừng Pod `kube-apiserver` cũ và start một Pod mới. Trong khoảng thời gian ngắn đó, `kubectl` không phản hồi.
+Khi bạn lưu thay đổi trong manifest, kubelet dừng Pod `kube-apiserver` cũ và start một Pod mới. Trong khoảng thời gian ngắn đó, `kubectl` không phản hồi. Nếu cluster có nhiều control plane node, hãy sửa giống nhau trên từng node.
 
 <Callout type="exam">
-Trước khi sửa `kube-apiserver.yaml`, hãy copy file ra một thư mục nằm ngoài `/etc/kubernetes/manifests`, ví dụ `/root`. Bản copy đặt trong thư mục manifests sẽ bị chạy thành một static Pod thứ hai. Nếu sau một đến hai phút API server chưa chạy lại, hãy kiểm tra container bằng `sudo crictl ps -a | grep kube-apiserver` và đọc log bằng `sudo crictl logs`. Gõ sai tên plugin làm API server dừng ngay lúc khởi động.
+Trước khi sửa `kube-apiserver.yaml`, hãy copy file ra một thư mục nằm ngoài `/etc/kubernetes/manifests`, ví dụ `/root`. Kubelet đọc mọi file trong thư mục manifests, kể cả file có đuôi `.bak`, nên bản copy đặt ở đó có thể được chạy thay cho file bạn vừa sửa. Nếu sau một đến hai phút API server chưa chạy lại, hãy kiểm tra container bằng `sudo crictl ps -a | grep kube-apiserver` và đọc log bằng `sudo crictl logs`. Gõ sai tên plugin làm API server dừng ngay lúc khởi động.
 </Callout>
 
 ## Dynamic admission control
@@ -145,12 +145,13 @@ spec:
 - `validationActions` trong binding: `Deny` từ chối request, `Warn` trả một cảnh báo về client, `Audit` ghi vi phạm vào audit event.
 - `matchResources` giới hạn binding trong các namespace có label `environment=test`.
 
-Apply file rồi thử tạo một Deployment có sáu replica trong namespace đã gắn label:
+Apply file rồi thử tạo một Deployment có sáu replica trong namespace đã gắn label. API server cần vài giây để nạp policy mới:
 
 ```bash
-kubectl apply -f replica-limit.yaml
 kubectl create namespace demo
 kubectl label namespace demo environment=test
+kubectl apply -f replica-limit.yaml
+sleep 5
 kubectl -n demo create deployment web --image=nginx:1.27 --replicas=6
 ```
 
@@ -235,6 +236,13 @@ Thông báo liệt kê đầy đủ các field cần sửa. Tất cả đều l�
 `enforce` chỉ kiểm tra Pod object. Một Deployment có Pod template sai vẫn được tạo mà không báo lỗi, nhưng ReplicaSet của nó không tạo được Pod. Thông báo `Forbidden` nằm trong kết quả của `kubectl describe replicaset` và trong event của namespace. Mode `warn` và `audit` kiểm tra cả workload object, nên `warn` cho thấy vấn đề ngay lúc bạn tạo Deployment.
 </Callout>
 
+Hãy xóa các object ví dụ. Nếu giữ lại, policy và level `restricted` sẽ từ chối cả object của các bài sau:
+
+```bash
+kubectl delete -f replica-limit.yaml
+kubectl delete namespace demo
+```
+
 ## Thực hành
 
 <Lab title="Áp dụng Pod Security Standards và bật một admission plugin">
@@ -315,15 +323,23 @@ Thêm plugin vào flag đã có:
     - --enable-admission-plugins=NodeRestriction,AlwaysPullImages
 ```
 
-Chờ tới khi API server phản hồi trở lại rồi kiểm tra:
+Chờ tới khi API server mới phản hồi rồi kiểm tra. Vòng lặp kết thúc khi Pod đang chạy đã có flag mới. Nếu sau hai phút vòng lặp vẫn chưa kết thúc, hãy nhấn `Ctrl+C` và đọc log của container bằng `crictl`:
 
 ```bash
-kubectl get pods -n kube-system -l component=kube-apiserver
+until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev/null | grep -q AlwaysPullImages; do sleep 3; done
 kubectl run pull-test --image=busybox:1.36 --image-pull-policy=IfNotPresent -- sleep 3600
 kubectl get pod pull-test -o jsonpath='{.spec.containers[0].imagePullPolicy}'
 ```
 
 Lệnh cuối in ra `Always`. Mutating plugin đã sửa Pod trước khi Pod được lưu.
+
+Dọn dẹp. Lệnh cuối khôi phục các flag ban đầu, và API server restart thêm một lần nữa:
+
+```bash
+kubectl delete pod pull-test
+kubectl delete namespace team-a
+sudo cp /root/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
+```
 
 </Solution>
 

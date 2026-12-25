@@ -65,14 +65,20 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/re
 kubectl get crd | grep gateway.networking.k8s.io
 ```
 
-Then install an implementation. The [implementations page](https://gateway-api.sigs.k8s.io/implementations/) lists conformant ones, for example Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric, and Traefik, and many cloud providers offer their own. Follow the install guide of the one you pick. Many Helm charts install the CRDs themselves, so check this first and do not install two different versions. As one example, Envoy Gateway installs with a Helm chart from an OCI registry, and its chart includes the CRDs:
+Then install an implementation. The [implementations page](https://gateway-api.sigs.k8s.io/implementations/) lists conformant ones, for example Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric, and Traefik, and many cloud providers offer their own. Follow the install guide of the one you pick. Many Helm charts install the CRDs themselves. Use only one source for the CRDs: the command above or the chart.
+
+As one example, Envoy Gateway installs with a Helm chart from an OCI registry. The chart v1.10.1 includes the CRDs of Gateway API v1.6.1, so skip the `kubectl apply` command above when you use this chart:
 
 ```bash
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
 kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
 ```
 
-An implementation either creates a GatewayClass or documents the one you create. A GatewayClass only names the controller:
+<Callout type="warning" title="Do not mix CRD versions">
+`standard-install.yaml` also installs the ValidatingAdmissionPolicy `safe-upgrades.gateway.networking.k8s.io`. In v1.7.1, this policy rejects CRDs from releases before v1.7.0, so the `helm install` command above fails on a cluster that already has it. On a practice cluster, run `kubectl delete -f` with the URL of `standard-install.yaml` first. This also deletes all Gateway API objects in the cluster.
+</Callout>
+
+An implementation either creates a GatewayClass or documents the one you create. The Envoy Gateway chart does not create one, so you apply this manifest. A GatewayClass only names the controller:
 
 ```yaml title="gatewayclass.yaml"
 apiVersion: gateway.networking.k8s.io/v1
@@ -84,6 +90,7 @@ spec:
 ```
 
 ```bash
+kubectl apply -f gatewayclass.yaml
 kubectl get gatewayclass
 ```
 
@@ -185,7 +192,7 @@ How to read it:
 - Conditions inside one match are combined with AND: the first rule needs the path prefix `/api` and the header `x-version: 2`. Several entries in `matches` are combined with OR.
 - Path types are `PathPrefix`, `Exact`, and `RegularExpression` (implementation specific). A rule with no `matches` matches the prefix `/`, so the last rule is the catch-all rule.
 - Header matches use `Exact` unless you set `type: RegularExpression`.
-- When several rules match, the most specific one wins: an `Exact` path, then the longest prefix, then the most header matches. A request that matches no rule gets `404`.
+- When several rules match, the most specific one wins: an `Exact` path, then the longest prefix, then a method match, then the most header matches. If two routes are still equal, the older route wins. A request that matches no rule gets `404`.
 - `backendRefs` points to Services in the same namespace by default. Kind `Service` is the default.
 
 ### Traffic splitting
@@ -202,6 +209,7 @@ spec:
   parentRefs:
   - name: web-gw
     namespace: infra
+    sectionName: https
   hostnames:
   - "shop.example.com"
   rules:
@@ -267,7 +275,7 @@ spec:
       port: 80
 ```
 
-The first route answers every HTTP request for `shop.example.com` with a `301` to the HTTPS address. The second route sends `/old/page` to the backend as `/new/page`. Ingress needs controller annotations for both.
+The first route answers every HTTP request for `shop.example.com` with a `301` to the HTTPS address. It works because the route `web` above attaches only to the listener `https`. The second route sends `/old/page` to the backend as `/new/page`. Ingress needs controller annotations for both.
 
 ## Attach routes across namespaces
 

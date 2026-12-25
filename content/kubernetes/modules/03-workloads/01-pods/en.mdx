@@ -62,10 +62,13 @@ spec:
 
 ## Create and inspect a Pod
 
-Create the Pod from the file, or create the same Pod with one command:
+Create the Pod from the file, or create a similar Pod with one command. Use only one of the two, because both Pods have the name `web`:
 
 ```bash
+# From the file
 kubectl apply -f pod.yaml
+
+# Or without a file. This Pod has no resource requests and limits
 kubectl run web --image=nginx:1.30 --port=80 --labels=app=web
 ```
 
@@ -100,8 +103,7 @@ stateDiagram-v2
     Pending --> Running: Pod has a node and a container started
     Pending --> Failed: init container failed and restartPolicy is Never
     Running --> Succeeded: all containers exited with code 0
-    Running --> Failed: a container failed and is not restarted
-    Running --> Unknown: node does not answer
+    Running --> Failed: all containers ended, at least one with an error
     Succeeded --> [*]
     Failed --> [*]
 ```
@@ -112,7 +114,9 @@ stateDiagram-v2
 | `Running` | The Pod is on a node and all containers are created. At least one container runs, starts, or restarts. |
 | `Succeeded` | All containers ended with exit code 0 and will not restart. |
 | `Failed` | All containers ended, and at least one ended with an error. |
-| `Unknown` | The control plane cannot get the state of the Pod, usually because it lost contact with the node. |
+| `Unknown` | Deprecated. The value is still in the API, but Kubernetes does not set it any more. |
+
+When a node stops answering, the phase of its Pods does not change. It keeps its last value, usually `Running`, and the condition `Ready` becomes `False`. After about 5 minutes, `kubectl get pods` shows `Terminating`. The documentation still describes the phase `Unknown` for this case, but the source code of v1.38 does not set it.
 
 <Callout type="note" title="STATUS is not the phase">
 The `STATUS` column of `kubectl get pods` is made for people. It often shows a reason such as `ContainerCreating`, `ImagePullBackOff`, `CrashLoopBackOff`, `Completed`, or `Terminating`. These are not phases. A Pod in `CrashLoopBackOff` has the phase `Running`, and a Pod in `ImagePullBackOff` has the phase `Pending`.
@@ -178,7 +182,7 @@ If a container has a `preStop` hook, the kubelet runs it first. The time of the 
 
 ### The containers receive SIGTERM
 
-The container runtime sends the `TERM` signal to the main process of each container. The application should finish open requests and exit.
+The container runtime sends the `TERM` signal to the main process of each container. If the image sets another signal with `STOPSIGNAL`, the runtime sends that one. The application should finish open requests and exit.
 
 ### SIGKILL after the grace period
 
@@ -290,9 +294,10 @@ The image of a container is one of the few fields that you can change on a runni
 kubectl set image pod/web web=nginx:1.30 -n demo
 ```
 
-The kubelet pulls the new image at its next try. Check the result:
+The kubelet pulls the new image at its next try. Wait until the Pod is ready and check the result:
 
 ```bash
+kubectl wait --for=condition=Ready pod/web -n demo --timeout=120s
 kubectl get pod web -n demo
 kubectl exec web -n demo -- nginx -v
 ```
@@ -315,7 +320,7 @@ kubectl delete namespace demo
 ## Summary
 
 - A Pod is one or more containers that share one IP address, `localhost`, and volumes, and that run together on one node.
-- `status.phase` is `Pending`, `Running`, `Succeeded`, `Failed`, or `Unknown`. The `STATUS` column of `kubectl get pods` shows reasons such as `ImagePullBackOff` and `CrashLoopBackOff`.
+- `status.phase` is `Pending`, `Running`, `Succeeded`, or `Failed`. The `STATUS` column of `kubectl get pods` shows reasons such as `ImagePullBackOff` and `CrashLoopBackOff`.
 - The kubelet restarts containers according to `restartPolicy`, with a delay that grows up to 5 minutes.
 - Deletion is graceful: `preStop` hook, then `SIGTERM`, then `SIGKILL` after `terminationGracePeriodSeconds` (30 seconds by default).
 - Bare Pods are not replaced when they are lost. Use a controller such as a Deployment for real workloads.

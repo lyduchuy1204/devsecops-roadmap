@@ -65,14 +65,20 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/re
 kubectl get crd | grep gateway.networking.k8s.io
 ```
 
-Sau đó cài một implementation. Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê các implementation đạt conformance, ví dụ Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric và Traefik, ngoài ra nhiều cloud provider có implementation riêng. Hãy làm theo hướng dẫn cài đặt của implementation bạn chọn. Nhiều Helm chart tự cài CRD, vì vậy hãy kiểm tra điều này trước để không cài hai version khác nhau. Ví dụ, Envoy Gateway được cài bằng Helm chart từ một OCI registry, và chart này đã kèm CRD:
+Sau đó cài một implementation. Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê các implementation đạt conformance, ví dụ Cilium, Envoy Gateway, Istio, Kgateway, NGINX Gateway Fabric và Traefik, ngoài ra nhiều cloud provider có implementation riêng. Hãy làm theo hướng dẫn cài đặt của implementation bạn chọn. Nhiều Helm chart tự cài CRD. Hãy chỉ dùng một nguồn CRD: lệnh ở trên hoặc chart.
+
+Ví dụ, Envoy Gateway được cài bằng Helm chart từ một OCI registry. Chart v1.10.1 đã kèm CRD của Gateway API v1.6.1, vì vậy hãy bỏ qua lệnh `kubectl apply` ở trên khi bạn dùng chart này:
 
 ```bash
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
 kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
 ```
 
-Implementation hoặc tự tạo GatewayClass, hoặc hướng dẫn bạn tạo. GatewayClass chỉ khai báo tên controller:
+<Callout type="warning" title="Đừng trộn các version của CRD">
+File `standard-install.yaml` còn cài ValidatingAdmissionPolicy `safe-upgrades.gateway.networking.k8s.io`. Ở v1.7.1, policy này từ chối CRD của các bản phát hành trước v1.7.0, nên lệnh `helm install` ở trên sẽ thất bại trên cluster đã có policy. Trên cluster luyện tập, hãy chạy `kubectl delete -f` với URL của `standard-install.yaml` trước. Lệnh này cũng xóa mọi object Gateway API trong cluster.
+</Callout>
+
+Implementation hoặc tự tạo GatewayClass, hoặc hướng dẫn bạn tạo. Chart của Envoy Gateway không tạo GatewayClass, nên bạn cần apply manifest dưới đây. GatewayClass chỉ khai báo tên controller:
 
 ```yaml title="gatewayclass.yaml"
 apiVersion: gateway.networking.k8s.io/v1
@@ -84,6 +90,7 @@ spec:
 ```
 
 ```bash
+kubectl apply -f gatewayclass.yaml
 kubectl get gatewayclass
 ```
 
@@ -185,7 +192,7 @@ Cách đọc manifest này:
 - Các điều kiện trong cùng một match kết hợp theo AND: rule đầu tiên cần path có prefix `/api` và header `x-version: 2`. Nhiều phần tử trong `matches` kết hợp theo OR.
 - Các path type gồm `PathPrefix`, `Exact` và `RegularExpression` (tùy implementation). Rule không có `matches` sẽ khớp prefix `/`, vì vậy rule cuối cùng là rule hứng mọi request còn lại.
 - Header match dùng `Exact`, trừ khi bạn đặt `type: RegularExpression`.
-- Khi nhiều rule cùng khớp, rule cụ thể nhất thắng: path `Exact` trước, rồi tới prefix dài nhất, rồi tới rule có nhiều header match nhất. Request không khớp rule nào nhận `404`.
+- Khi nhiều rule cùng khớp, rule cụ thể nhất thắng: path `Exact` trước, rồi tới prefix dài nhất, rồi tới rule có method match, rồi tới rule có nhiều header match nhất. Nếu hai route vẫn ngang nhau, route được tạo trước thắng. Request không khớp rule nào nhận `404`.
 - Mặc định `backendRefs` trỏ tới Service trong cùng namespace. Kind mặc định là `Service`.
 
 ### Chia traffic
@@ -202,6 +209,7 @@ spec:
   parentRefs:
   - name: web-gw
     namespace: infra
+    sectionName: https
   hostnames:
   - "shop.example.com"
   rules:
@@ -267,7 +275,7 @@ spec:
       port: 80
 ```
 
-Route thứ nhất trả lời mọi HTTP request tới `shop.example.com` bằng mã `301` trỏ sang địa chỉ HTTPS. Route thứ hai gửi `/old/page` tới backend dưới dạng `/new/page`. Với Ingress, cả hai việc này đều cần annotation của controller.
+Route thứ nhất trả lời mọi HTTP request tới `shop.example.com` bằng mã `301` trỏ sang địa chỉ HTTPS. Cách này hoạt động vì route `web` ở trên chỉ gắn vào listener `https`. Route thứ hai gửi `/old/page` tới backend dưới dạng `/new/page`. Với Ingress, cả hai việc này đều cần annotation của controller.
 
 ## Gắn route giữa các namespace
 

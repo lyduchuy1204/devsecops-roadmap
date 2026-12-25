@@ -17,8 +17,8 @@ Kỳ thi Certified Kubernetes Application Developer (CKAD) kiểm tra xem bạn 
 | Ngôn ngữ của task | Tiếng Anh, tiếng Trung giản thể, tiếng Nhật |
 | Kết quả | Gửi qua email trong vòng 24 giờ |
 | Hiệu lực | 2 năm |
-| Thi lại | Được thi lại miễn phí một lần |
-| Simulator | Mỗi lần đăng ký thi có kèm hai session killer.sh. Mỗi session cho bạn 36 giờ truy cập. |
+| Thi lại | Được thi lại miễn phí một lần. Gói đăng ký chỉ có một lượt thi (`CKAD-SINGLE`) không được thi lại. |
+| Simulator | Mỗi lần đăng ký thi có kèm hai session killer.sh. Mỗi session cho bạn 36 giờ truy cập. Gói `CKAD-SINGLE` không có simulator. |
 | Điều kiện tiên quyết | Không có |
 
 <Callout type="note" title="Kiểm tra các trang chính thức">
@@ -33,7 +33,7 @@ Bạn làm bài trên một Linux desktop từ xa, có terminal và trình duy�
 
 - **Mỗi task một host.** Task nào cũng ghi rõ bạn phải làm việc trên host nào. Kết nối bằng `ssh <nodename>`. Làm xong task, gõ `exit` để quay về base host. Môi trường không hỗ trợ SSH lồng nhau, nên bạn phải quay về base host trước khi kết nối sang host tiếp theo.
 - **Quyền root.** Bạn dùng được `sudo -i`.
-- **Tool.** Các host của task có sẵn `kubectl` kèm alias `k` và Bash autocompletion, `yq`, `curl`, `wget` và `man`.
+- **Tool.** Các host của task có sẵn `kubectl` kèm alias `k` và Bash autocompletion, `yq`, `curl`, `wget` và `man`. Base host không có những tool này.
 - **Phím.** Ctrl+Alt+W thay cho Ctrl+W. Phím Insert bị vô hiệu hóa.
 - **Tài liệu.** Trong trình duyệt của desktop thi, bạn được mở `kubernetes.io/docs`, `kubernetes.io/blog`, `helm.sh/docs` và các link trong ô "Quick Reference" của task. Những trang khác không được phép.
 
@@ -202,7 +202,57 @@ Bạn có 120 phút cho 15 đến 20 task, tức trung bình 6 đến 8 phút ch
 
 <Lab title="Mười task ngắn trải đều năm domain">
 
-Bạn cần một cluster, `helm`, và `docker` hoặc `podman`. Tạo một namespace `demo` và một Deployment `web` trong `demo` dùng image `nginx:1.28` với container tên `nginx`. Bấm giờ 20 phút. Mỗi đáp án gồm một đến ba lệnh.
+Bạn cần một cluster, `helm`, và `docker` hoặc `podman`. Tạo trạng thái ban đầu mà các task này dùng:
+
+```yaml title="web-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-ingress
+  namespace: demo
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          role: frontend
+```
+
+```bash
+# Workload, Pod client và NetworkPolicy
+kubectl create namespace demo
+kubectl create deployment web -n demo --image=nginx:1.28 --port=80
+kubectl expose deployment web -n demo --port=80
+kubectl run client -n demo --image=busybox:1.36 -- sleep 86400
+kubectl apply -f web-ingress.yaml
+
+# Task 1: source của image và các thư mục mà user của bạn ghi được
+sudo mkdir -p /opt/app /opt/old /opt/kustomize/base /opt/kustomize/overlays/prod
+sudo chown -R "$USER" /opt/app /opt/old /opt/kustomize
+echo '<h1>web</h1>' > /opt/app/index.html
+printf 'FROM nginx:1.28-alpine\nCOPY index.html /usr/share/nginx/html/\n' > /opt/app/Dockerfile
+
+# Task 4: một release bị hỏng sau khi upgrade
+helm create shop-chart
+helm install shop ./shop-chart -n demo
+helm upgrade shop ./shop-chart -n demo --set image.tag=does-not-exist
+
+# Task 5: base và overlay
+kubectl create configmap stage --from-literal=STAGE=base --dry-run=client -o yaml > /opt/kustomize/base/configmap.yaml
+printf 'resources:\n- configmap.yaml\n' > /opt/kustomize/base/kustomization.yaml
+printf 'namespace: demo\nnamePrefix: prod-\nresources:\n- ../../base\n' > /opt/kustomize/overlays/prod/kustomization.yaml
+
+# Task 6: manifest dùng API version đã bị gỡ bỏ
+kubectl create cronjob cleanup -n demo --image=busybox:1.36 --schedule="0 3 * * *" --dry-run=client -o yaml -- date \
+  | sed 's#batch/v1#batch/v1beta1#' > /opt/old/cronjob.yaml
+```
+
+Container trong Deployment `web` có tên `nginx`. Bấm giờ 20 phút. Mỗi đáp án gồm một đến ba lệnh.
 
 1. Có một Dockerfile trong `/opt/app`. Build image `web:1.0` rồi lưu nó vào `/opt/app/web.tar`. Bài học: [Container Image](/learn/kubernetes/workloads/container-images).
 2. Tạo một CronJob `report` trong `demo`, chạy `date` bằng image `busybox:1.36` mỗi 5 phút. Sau đó start ngay một Job từ CronJob này. Bài học: [Job và CronJob](/learn/kubernetes/workloads/jobs-and-cronjobs).

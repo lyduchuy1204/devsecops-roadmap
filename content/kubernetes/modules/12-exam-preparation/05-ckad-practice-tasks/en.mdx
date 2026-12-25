@@ -37,7 +37,14 @@ flowchart LR
     ing --> w2
 ```
 
-See [Setup options](/learn/kubernetes/cluster-setup/setup-options) to build the cluster. Each task uses its own namespace. Create it when it does not exist.
+See [Setup options](/learn/kubernetes/cluster-setup/setup-options) to build the cluster. Each task uses its own namespace. Create it when it does not exist. If your Ingress controller has another class name, use the name that `kubectl get ingressclass` shows. In the real exam, the base host has no `kubectl`, and you solve every task on the host that it names.
+
+The tasks read and write files in `/opt`. On your lab machine, make this directory writable for your user first:
+
+```bash
+sudo mkdir -p /opt
+sudo chown "$USER" /opt
+```
 
 <Callout type="exam">
 Most CKAD tasks happen in a namespace other than `default`. Either add `-n <namespace>` to every command, or run `kubectl config set-context --current --namespace=<namespace>` at the start of the task. A correct object in the wrong namespace scores zero.
@@ -48,6 +55,13 @@ Most CKAD tasks happen in a namespace other than `default`. Either add `-n <name
 <Lab title="Task 1: Build an image and save it as a tar file">
 
 Namespace: none. The directory `/opt/app` contains a file `index.html`.
+
+Setup:
+
+```bash
+mkdir -p /opt/app
+echo '<h1>Hello</h1>' > /opt/app/index.html
+```
 
 - Write `/opt/app/Dockerfile`. The image is based on `nginx:1.28-alpine`, copies `index.html` to `/usr/share/nginx/html/index.html`, sets the environment variable `APP_VERSION=1.0`, and documents port 80.
 - Build the image with the name and tag `hello-web:1.0`. Use `docker` or `podman`, whichever is installed.
@@ -157,6 +171,7 @@ spec:
 ```bash
 kubectl create namespace web
 kubectl apply -f report-web.yaml
+kubectl -n web wait --for=condition=Ready pod/report-web --timeout=90s
 kubectl -n web get pod report-web
 ```
 
@@ -391,6 +406,7 @@ spec:
 kubectl kustomize /opt/kustomize/overlays/prod
 kubectl create namespace prod
 kubectl apply -k /opt/kustomize/overlays/prod
+kubectl -n prod rollout status deployment/api
 kubectl -n prod get deployment,service,configmap --show-labels
 kubectl -n prod exec deploy/api -- printenv LOG_LEVEL
 ```
@@ -475,7 +491,7 @@ kubectl -n obs get pods -l app=checkout -w
 
 The new Pods become `1/1 Ready` and the `RESTARTS` column stays at 0. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks) and [Debugging Pods](/learn/kubernetes/troubleshooting/debugging-pods).
 
-Setup for practice. Apply the manifest above with `path: /healthz` in the liveness probe and without the readiness probe.
+Setup for practice. Create the namespace `obs`, then apply the manifest above with `path: /healthz` in the liveness probe and without the readiness probe.
 
 </Solution>
 
@@ -483,7 +499,7 @@ Setup for practice. Apply the manifest above with `path: /healthz` in the livene
 
 <Lab title="Task 7: Fix a manifest that uses removed API versions">
 
-Namespace: `reports`. The file `/opt/legacy/report.yaml` was written for an old cluster:
+Namespace: `reports`. This manifest was written for an old cluster. Save it as `/opt/legacy/report.yaml`:
 
 ```yaml title="/opt/legacy/report.yaml"
 apiVersion: batch/v1beta1
@@ -645,7 +661,7 @@ kubectl -n config create secret generic db-cred --from-literal=username=app --fr
 kubectl -n config describe quota config-quota
 ```
 
-The quota limits `requests.cpu`, `requests.memory`, `limits.cpu`, and `limits.memory`. When a quota tracks a compute resource, the API server rejects every new Pod that does not set it. So the container needs requests and limits for CPU and memory:
+The quota limits `requests.cpu`, `requests.memory`, `limits.cpu`, and `limits.memory`. When a quota tracks a compute resource, the API server rejects every new Pod that does not set it, unless a LimitRange fills in a default. So the container needs requests and limits for CPU and memory:
 
 ```yaml title="settings-reader.yaml"
 apiVersion: v1
@@ -687,12 +703,13 @@ spec:
 
 ```bash
 kubectl apply -f settings-reader.yaml
+kubectl -n config wait --for=condition=Ready pod/settings-reader --timeout=90s
 kubectl -n config exec settings-reader -- env | grep -E 'MODE|PAGE_SIZE|DB_USER'
 kubectl -n config exec settings-reader -- ls -lL /etc/db
 kubectl -n config describe quota config-quota
 ```
 
-The variables show the three values, the files `username` and `password` have mode `-r--------`, and the quota shows the requests and limits of the Pod as used. See [Secrets](/learn/kubernetes/configuration/secrets) and [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+The variables show the three values, the files `username` and `password` have mode `-r--------`, and the quota shows the requests and limits of the Pod as used. A value in `--from-literal` stays in the shell history. Outside the exam, read real passwords from a file with `--from-file`. See [Secrets](/learn/kubernetes/configuration/secrets) and [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
 
 </Solution>
 
@@ -750,6 +767,7 @@ spec:
 
 ```bash
 kubectl apply -f auditor.yaml
+kubectl -n secure wait --for=condition=Ready pod/auditor --timeout=90s
 kubectl -n secure exec auditor -- id
 kubectl -n secure exec auditor -- touch /test-file
 kubectl -n secure exec auditor -- touch /tmp/test-file
@@ -805,6 +823,11 @@ spec:
                 default: 7
 ```
 
+```bash
+kubectl apply -f backup-crd.yaml
+kubectl wait --for=condition=Established crd/backups.demo.example.com
+```
+
 - Find the group, version, kind, and short name of the resource, and write the required fields of its `spec` to `/opt/backup-required.txt`, one per line.
 - Create the Backup `nightly-db` in the namespace `data` with the schedule `0 2 * * *`, the target `postgres`, and a retention of 14 days.
 
@@ -813,7 +836,6 @@ spec:
 Discover the resource through the API, as you would with a resource from an operator:
 
 ```bash
-kubectl apply -f backup-crd.yaml
 kubectl api-resources --api-group=demo.example.com
 kubectl explain backup.spec
 kubectl get crd backups.demo.example.com -o jsonpath='{.spec.versions[0].schema.openAPIV3Schema.properties.spec.required[*]}' \
@@ -891,7 +913,7 @@ ING=$(kubectl -n store get ingress catalog -o jsonpath='{.status.loadBalancer.in
 curl -s -H "Host: catalog.example.com" "http://$ING/" | head -n 5
 ```
 
-If `ADDRESS` stays empty, check that the IngressClass exists with `kubectl get ingressclass`. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+If the Ingress status has a host name and no IP, use `.hostname` in the JSONPath. If `ADDRESS` stays empty, check that the IngressClass exists with `kubectl get ingressclass`, and check the external IP of the controller Service. In a lab without a load balancer, send the request through `kubectl port-forward` to that Service. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
 
 Setup for practice:
 
@@ -908,6 +930,18 @@ kubectl -n store create service clusterip catalog --tcp=80:8080
 <Lab title="Task 12: NetworkPolicy for a backend">
 
 Namespace: `team-a`. Pods with the labels `app=frontend`, `app=backend` (port 80), and `app=db` (port 5432) run behind Services with the same names.
+
+Setup. A small HTTP server on port 5432 stands in for the database:
+
+```bash
+kubectl create namespace team-a
+for app in frontend backend; do
+  kubectl -n team-a create deployment "$app" --image=nginx:1.28 --port=80
+  kubectl -n team-a expose deployment "$app" --port=80
+done
+kubectl -n team-a create deployment db --image=busybox:1.36 --port=5432 -- httpd -f -p 5432
+kubectl -n team-a expose deployment db --port=5432
+```
 
 Create the NetworkPolicy `backend-policy` for the `app=backend` Pods:
 

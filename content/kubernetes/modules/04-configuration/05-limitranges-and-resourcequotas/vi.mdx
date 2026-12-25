@@ -79,6 +79,7 @@ spec:
 Apply rồi xem lại object. Không có lệnh `kubectl create limitrange`, nên lúc nào bạn cũng phải viết manifest.
 
 ```bash
+kubectl create namespace team-a
 kubectl apply -f limitrange.yaml
 kubectl describe limitrange container-limits -n team-a
 ```
@@ -97,7 +98,7 @@ API request vi phạm quy tắc sẽ thất bại với `403 Forbidden` kèm m�
 
 ### Những chi tiết hay gây lỗi
 
-- **Chỉ áp dụng cho object mới.** LimitRange được kiểm tra khi một Pod được tạo hoặc cập nhật, kể cả khi in-place resize. Các Pod có từ trước khi tạo LimitRange giữ nguyên giá trị của chúng.
+- **Chỉ áp dụng cho object mới.** LimitRange được kiểm tra khi một Pod được tạo và khi resource của Pod được đổi bằng in-place resize. Các Pod có từ trước khi tạo LimitRange giữ nguyên giá trị của chúng.
 - **Có limit mà không có request.** Request lấy bằng limit của chính container đó. `defaultRequest` không được dùng tới.
 - **Có request mà không có limit.** Container nhận limit từ `default`. Nếu request lớn hơn giá trị mặc định đó thì Pod bị từ chối, vì request không được lớn hơn limit.
 - **Có `max` mà không có `default`.** Giá trị `max` trở thành limit mặc định, và request mặc định cũng lấy theo nó. Hãy tự đặt `default` và `defaultRequest`.
@@ -196,10 +197,10 @@ Khi đề bài nói một Deployment có ít Pod hơn số replica mà `kubectl 
 
 Tạo các thành phần sau:
 
-1. Namespace `team-a`.
-2. ResourceQuota `team-quota` trong `team-a`: CPU request 1, memory request 1Gi, CPU limit 2, memory limit 2Gi, tối đa 5 Pod.
-3. LimitRange `defaults` trong `team-a`: mỗi container nhận request mặc định là 100m CPU và 128Mi memory, limit mặc định là 200m CPU và 256Mi memory. Không container nào được có limit cao hơn 500m CPU hoặc 512Mi memory.
-4. Deployment `web` trong `team-a` với image `nginx:1.28` và 3 replica. Không đặt `resources` trong Deployment.
+1. Namespace `team-b`.
+2. ResourceQuota `team-quota` trong `team-b`: CPU request 1, memory request 1Gi, CPU limit 2, memory limit 2Gi, tối đa 5 Pod.
+3. LimitRange `defaults` trong `team-b`: mỗi container nhận request mặc định là 100m CPU và 128Mi memory, limit mặc định là 200m CPU và 256Mi memory. Không container nào được có limit cao hơn 500m CPU hoặc 512Mi memory.
+4. Deployment `web` trong `team-b` với image `nginx:1.28` và 3 replica. Không đặt `resources` trong Deployment.
 
 Sau đó scale `web` lên 8 replica. Có bao nhiêu Pod chạy, và quy tắc nào chặn các Pod còn lại?
 
@@ -208,8 +209,8 @@ Sau đó scale `web` lên 8 replica. Có bao nhiêu Pod chạy, và quy tắc n�
 Tạo namespace và quota:
 
 ```bash
-kubectl create namespace team-a
-kubectl create quota team-quota -n team-a --hard=requests.cpu=1,requests.memory=1Gi,limits.cpu=2,limits.memory=2Gi,pods=5
+kubectl create namespace team-b
+kubectl create quota team-quota -n team-b --hard=requests.cpu=1,requests.memory=1Gi,limits.cpu=2,limits.memory=2Gi,pods=5
 ```
 
 Tạo LimitRange:
@@ -219,7 +220,7 @@ apiVersion: v1
 kind: LimitRange
 metadata:
   name: defaults
-  namespace: team-a
+  namespace: team-b
 spec:
   limits:
   - type: Container
@@ -236,20 +237,20 @@ spec:
 
 ```bash
 kubectl apply -f defaults.yaml
-kubectl create deployment web -n team-a --image=nginx:1.28 --replicas=3
+kubectl create deployment web -n team-b --image=nginx:1.28 --replicas=3
 ```
 
 Kiểm tra các Pod đang chạy và giá trị mặc định đã nằm trong Pod spec:
 
 ```bash
-kubectl get pods -n team-a
-kubectl get pods -n team-a -l app=web -o jsonpath='{.items[0].spec.containers[0].resources}'
-kubectl describe quota team-quota -n team-a
+kubectl get pods -n team-b
+kubectl get pods -n team-b -l app=web -o jsonpath='{.items[0].spec.containers[0].resources}'
+kubectl describe quota team-quota -n team-b
 ```
 
 ```text
 Name:            team-quota
-Namespace:       team-a
+Namespace:       team-b
 Resource         Used   Hard
 --------         ----   ----
 limits.cpu       600m   2
@@ -264,17 +265,18 @@ Nếu không có LimitRange, các Pod sẽ bị từ chối với message `must 
 Scale Deployment rồi xem kết quả:
 
 ```bash
-kubectl scale deployment web -n team-a --replicas=8
-kubectl get deployment web -n team-a
-kubectl describe replicaset -n team-a -l app=web
+kubectl scale deployment web -n team-b --replicas=8
+kubectl get deployment web -n team-b
+kubectl describe replicaset -n team-b -l app=web
 ```
 
 Deployment hiện `5/8`. Event của ReplicaSet có dòng `exceeded quota: team-quota, requested: pods=1, used: pods=5, limited: pods=5`. Năm Pod request tổng cộng 500m CPU và 640Mi memory, nên các key compute vẫn còn chỗ. Key `pods` chặn Pod thứ sáu.
 
-Dọn dẹp:
+Dọn dẹp. Namespace `team-a` là từ các ví dụ của bài này:
 
 ```bash
-kubectl delete namespace team-a
+kubectl delete namespace team-b
+kubectl delete namespace team-a --ignore-not-found
 ```
 
 </Solution>
