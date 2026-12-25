@@ -9,6 +9,29 @@ A Pod that does not work always leaves a trace: a status, an event, a log line, 
 
 Go from the cheapest command to the most expensive one. Stop when you know the cause.
 
+The examples in this lesson use a Pod `web` with one container named `app`. Create it to run them yourself. The last command stops the main process, so the container restarts and has a previous run:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+  - name: app
+    image: nginx:1.27
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+kubectl exec web -- sh -c 'kill 1'
+```
+
+Now go through the five steps:
+
 ```bash
 # 1. What is the state? Look at STATUS, READY, and RESTARTS
 kubectl get pod web -o wide
@@ -24,7 +47,7 @@ kubectl logs web --previous
 kubectl exec -it web -- sh
 
 # 5. No shell in the image, or the container keeps crashing?
-kubectl debug -it web --image=busybox:1.36 --target=web
+kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
 The status from step 1 tells you which of the next steps is useful:
@@ -112,7 +135,7 @@ Codes 126 and 127 come from a shell inside the container. When the entrypoint it
 ```bash
 # One command
 kubectl exec web -- env
-kubectl exec web -c app -- cat /etc/app/config.yaml
+kubectl exec web -c app -- cat /etc/nginx/nginx.conf
 
 # An interactive shell
 kubectl exec -it web -c app -- sh
@@ -133,7 +156,7 @@ kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
 - `--image` is the image of the debug container.
-- The debug container shares the network of the Pod, so `wget -qO- http://localhost:8080` reaches the application.
+- The debug container shares the network of the Pod, so `wget -qO- http://localhost:80` reaches the application.
 - `--target=app` puts the debug container in the process namespace of the container `app`. `ps` then shows the processes of the application. The container runtime must support this option.
 
 Ephemeral containers are never restarted, and you cannot change or remove them. They stay until the Pod is deleted. They have no ports, no probes, and no resource requests. Static Pods do not support them. Adding one needs permission on the `pods/ephemeralcontainers` subresource, which is not part of the default `edit` and `admin` roles.
@@ -152,7 +175,7 @@ A **profile** sets the security settings of the debug container:
 kubectl debug -it web --image=busybox:1.36 --target=app --profile=restricted
 ```
 
-The `restricted` profile sets `runAsNonRoot: true`. The `busybox` image runs as root by default, so this command works only when the Pod sets `runAsUser` in its `securityContext`. Otherwise the debug container does not start. Use an image with a non-root user, or set `runAsUser` with `--custom`. This flag takes a file with a partial container spec (JSON or YAML) that adjusts a profile. [Admission control](/learn/kubernetes/security/admission-control) explains the Pod Security Standards.
+The `restricted` profile sets `runAsNonRoot: true`. The `busybox` image runs as root by default, so this command works only when the Pod sets `runAsUser` in its `securityContext`. Otherwise the debug container does not start, and `kubectl` waits until you press Ctrl+C. Use an image with a non-root user, or set `runAsUser` with `--custom`. This flag takes a file with a partial container spec (JSON or YAML) that adjusts a profile. [Admission control](/learn/kubernetes/security/admission-control) explains the Pod Security Standards.
 
 ### Debug a copy of the Pod
 
@@ -163,16 +186,16 @@ When the container crashes at start, there is nothing to attach to. Create a cop
 kubectl debug web -it --image=busybox:1.36 --copy-to=web-debug --share-processes
 
 # Copy in which the container app starts a shell and not its normal command
-kubectl debug web -it --copy-to=web-debug --container=app -- sh
+kubectl debug web -it --copy-to=web-shell --container=app -- sh
 
 # Copy in which the container app runs another image
-kubectl debug web --copy-to=web-debug --set-image=app=nginx:1.27-alpine
+kubectl debug web --copy-to=web-image --set-image=app=nginx:1.27-alpine
 ```
 
-The original Pod is not touched. By default the copy does not keep the labels and the probes of the original, so no Service sends traffic to it and no probe restarts it. Flags such as `--keep-labels` and `--keep-liveness` change this. Delete the copy when you finish:
+The original Pod is not touched. By default the copy does not keep the labels and the probes of the original, so no Service sends traffic to it and no probe restarts it. Flags such as `--keep-labels` and `--keep-liveness` change this. Delete the copies when you finish:
 
 ```bash
-kubectl delete pod web-debug
+kubectl delete pod web-debug web-shell web-image
 ```
 
 ### Debug a node
@@ -217,6 +240,12 @@ When a Deployment creates no Pod at all, there is no Pod to describe. Look at th
 
 ```bash
 kubectl describe pods -l app=web --show-events=true
+```
+
+Delete the Pod of the examples:
+
+```bash
+kubectl delete pod web
 ```
 
 <Callout type="exam">
@@ -296,7 +325,7 @@ Task: all three Pods in the namespace `debug-lab` must be `Running` and `1/1` Re
 
 <Solution>
 
-Start with the overview. The output is similar to this:
+Wait about one minute after you create the Pods, then start with the overview. The output is similar to this:
 
 ```bash
 kubectl get pods -n debug-lab
@@ -337,6 +366,7 @@ The Pod asks for the key `APP_MOD`, but the ConfigMap has `APP_MODE`. The `env` 
 kubectl get pod broken-config -n debug-lab -o yaml \
   | sed 's/key: APP_MOD$/key: APP_MODE/' \
   | kubectl replace --force -f -
+kubectl wait --for=condition=Ready pod/broken-config -n debug-lab --timeout=60s
 kubectl logs broken-config -n debug-lab
 ```
 
