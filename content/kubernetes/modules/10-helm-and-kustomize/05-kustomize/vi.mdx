@@ -1,0 +1,344 @@
+---
+title: Kustomize
+description: "Tùy biến manifest Kubernetes thuần mà không cần template: base, overlay, patch, generator và các lệnh kubectl -k."
+---
+
+Kustomize thay đổi các manifest YAML thuần mà không dùng template. Bạn giữ một bộ manifest gọi là **base**, rồi mô tả phần khác biệt của từng môi trường trong một file tên `kustomization.yaml`. Kustomize có sẵn trong `kubectl`, nên bạn không phải cài thêm gì.
+
+## Kustomize hoạt động thế nào
+
+```mermaid Một base và hai overlay
+flowchart LR
+    base["base<br/>Deployment web (1 replica)<br/>Service web"]
+    dev["overlays/dev<br/>namespace dev, prefix dev-"]
+    prod["overlays/prod<br/>3 replica, image tag mới, patch"]
+    devout["Manifest đã render cho dev"]
+    prodout["Manifest đã render cho prod"]
+    api["kube-apiserver"]
+    base --> dev
+    base --> prod
+    dev -->|"build"| devout
+    prod -->|"build"| prodout
+    prodout -->|"apply"| api
+```
+
+Một thư mục có file `kustomization.yaml` là một **kustomization**. File này liệt kê các resource và những thay đổi cần áp dụng lên chúng. **Overlay** là một kustomization dùng kustomization khác (base) làm resource. Bước build đọc các file rồi in ra manifest hoàn chỉnh. Nó không bao giờ sửa file nguồn, và output là YAML thuần, không còn dấu vết nào của Kustomize.
+
+Bạn có hai cách chạy Kustomize:
+
+- `kubectl kustomize <dir>` in kết quả ra. `kubectl apply -k <dir>` build và apply trong một bước.
+- Binary `kustomize` riêng (`kustomize build <dir>`) đi theo bản release mới nhất và có thêm các lệnh hỗ trợ như `kustomize edit`. `kubectl version --client` cho biết version Kustomize nằm trong `kubectl`.
+
+## Tạo base
+
+Base chứa các manifest chạy được mà không cần thay đổi gì.
+
+```yaml title="base/deployment.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.28
+          ports:
+            - containerPort: 80
+```
+
+```yaml title="base/service.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+```
+
+```yaml title="base/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+```
+
+Kiểm tra bằng `kubectl kustomize base`. Output chính là hai manifest trên.
+
+## Thêm overlay
+
+Mỗi môi trường có một thư mục trỏ về base:
+
+```text
+app/
+├── base/
+│   ├── kustomization.yaml
+│   ├── deployment.yaml
+│   └── service.yaml
+└── overlays/
+    ├── dev/
+    │   ├── kustomization.yaml
+    │   └── secret.env
+    └── prod/
+        ├── kustomization.yaml
+        └── resources-patch.yaml
+```
+
+Overlay `prod` dùng những field phổ biến nhất:
+
+```yaml title="overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: prod
+namePrefix: prod-
+resources:
+  - ../../base
+labels:
+  - pairs:
+      env: prod
+    includeTemplates: true
+commonAnnotations:
+  owner: platform-team
+images:
+  - name: nginx
+    newTag: "1.29"
+replicas:
+  - name: web
+    count: 3
+patches:
+  - path: resources-patch.yaml
+  - target:
+      kind: Service
+      name: web
+    patch: |-
+      - op: add
+        path: /spec/type
+        value: NodePort
+```
+
+```yaml title="overlays/prod/resources-patch.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+```
+
+Lúc này `kubectl kustomize overlays/prod` in ra Deployment `prod-web` trong namespace `prod` với 3 replica, image `nginx:1.29`, resource requests và limits, label `env: prod` và annotation `owner: platform-team`. Service có tên `prod-web` và type `NodePort`. Selector của nó vẫn là `app: web`.
+
+## Các field làm gì
+
+| Field | Tác dụng |
+| --- | --- |
+| `resources` | Các file, thư mục có kustomization hoặc URL cần đưa vào. |
+| `namespace` | Đặt namespace cho mọi object. Field này không tạo Namespace. |
+| `namePrefix`, `nameSuffix` | Thêm chuỗi vào mọi tên và cập nhật các tham chiếu giữa những object. |
+| `labels` | Thêm label vào mọi object. |
+| `commonAnnotations` | Thêm annotation vào mọi object. |
+| `images` | Đổi tên image (`newName`), tag (`newTag`) hoặc digest (`digest`) của những image khớp với `name`. |
+| `replicas` | Đặt số replica cho workload có tên được chỉ định. |
+| `configMapGenerator`, `secretGenerator` | Tạo ConfigMap và Secret từ literal, file hoặc env file. |
+| `patches` | Thay đổi bất kỳ field nào của các object được chọn. |
+
+Những chi tiết cần nhớ:
+
+- `labels` chỉ thêm các cặp vào `metadata.labels`. `includeTemplates: true` thêm chúng vào cả Pod template. `includeSelectors: true` thêm chúng vào cả selector.
+- Trong `images`, `name` là tên image không kèm tag. Hãy đặt tag trong dấu nháy, nếu không YAML đọc `1.29` thành một số.
+- `replicas` và target của patch dùng tên trong base (`web`), không dùng tên đã có prefix.
+- `replicas` áp dụng cho Deployment, StatefulSet, ReplicaSet và ReplicationController. Với kind khác, hãy dùng patch.
+
+<Callout type="warning" title="Tên field cũ">
+Các kustomization cũ dùng `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars` và `bases`. Những field này đã deprecated: hãy dùng `labels`, `patches`, `replacements` và `resources`. Chúng vẫn chạy trong file `kustomize.config.k8s.io/v1beta1`, và `kustomize edit fix` chuyển đổi chúng giúp bạn. Hãy cẩn thận với `commonLabels`: nó luôn thêm label vào selector, mà selector của Deployment không đổi được sau khi tạo.
+</Callout>
+
+## Sinh ConfigMap và Secret
+
+Generator tạo ConfigMap hoặc Secret từ dữ liệu bạn liệt kê trong kustomization. Overlay `dev` dùng cả hai loại:
+
+```yaml title="overlays/dev/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dev
+namePrefix: dev-
+resources:
+  - ../../base
+configMapGenerator:
+  - name: web-config
+    literals:
+      - LOG_LEVEL=debug
+secretGenerator:
+  - name: web-secret
+    envs:
+      - secret.env
+```
+
+`literals` nhận các cặp `KEY=value`, `files` lưu cả một file dưới một key, còn `envs` đọc các dòng `KEY=value` trong một file và tạo một key cho mỗi dòng. Ở đây `secret.env` là file trên máy mà bạn không đưa vào Git.
+
+Kustomize thêm hash của nội dung vào tên: `dev-web-config-<hash>`. Việc này có hai tác dụng:
+
+- Mọi tham chiếu tới `web-config` trong cùng lần build (ở `envFrom`, `env` hoặc volume) được viết lại thành tên đã sinh.
+- Khi dữ liệu đổi thì tên cũng đổi. Pod template của Deployment đổi theo, nên một rolling update bắt đầu. Cập nhật một ConfigMap thông thường không làm được điều đó.
+
+`kubectl apply -k` không xóa ConfigMap mang tên cũ. Thỉnh thoảng bạn nên dọn các bản cũ.
+
+Muốn đổi cách hoạt động, hãy thêm `generatorOptions` vào kustomization. `disableNameSuffixHash: true` giữ nguyên tên gốc, còn `labels` và `annotations` được thêm vào mọi object sinh ra. Xem bài [ConfigMap](/learn/kubernetes/configuration/configmaps) và [Secret](/learn/kubernetes/configuration/secrets) để biết Pod dùng các object này ra sao.
+
+## Patch
+
+Field `patches` nhận một danh sách. Mỗi phần tử là một file (`path`) hoặc đoạn văn bản inline (`patch`), viết theo một trong hai định dạng. Overlay `prod` có mỗi loại một patch.
+
+| | Strategic merge patch | JSON 6902 patch |
+| --- | --- | --- |
+| Cách viết | Một phần manifest có `apiVersion`, `kind`, `metadata.name` và chỉ những field cần đổi | Một danh sách thao tác: `add`, `remove`, `replace` kèm `path` |
+| Tìm object bằng | Kind và tên ghi trong patch, hoặc bằng `target` | `target`, bắt buộc phải có |
+| Với list | Merge theo key, ví dụ container theo `name` | Dùng index, ví dụ `/spec/template/spec/containers/0/image` |
+| Dùng khi | Thêm hoặc đổi field theo cách dễ đọc | Xóa một field, hoặc đổi chính xác một phần tử trong list |
+
+`target` chọn object theo `group`, `version`, `kind`, `name`, `namespace`, `labelSelector` hoặc `annotationSelector`. Với target chỉ có `kind: Deployment`, một patch thay đổi mọi Deployment trong lần build.
+
+## Component, replacement và Helm chart
+
+- **Component.** Component là một kustomization có `apiVersion: kustomize.config.k8s.io/v1alpha1` và `kind: Component`. Nó chứa một tính năng tùy chọn, ví dụ các patch và generator cho một database bên ngoài. Overlay đưa nó vào bằng field `components`.
+- **Replacement.** `replacements` chép giá trị từ một field của object này sang field của các object khác, ví dụ chép tên của một Service vào argument của container. Nó thay cho `vars`.
+- **Helm chart.** `helmCharts` render một Helm chart rồi dùng kết quả làm resource. Nó cần binary `helm` và flag `--enable-helm` của `kubectl kustomize`. Nó chỉ hỗ trợ một phần tính năng của Helm.
+
+## Apply, so sánh, xóa
+
+`apply`, `diff`, `get`, `describe` và `delete` nhận thư mục kustomization qua `-k` thay cho `-f`:
+
+```bash
+kubectl create namespace prod
+kubectl kustomize overlays/prod
+kubectl diff -k overlays/prod
+kubectl apply -k overlays/prod
+kubectl get -k overlays/prod
+kubectl delete -k overlays/prod
+```
+
+`kubectl diff -k` so sánh kết quả build với các object đang chạy và không thay đổi gì.
+
+<Callout type="exam">
+Hãy render bằng `kubectl kustomize <dir>` và đọc output trước khi chạy `kubectl apply -k <dir>`. Dùng `-k` với thư mục: `kubectl apply -f kustomization.yaml` sẽ lỗi, vì `Kustomization` không phải là một kind trong API của cluster. Nếu task cho sẵn base thì đừng sửa nó. Hãy đặt mọi thay đổi trong overlay.
+</Callout>
+
+## Kustomize hay Helm
+
+| | Kustomize | Helm |
+| --- | --- | --- |
+| Cách làm | Patch và transformer trên YAML thuần | Template được điền bằng values |
+| Tool | Có sẵn trong `kubectl` | CLI `helm` riêng |
+| Đóng gói | Các thư mục trong Git: base, overlay, component | Chart có version trong repository hoặc OCI registry |
+| State trong cluster | Không có. Nó chỉ tạo manifest cho `kubectl apply` | Lịch sử release lưu trong Secret, có `helm rollback` |
+| Vòng đời | Apply và delete | Install, upgrade, rollback, hook, test |
+| Phù hợp với | Ứng dụng của chính bạn, ít khác nhau giữa các môi trường | Phần mềm bạn publish cho người khác, có nhiều tùy chọn |
+
+Hai tool này dùng chung với nhau được. Một cách làm phổ biến là render chart của nhà cung cấp bằng `helm template` rồi thay đổi output bằng một Kustomize overlay. Xem bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts).
+
+## Thực hành
+
+<Lab title="Viết overlay cho staging">
+
+Thư mục `~/app/base` chứa base của bài này. Đừng sửa nó. Hãy tạo overlay `~/app/overlays/staging` rồi apply. Kết quả cần đạt:
+
+- Mọi object nằm trong namespace `staging`.
+- Deployment `web` có 3 replica và chạy image `nginx:1.29`.
+- Một ConfigMap `web-config` được sinh ra, chứa `LOG_LEVEL=debug`, và container `nginx` nhận mọi key của nó dưới dạng environment variable.
+
+<Solution>
+
+Tạo overlay cùng một strategic merge patch thêm `envFrom`:
+
+```bash
+mkdir -p ~/app/overlays/staging
+cd ~/app/overlays/staging
+```
+
+```yaml title="overlays/staging/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: staging
+resources:
+  - ../../base
+images:
+  - name: nginx
+    newTag: "1.29"
+replicas:
+  - name: web
+    count: 3
+configMapGenerator:
+  - name: web-config
+    literals:
+      - LOG_LEVEL=debug
+patches:
+  - path: env-patch.yaml
+```
+
+```yaml title="overlays/staging/env-patch.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          envFrom:
+            - configMapRef:
+                name: web-config
+```
+
+Hãy render trước. Trong output, tên ConfigMap có thêm hash, và `configMapRef.name` mang đúng tên đó:
+
+```bash
+kubectl kustomize .
+```
+
+Tạo namespace, apply rồi kiểm tra:
+
+```bash
+kubectl create namespace staging
+kubectl apply -k .
+kubectl -n staging rollout status deployment/web
+kubectl -n staging get deployment,configmap
+kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
+```
+
+```text
+debug
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Kustomization là một thư mục có file `kustomization.yaml`. Overlay trỏ về một base và thêm các thay đổi. File nguồn được giữ nguyên.
+- `kubectl kustomize <dir>` render, `kubectl apply -k <dir>` render rồi apply, còn `diff`, `get` và `delete` cũng nhận `-k`.
+- `namespace`, `namePrefix`, `labels`, `images` và `replicas` dùng cho các thay đổi thường gặp. `patches` dùng cho phần còn lại, dưới dạng strategic merge patch hoặc JSON 6902 patch.
+- Generator thêm hash của nội dung vào tên ConfigMap hoặc Secret, nên dữ liệu thay đổi sẽ kích hoạt một rollout.
+- Hãy dùng `labels` và `patches`, đừng dùng các field đã deprecated là `commonLabels`, `patchesStrategicMerge` và `patchesJson6902`.
