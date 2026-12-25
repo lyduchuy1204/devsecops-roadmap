@@ -17,7 +17,7 @@ Bài [Hướng dẫn thi CKA](/learn/kubernetes/exam-preparation/cka-exam-guide)
 
 ## Cluster dùng cho bài lab
 
-Mọi task dùng chung một cluster dựng bằng kubeadm có ba node. Cluster bắt đầu ở Kubernetes v1.37 để bạn luyện upgrade ở Task 2. Bạn chạy `kubectl` và `helm` trên base host, và dùng `ssh` để vào node khi task nêu tên node đó.
+Mọi task dùng chung một cluster dựng bằng kubeadm có ba node. Cluster bắt đầu ở Kubernetes v1.37 để bạn luyện upgrade ở Task 2. Nếu bạn đã upgrade cluster của mình, hãy quay lại snapshot của các máy mà bạn đã tạo trong bài [Upgrade cluster dựng bằng kubeadm](/learn/kubernetes/cluster-setup/cluster-upgrade#trước-khi-bắt-đầu). Bạn chạy `kubectl` và `helm` trên base host, và dùng `ssh` để vào node khi task nêu tên node đó.
 
 <Diagram name="lab-cluster" />
 
@@ -261,7 +261,7 @@ etcdutl snapshot restore /opt/backup/etcd-golden.db --data-dir /var/lib/etcd-res
   --bump-revision 1000000000 --mark-compacted
 ```
 
-Hai flag cuối làm cho mọi kubelet, controller và thành phần network nạp lại state vừa restore. Thiếu chúng, một node có thể giữ dữ liệu cũ, và Pod mới kẹt ở `ContainerCreating`.
+Hai flag cuối làm cho mọi kubelet, controller và thành phần network nạp lại state vừa restore. Thiếu chúng, một node có thể giữ dữ liệu cũ, và Pod mới trên node đó có thể kẹt ở `Pending` hoặc `ContainerCreating`.
 
 Sửa `/etc/kubernetes/manifests/etcd.yaml`. Chỉ đổi `hostPath` của volume tên `etcd-data`. Đường dẫn bên trong container vẫn là `/var/lib/etcd`:
 
@@ -281,14 +281,14 @@ mv /root/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/mani
 systemctl restart kubelet
 ```
 
-API server cần một đến hai phút mới phản hồi trở lại. Sau đó kiểm tra:
+API server cần một đến hai phút mới phản hồi trở lại. kube-proxy và CoreDNS cần thêm tối đa khoảng hai phút, nên trong thời gian đó một Service mới và tên của nó có thể chưa dùng được. Sau đó kiểm tra:
 
 ```bash
 kubectl get pods -n kube-system
 kubectl get deployment golden-check -n default
 ```
 
-Trên cluster dựng bằng kubeadm, hãy đặt thêm `etcd.local.dataDir` thành `/var/lib/etcd-restore` trong ConfigMap `kubeadm-config`, để lần `kubeadm upgrade` sau vẫn giữ đường dẫn mới. Từ etcd 3.6, chỉ `etcdutl` restore được snapshot và xem được status của snapshot. `etcdctl` dùng để tạo snapshot. Xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+Trên cluster dựng bằng kubeadm, hãy đặt thêm `etcd.local.dataDir` thành `/var/lib/etcd-restore` trong ConfigMap `kubeadm-config`, để lần `kubeadm upgrade` sau vẫn giữ đường dẫn mới. Từ etcd 3.6, chỉ `etcdutl` restore được snapshot và xem được status của snapshot. `etcdctl` dùng để tạo snapshot. Bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore) giải thích từng bước và có bản rút gọn cho kỳ thi.
 
 Setup để luyện tập. Chạy đoạn sau với quyền root trên `cp1` ngay trước khi bắt đầu task. Node cần có `etcdctl` và `etcdutl`, kubeadm không cài sẵn hai tool này. Bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore) hướng dẫn cách tải chúng:
 
@@ -537,7 +537,7 @@ Lần thử đầu in ra response của ledger. Lần thử thứ hai và thứ 
 
 <Lab title="Task 7: Định tuyến traffic bằng Gateway API và kiểm tra CRD">
 
-Host: base host. Các CRD của Gateway API thuộc standard channel và một Gateway controller đã được cài. Gateway `main-gw` trong namespace `infra` có listener tên `http` trên port 80, nhận route từ mọi namespace. Các Service `api-v1` và `api-v2` trong namespace `shop` lắng nghe trên port 8080.
+Host: base host. Các CRD của Gateway API và một Gateway controller đã được cài. Gateway `main-gw` trong namespace `infra` có listener tên `http` trên port 80, nhận route từ mọi namespace. Các Service `api-v1` và `api-v2` trong namespace `shop` lắng nghe trên port 8080.
 
 Setup. Cài các CRD, một Gateway controller và GatewayClass của nó theo bài [Gateway API](/learn/kubernetes/services-networking/gateway-api). Sau đó tạo Gateway. Thay `eg` bằng GatewayClass của bạn:
 
@@ -723,7 +723,7 @@ Với `WaitForFirstConsumer`, claim ở trạng thái `Pending` cho tới khi c�
 
 <Lab title="Task 9: Đưa worker NotReady trở lại trạng thái Ready">
 
-Host: `worker2`. `kubectl get nodes` cho thấy `worker2` đang `NotReady`. Hãy tìm nguyên nhân và sửa. Cách sửa phải còn hiệu lực sau khi node reboot.
+Host: `worker2`. `kubectl get nodes` cho thấy `worker2` đang `NotReady`. Hãy tìm mọi nguyên nhân và sửa. Cách sửa phải còn hiệu lực sau khi node reboot.
 
 <Solution>
 
@@ -733,24 +733,48 @@ Node hiện `NotReady` khi kubelet của nó ngừng gửi status, hoặc khi ku
 ssh worker2
 sudo -i
 systemctl status kubelet
-systemctl start kubelet
-journalctl -u kubelet -n 50 --no-pager
+journalctl -u kubelet -n 100 --no-pager | grep 'command failed'
 ```
 
-Trong tình huống này, `systemctl status` cho thấy kubelet đã bị stop và disable. Sau khi start, kubelet lỗi ngay, và journal báo rằng nó không load được file config tại `/var/lib/kubelet/config.yml`. Nếu các dòng cuối chưa có lỗi này, hãy chờ vài giây rồi chạy lại `journalctl`. File thật là `/var/lib/kubelet/config.yaml`. Hãy tìm xem đường dẫn sai đến từ đâu:
+Status là `activating (auto-restart)`, vậy kubelet crash liên tục. Log cho biết lý do:
 
-```bash
-systemctl cat kubelet
-ls /var/lib/kubelet/
+```text
+"command failed" err="failed to run Kubelet: validate service connection: validate CRI v1 runtime API for endpoint \"unix:///var/run/containerd/containerd.sock\": ... connect: no such file or directory"
 ```
 
-`systemctl cat` in ra unit cùng các drop-in file của nó. Package kubeadm đặt flag `--config` trong `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf`. Sửa đường dẫn, reload systemd và enable service để nó tự chạy sau khi reboot:
+Kubelet không kết nối được tới container runtime. Kiểm tra containerd theo cùng cách:
 
 ```bash
-sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
-systemctl daemon-reload
-systemctl enable --now kubelet
-systemctl is-enabled kubelet
+systemctl status containerd
+journalctl -u containerd -n 20 --no-pager | grep config.toml
+```
+
+```text
+level=error msg="Failure unmarshaling TOML" column=29 error="toml: expected keyword \"true\"" file=/etc/containerd/config.toml row=90
+```
+
+containerd không start được vì cấu hình của nó có lỗi gõ: `SystemdCgroup = ture`. Sửa lỗi này rồi restart containerd. Sau đó đọc lại log của kubelet, vì lỗi này có thể che lỗi khác:
+
+```bash
+sed -i 's/SystemdCgroup = ture/SystemdCgroup = true/' /etc/containerd/config.toml
+systemctl restart containerd
+systemctl is-active containerd
+sleep 15
+journalctl -u kubelet -n 100 --no-pager | grep 'command failed' | tail -n 1
+```
+
+```text
+"command failed" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"
+```
+
+`swapoff` tắt swap ngay lúc này. Dòng trong `/etc/fstab` sẽ bật nó lại ở lần boot sau, nên hãy sửa cả file này:
+
+```bash
+swapon --show
+swapoff -a
+sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+systemctl restart kubelet
+systemctl is-enabled kubelet containerd
 ```
 
 Kiểm tra từ base host:
@@ -761,14 +785,15 @@ exit
 kubectl get nodes
 ```
 
-`worker2` trở lại `Ready` trong vòng một phút. Những nguyên nhân khác mà bạn kiểm tra theo cùng cách là container runtime bị dừng (`systemctl status containerd`), ổ đĩa đầy (`df -h`) và flag sai trong `/var/lib/kubelet/kubeadm-flags.env`. Xem bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+`worker2` trở lại `Ready` trong vòng một phút. Những nguyên nhân khác mà bạn kiểm tra theo cùng cách là kubelet bị stop, sai đường dẫn trong systemd drop-in (`systemctl cat kubelet`), ổ đĩa đầy (`df -h`) và flag sai trong `/var/lib/kubelet/kubeadm-flags.env`. Xem bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
 
-Làm hỏng để luyện tập. Chạy đoạn sau trên `worker2` với quyền root:
+Làm hỏng để luyện tập. Chạy đoạn sau trên `worker2` với quyền root. Lệnh cuối báo containerd bị lỗi, và đó chính là mục đích:
 
 ```bash
-sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
-systemctl daemon-reload
-systemctl disable --now kubelet
+sed -i 's/SystemdCgroup = true/SystemdCgroup = ture/' /etc/containerd/config.toml
+fallocate -l 512M /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+systemctl restart containerd kubelet
 ```
 
 </Solution>
@@ -777,48 +802,80 @@ systemctl disable --now kubelet
 
 <Lab title="Task 10: Sửa kube-apiserver">
 
-Host: `cp1`. Sau một lần thay đổi control plane, mọi lệnh `kubectl` đều lỗi, phần lớn với thông báo kết nối tới `192.168.56.10:6443` bị từ chối. Hãy sửa cluster.
+Host: `cp1`. Sau một lần thay đổi control plane, mọi lệnh `kubectl` đều lỗi với thông báo kết nối tới `192.168.56.10:6443` bị từ chối. Hãy sửa cluster.
 
 <Solution>
 
-Khi không có API server, `kubectl` không giúp được gì. Hãy xem container trực tiếp bằng `crictl`:
+Khi không có API server, `kubectl` không giúp được gì. Hãy backup manifest ra ngoài thư mục manifests rồi xem container trực tiếp bằng `crictl`:
 
 ```bash
 ssh cp1
 sudo -i
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+crictl ps -a --name kube-apiserver
+```
+
+Danh sách trống. Kubelet không start container nào, nên không có log của container, và lý do nằm trong log của kubelet. Hãy bỏ các dòng có `refused`, vì chúng chỉ lặp lại rằng API server không chạy:
+
+```bash
+journalctl -u kubelet --no-pager | grep kube-apiserver-cp1 | grep -v refused | tail -n 5
+```
+
+Các dòng cuối cho biết kubelet đã từ chối Pod:
+
+```text
+"Failed to admit pod, unexpected error while attempting to recover from admission failure" pod="kube-system/kube-apiserver-cp1" err="preemption: error finding a set of pods to preempt: no set of running pods found to reclaim resources: [(res: cpu, q: 248400), ]"
+```
+
+Manifest hợp lệ, nhưng node không đủ CPU cho Pod: còn thiếu 248400m. So sánh request với giá trị gốc của kubeadm là `250m`:
+
+```bash
+grep -A 2 requests /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i 's/cpu: 250$/cpu: 250m/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Bây giờ container xuất hiện nhưng thoát ngay. Đọc log của nó:
+
+```bash
 crictl ps -a --name kube-apiserver
 crictl logs <container-id>
 ```
 
-Nếu container restart quá nhanh khiến bạn không kịp đọc log, hãy dùng các file log mà kubelet giữ lại:
+```text
+"command failed" err="failed to parse service-account-issuer-key-file: open /etc/kubernetes/pki/sa.key: no such file or directory"
+```
+
+Nếu container bị thay thế trước khi bạn kịp đọc log, hãy dùng các file mà kubelet giữ lại:
 
 ```bash
-ls /var/log/pods/ | grep kube-apiserver
 tail -n 20 /var/log/pods/kube-system_kube-apiserver-cp1_*/kube-apiserver/*.log
 ```
 
-Trong tình huống này, log cho thấy kết nối tới etcd ở `127.0.0.1:2380` bị lỗi. Port 2380 là peer port của etcd. Client dùng port 2379. Backup manifest ra ngoài thư mục manifests, rồi sửa flag:
+File này có trên node, nhưng process chỉ thấy những gì Pod mount vào. Vì vậy hãy so sánh volume với đường dẫn:
 
 ```bash
-cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
-grep -- '--etcd-servers' /etc/kubernetes/manifests/kube-apiserver.yaml
-sed -i 's#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#' /etc/kubernetes/manifests/kube-apiserver.yaml
+ls /etc/kubernetes/pki/sa.key
+grep -B 3 'name: k8s-certs' /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
 
-Kubelet thấy file thay đổi và tạo lại static Pod. Đợi container chạy, rồi kiểm tra API:
+Volume `k8s-certs` có `hostPath` là `/etc/kubernetes/certs`. Đây là một thư mục trống do kubelet tạo ra, vì type là `DirectoryOrCreate`. Sửa đường dẫn, đợi container chạy rồi kiểm tra API:
 
 ```bash
+sed -i 's#path: /etc/kubernetes/certs#path: /etc/kubernetes/pki#' /etc/kubernetes/manifests/kube-apiserver.yaml
 crictl ps --name kube-apiserver
 kubectl get --raw='/readyz?verbose' --kubeconfig /etc/kubernetes/admin.conf
 kubectl get nodes --kubeconfig /etc/kubernetes/admin.conf
+rmdir /etc/kubernetes/certs
 ```
 
-Nếu không có container mới nào xuất hiện, có thể manifest là YAML không hợp lệ. Xem lỗi parse trong `journalctl -u kubelet`. Xem bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
+API server cần tới một phút, nên hãy lặp lại hai lệnh `kubectl`. Nếu nó không hoạt động trở lại, hãy chạy `systemctl restart kubelet`. Điều này quan trọng nhất khi kubelet đã được restart trong lúc API server không chạy, vì khi đó nó có thể bỏ qua lần thay đổi manifest tiếp theo. Nếu log của kubelet báo `couldn't parse as pod`, manifest là YAML không hợp lệ hoặc một field có sai kiểu dữ liệu. Xem bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
 
 Làm hỏng để luyện tập. Chạy đoạn sau trên `cp1` với quyền root:
 
 ```bash
-sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2380#' /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i -e 's/cpu: 250m/cpu: 250/' \
+  -e 's#path: /etc/kubernetes/pki$#path: /etc/kubernetes/certs#' \
+  /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
 
 </Solution>
@@ -876,7 +933,7 @@ kubectl -n shop get service api -o jsonpath='{.spec.ports[0].targetPort}{"\n"}'
 kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080
 ```
 
-Xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) và [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+Một Pod CoreDNS cũ vẫn có thể trả lời trong vài giây sau khi restart, vì vậy hãy lặp lại lần lookup bị lỗi. Xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) và [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
 
 Làm hỏng để luyện tập. Chạy đoạn sau từ base host:
 
@@ -933,7 +990,7 @@ kubectl -n "$NS" logs "$POD" -c worker | grep ERROR > /opt/batch-errors.txt
 wc -l /opt/batch-errors.txt
 ```
 
-Nếu container đã restart và task hỏi về lần chạy bị crash, hãy thêm `--previous`. Helm đánh dấu release là deployed mà không chờ các Pod, trừ khi bạn truyền `--wait`. Flag `--kubelet-insecure-tls` tắt một bước kiểm tra certificate, nên chỉ dùng nó trong lab. Xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Log](/learn/kubernetes/troubleshooting/logs) và [Cài đặt và quản lý release bằng Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+Nếu container đã restart và task hỏi về lần chạy bị crash, hãy thêm `--previous`. Helm đánh dấu release là deployed mà không chờ các Pod, trừ khi bạn truyền `--wait`. Flag `--kubelet-insecure-tls` tắt một bước kiểm tra certificate, nên chỉ dùng nó trong lab. Xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Log](/learn/kubernetes/troubleshooting/logs) và [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
 
 </Solution>
 
@@ -956,13 +1013,22 @@ kubectl taint node worker2 dedicated=gpu:NoSchedule-
 kubectl label node worker2 accelerator-
 helm uninstall metrics-server -n kube-system
 ssh -t worker1 sudo rm -f /etc/kubernetes/manifests/node-probe.yaml /srv/data/out.txt
+ssh -t worker2 sudo rm -f /swapfile
 ```
 
-Task 2 cần một cluster v1.37 mới. Với Task 3, hãy chọn một data directory khác, vì `etcdutl` không restore vào thư mục đã có dữ liệu.
+Task 2 lại cần một cluster v1.37. Hãy quay lại snapshot của các máy từ bài [Upgrade cluster dựng bằng kubeadm](/learn/kubernetes/cluster-setup/cluster-upgrade#trước-khi-bắt-đầu), hoặc dựng một cluster mới. Với Task 3, hãy chọn một data directory khác, vì `etcdutl` không restore vào thư mục đã có dữ liệu.
+
+## Những gì bộ task này chưa có
+
+Mười hai task không chạm tới mọi competency. Hai đề thi thử trên [trang kỳ thi CKA](/exams/cka) có thêm Ingress, Kustomize, ConfigMap và Secret, user mới, certificate, DaemonSet và PriorityClass. Ba competency cần cluster kubeadm của riêng bạn. Hãy bấm giờ và làm lại lab của các bài sau:
+
+- [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane): thêm một control plane node.
+- [kubeadm: Tạo cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster): tạo cluster và cài CNI plugin.
+- [Operator](/learn/kubernetes/extending-kubernetes/operators): cài và cấu hình một operator.
 
 ## Tóm tắt
 
 - Mười hai task đi theo tỷ trọng của CKA: ba task cho cluster architecture, hai cho workload, hai cho networking, một cho storage và bốn cho troubleshooting.
 - Mỗi lời giải đều kết thúc bằng bước kiểm tra: `kubectl auth can-i`, `rollout history`, status condition của route, `kubectl get` trên kết quả, hoặc một request thử từ một Pod tạm.
 - Với lỗi ở control plane, hãy dùng `crictl`, `/var/log/pods` và `journalctl -u kubelet`, và giữ bản backup của manifest ở ngoài `/etc/kubernetes/manifests`.
-- Lặp lại các task cho tới khi mỗi task mất dưới bảy phút, rồi chuyển sang exam simulator.
+- Lặp lại các task cho tới khi mỗi task mất dưới bảy phút, rồi chuyển sang hai [đề thi thử](/exams/cka) và exam simulator.
