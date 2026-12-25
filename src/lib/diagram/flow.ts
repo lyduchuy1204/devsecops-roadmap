@@ -259,7 +259,7 @@ function sharedLength(a: Segment, b: Segment) {
   return Math.min(first[start] + first[size], second[start] + second[size]) - Math.max(first[start], second[start])
 }
 
-function checkEdges({ diagram, nodes, edges }: FlowLayout) {
+function checkEdges({ diagram, nodes, edges, zoneLabels }: FlowLayout) {
   const problems: string[] = []
   edges.forEach((placed, index) => {
     const name = `${placed.edge.from} to ${placed.edge.to}`
@@ -267,6 +267,9 @@ function checkEdges({ diagram, nodes, edges }: FlowLayout) {
     for (const segment of placed.segments) {
       const box = segmentBox(segment)
       if (!insideCanvas(box, diagram)) problems.push(`edge ${name} leaves the canvas`)
+      if (zoneLabels.some((label) => boxesOverlap(box, label.box, 2))) {
+        problems.push(`edge ${name} runs through the label of a zone`)
+      }
       for (const { node, box: nodeBox } of nodes.values()) {
         const isEndpoint = endpoints.includes(node.id)
         if (isEndpoint) {

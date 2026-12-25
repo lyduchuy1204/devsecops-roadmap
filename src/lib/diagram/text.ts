@@ -44,7 +44,7 @@ export function measureText(text: string, style: FontStyle) {
 
 function splitWord(word: string, style: FontStyle, maxWidth: number) {
   if (measureText(word, style) <= maxWidth) return [word]
-  return word.split(/(?<=[-/.])/)
+  return word.split(/(?<=\w[-/.])/)
 }
 
 function wrapParagraph(paragraph: string, style: FontStyle, maxWidth: number) {

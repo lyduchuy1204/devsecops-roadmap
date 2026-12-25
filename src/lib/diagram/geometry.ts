@@ -24,6 +24,7 @@ const HOP_RADIUS = 6
 const LOOP_DISTANCE = 28
 const ARROW_LENGTH = 8
 const ARROW_HALF_WIDTH = 4
+const SNAP_DISTANCE = 3
 
 const isHorizontalSide = (side: Side) => side === "left" || side === "right"
 export const isHorizontal = ({ start, end }: Segment) => start.y === end.y
@@ -81,8 +82,15 @@ function sameSideRoute(from: Port, to: Port): Point[] {
   return [from, { x: from.x, y }, { x: to.x, y }, to]
 }
 
-export function routeBetween(from: Port, to: Port, via: Point[] = []): Point[] {
+function snap(from: Port, to: Port): Port {
+  if (isHorizontalSide(from.side) !== isHorizontalSide(to.side)) return to
+  if (isHorizontalSide(from.side)) return Math.abs(from.y - to.y) <= SNAP_DISTANCE ? { ...to, y: from.y } : to
+  return Math.abs(from.x - to.x) <= SNAP_DISTANCE ? { ...to, x: from.x } : to
+}
+
+export function routeBetween(from: Port, target: Port, via: Point[] = []): Point[] {
   const horizontal = isHorizontalSide(from.side)
+  const to = via.length > 0 ? target : snap(from, target)
   if (via.length > 0) return connect([from, ...via, to], horizontal)
   if (from.side === to.side) return sameSideRoute(from, to)
   if (from.x === to.x || from.y === to.y) return [from, to]
