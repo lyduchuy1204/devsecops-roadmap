@@ -108,14 +108,22 @@ Give green its own Service for tests. `kubectl expose` copies the selector of th
 
 ```bash
 kubectl expose deployment web-green --name=web-green-test --port=80
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
+kubectl get endpointslices -l kubernetes.io/service-name=web-green-test
+```
+
+Then send a request from a temporary Pod. The option `-T 5` stops `wget` after 5 seconds without an answer:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -T 5 -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
 ```
 
 ```text
 nginx/1.30
 ```
 
-The command reads the `Server` header of the response, which holds the nginx version.
+The command reads the `Server` header of the response, which holds the nginx version. If it prints no version, `kube-proxy` on the node does not know the new Service yet. Run the command again.
+
+`kubectl run -it` also prints messages about the terminal session: the session is recorded in the container logs, and you can press Enter to see a prompt. When the container ends very fast, you see `couldn't attach to pod/tmp`, and kubectl prints the output from the logs. You can ignore these messages here.
 
 ### Switch the Service
 
@@ -146,9 +154,10 @@ To roll back, point the selector to blue again. Blue still runs, so this takes e
 kubectl patch service web -p '{"spec":{"selector":{"version":"blue"}}}'
 ```
 
-When green has worked well for some time, remove blue and the test Service:
+If there is no problem, keep green. Point the Service to green again, and when green has worked well for some time, remove blue and the test Service:
 
 ```bash
+kubectl patch service web -p '{"spec":{"selector":{"version":"green"}}}'
 kubectl delete deployment web-blue
 kubectl delete service web-green-test
 ```
@@ -239,6 +248,8 @@ spec:
 ```bash
 kubectl apply -f shop-stable.yaml
 kubectl apply -f shop-canary.yaml
+kubectl rollout status deployment/shop-stable
+kubectl rollout status deployment/shop-canary
 kubectl get pods -l app=shop -L track
 ```
 
@@ -247,7 +258,7 @@ Each Deployment must have the `track` label in its own selector. Without it, the
 Send 20 requests and count the versions that answer:
 
 ```bash
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
 ```
 
 The output is similar to this. The numbers change from run to run, because the Pod for each new connection is usually picked at random:
@@ -257,22 +268,23 @@ The output is similar to this. The numbers change from run to run, because the P
       5 nginx/1.30
 ```
 
-From here you have three moves:
+From here you have three moves. Give the canary more traffic, here 2 of 4 Pods = 50%:
 
 ```bash
-# More traffic for the canary: 2 of 4 Pods = 50%
 kubectl scale deployment shop-canary --replicas=2
 kubectl scale deployment shop-stable --replicas=2
+```
 
-# Promote: update stable to the new version, then remove the canary
+Promote the new version: update stable, then remove the canary:
+
+```bash
 kubectl set image deployment/shop-stable nginx=nginx:1.30
 kubectl scale deployment shop-stable --replicas=3
 kubectl rollout status deployment/shop-stable
 kubectl delete deployment shop-canary
-
-# Abort: remove the canary, stable takes all traffic again
-kubectl delete deployment shop-canary
 ```
+
+Or abort: do not promote, and delete the canary with `kubectl delete deployment shop-canary`. Stable takes all traffic again.
 
 While the canary runs, watch it: `kubectl logs -l app=shop,track=canary --prefix`, the restart count of its Pods, and the error rate in your monitoring.
 
@@ -416,10 +428,10 @@ Check the Pods behind the Service and the traffic:
 
 ```bash
 kubectl get pods -n demo -l app=shop -L track
-kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
 ```
 
-You see 4 Pods with `track=stable` and 1 Pod with `track=canary`. About 4 of 20 requests answer with `nginx/1.30`.
+You see 4 Pods with `track=stable` and 1 Pod with `track=canary`. A fifth stable Pod can still be stopping. About 4 of 20 requests answer with `nginx/1.30`.
 
 Clean up. The last two commands delete the examples of this lesson in the namespace `default`. The next lessons use the name `web` again:
 

@@ -33,12 +33,22 @@ kubectl [command] [TYPE] [NAME] [flags]
 - `NAME`: the name of one object. Without a name, `get` and `describe` work on all objects of the type. `delete` needs a name, a label selector, or `--all`.
 - `flags`: options such as `-n demo` or `-o yaml`.
 
+The examples of this lesson use a Pod `web`, and a Deployment and a Service `api`. Create them now. The section "Create and change objects" explains these commands:
+
+```bash
+kubectl run web --image=nginx:1.28 --port=80 --labels=app=web
+kubectl create deployment api --image=nginx:1.28 --replicas=3
+kubectl expose deployment api --port=80
+kubectl wait --for=condition=Ready pod/web --timeout=120s
+```
+
+The syntax in use:
+
 ```bash
 kubectl get pods
 kubectl get pod web
-kubectl get deployments,services -n demo
+kubectl get deployments,services -n kube-system
 kubectl get deployment/api service/api
-kubectl get -f web.yaml
 ```
 
 Every command has built-in help with examples, for example `kubectl create deployment --help`. `kubectl api-resources` lists all types with their short names, and `kubectl explain` documents the fields. [API Objects and Manifests](/learn/kubernetes/core-concepts/api-objects-and-manifests) shows both commands.
@@ -59,8 +69,8 @@ Every command has built-in help with examples, for example `kubectl create deplo
 kubectl get pods
 kubectl get pods -n kube-system
 kubectl get pods -A
-kubectl get pods --watch
 kubectl describe pod web
+kubectl get pods --watch   # stop with Ctrl+C
 ```
 
 `get` prints a table with one line for each object. `describe` prints the details of an object in a readable form, with its recent events at the end. Read the events first when something does not work.
@@ -111,16 +121,15 @@ kubectl get pv --sort-by=.spec.capacity.storage
 kubectl get pods --no-headers | wc -l
 ```
 
-`-l` filters by label, and `--field-selector` filters by field. `--sort-by` takes a JSONPath expression and sorts by that field. `--no-headers` removes the title line, so you can count the lines.
+`-l` filters by label, and `--field-selector` filters by field. `--sort-by` takes a JSONPath expression and sorts by that field. `--no-headers` removes the title line, so you can count the lines. Replace `worker1` with the name of one of your nodes.
 
 ## Create and change objects
 
 ### Imperative commands
 
+At the start of this lesson you used three imperative commands: `kubectl run`, `kubectl create deployment`, and `kubectl expose`. One more:
+
 ```bash
-kubectl run web --image=nginx:1.28 --port=80
-kubectl create deployment api --image=nginx:1.28 --replicas=3
-kubectl expose deployment api --port=80
 kubectl create configmap app-config --from-literal=MODE=dev
 ```
 
@@ -132,7 +141,7 @@ Many settings have no flag, for example probes and volumes. Do not start from an
 
 ```bash
 kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
-kubectl run web --image=nginx:1.28 --port=80 --dry-run=client -o yaml > web.yaml
+kubectl run web --image=nginx:1.28 --port=80 --labels=app=web --dry-run=client -o yaml > web.yaml
 ```
 
 `--dry-run=client` builds the object and prints it. Nothing is sent to the cluster. `--dry-run=server` sends the request, and the API server runs all its checks but saves nothing.
@@ -175,10 +184,12 @@ Generate with `--dry-run=client -o yaml`, edit the file, and apply it. This is f
 ```bash
 kubectl diff -f api.yaml
 kubectl apply -f api.yaml
-kubectl apply -f manifests/
+kubectl get -f api.yaml
 ```
 
-`kubectl diff` shows what `apply` would change in the cluster. Its exit code is 0 when there is no difference and 1 when there are differences. `apply` accepts a file, a directory, a URL, or `-` for standard input. Add `--server-side` to use server-side apply.
+`kubectl diff` shows what `apply` would change in the cluster. Its exit code is 0 when there is no difference and 1 when there are differences. Here it prints nothing, because the Deployment `api` already matches the file. `apply` accepts a file, a directory, a URL, or `-` for standard input. Add `--server-side` to use server-side apply.
+
+The first `apply` on an object from `kubectl create` prints a warning: the annotation `kubectl.kubernetes.io/last-applied-configuration` is missing. kubectl adds the annotation itself, so you can ignore the warning.
 
 ### Edit, patch, and replace
 
@@ -207,29 +218,14 @@ kubectl annotate pod web description='public web site'
 
 A second value for the same key needs `--overwrite`. A key with a minus sign at the end removes the label or the annotation.
 
-### Delete
-
-```bash
-kubectl delete pod web
-kubectl delete -f api.yaml
-kubectl delete pods -l app=web
-kubectl delete pod web --grace-period=0 --force
-```
-
-`delete` waits until the object is gone. A Pod gets time to stop in a clean way: see [Pods](/learn/kubernetes/workloads/pods).
-
-<Callout type="warning" title="Force delete">
-`--grace-period=0 --force` removes the Pod from the API at once. kubectl does not wait for the node to confirm that the containers have stopped, so they can keep running for a while. Use it only for a Pod that is stuck.
-</Callout>
-
 ## Work with running containers
 
 ```bash
 kubectl logs web
-kubectl logs -f deployment/api
+kubectl logs -f deployment/api         # stop with Ctrl+C
 kubectl exec web -- ls /usr/share/nginx/html
-kubectl exec -it web -- sh
-kubectl port-forward pod/web 8080:80
+kubectl exec -it web -- sh             # leave with exit
+kubectl port-forward pod/web 8080:80   # stop with Ctrl+C
 kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
 ```
 
@@ -238,7 +234,22 @@ kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
 | `logs` | Prints the output of a container. `-f` follows new lines, `-c` picks a container, `--previous` shows the container before the last restart. See [Logs](/learn/kubernetes/troubleshooting/logs). |
 | `exec` | Runs a command in a container. Everything after `--` belongs to that command. `-it` gives you an interactive shell. |
 | `port-forward` | Listens on a local port (8080) and forwards it to a port of the Pod (80) until you press Ctrl+C. It also accepts `service/api` or `deployment/api`. |
-| `cp` | Copies files between your machine and a container. The container image must have the `tar` program. |
+| `cp` | Copies files between your machine and a container. The container image must have the `tar` program. The message ``tar: Removing leading `/' from member names`` is normal. |
+
+## Delete objects
+
+```bash
+kubectl delete pod web
+kubectl delete -f api.yaml
+kubectl delete services -l app=api
+kubectl delete configmap app-config
+```
+
+`delete` waits until the object is gone. A Pod gets time to stop in a clean way: see [Pods](/learn/kubernetes/workloads/pods).
+
+<Callout type="warning" title="Force delete">
+`kubectl delete pod web --grace-period=0 --force` removes the Pod from the API at once. kubectl does not wait for the node to confirm that the containers have stopped, so they can keep running for a while. Use it only for a Pod that is stuck.
+</Callout>
 
 ## Completion and alias
 
@@ -314,7 +325,7 @@ kubectl apply -f shop.yaml
 kubectl rollout status deployment/shop
 ```
 
-The diff shows one changed line with the new image. Query the Pods and the Deployment:
+The diff shows the new image. The line `generation` changes too, because the API server counts each change of the `spec`. Query the Pods and the Deployment:
 
 ```bash
 kubectl get pods -l app=shop --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\n"}{end}' > /tmp/shop-pods.txt

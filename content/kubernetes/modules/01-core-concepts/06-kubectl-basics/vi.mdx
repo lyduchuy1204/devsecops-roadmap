@@ -33,12 +33,22 @@ kubectl [command] [TYPE] [NAME] [flags]
 - `NAME`: tên của một object. Nếu không có tên, `get` và `describe` áp dụng cho mọi object thuộc loại đó. `delete` cần có tên, label selector hoặc `--all`.
 - `flags`: các tùy chọn như `-n demo` hoặc `-o yaml`.
 
+Các ví dụ trong bài dùng một Pod `web`, một Deployment và một Service cùng tên `api`. Hãy tạo chúng ngay bây giờ. Phần "Tạo và thay đổi object" giải thích các lệnh này:
+
+```bash
+kubectl run web --image=nginx:1.28 --port=80 --labels=app=web
+kubectl create deployment api --image=nginx:1.28 --replicas=3
+kubectl expose deployment api --port=80
+kubectl wait --for=condition=Ready pod/web --timeout=120s
+```
+
+Cú pháp khi dùng thực tế:
+
 ```bash
 kubectl get pods
 kubectl get pod web
-kubectl get deployments,services -n demo
+kubectl get deployments,services -n kube-system
 kubectl get deployment/api service/api
-kubectl get -f web.yaml
 ```
 
 Lệnh nào cũng có sẵn phần trợ giúp kèm ví dụ, chẳng hạn `kubectl create deployment --help`. `kubectl api-resources` liệt kê mọi loại resource cùng short name, còn `kubectl explain` mô tả các field. Bài [API Object và Manifest](/learn/kubernetes/core-concepts/api-objects-and-manifests) trình bày cả hai lệnh.
@@ -59,8 +69,8 @@ Lệnh nào cũng có sẵn phần trợ giúp kèm ví dụ, chẳng hạn `kub
 kubectl get pods
 kubectl get pods -n kube-system
 kubectl get pods -A
-kubectl get pods --watch
 kubectl describe pod web
+kubectl get pods --watch   # dừng bằng Ctrl+C
 ```
 
 `get` in một bảng, mỗi object một dòng. `describe` in chi tiết của một object ở dạng dễ đọc, cuối output là các event gần đây. Khi có gì đó không chạy, hãy đọc event trước tiên.
@@ -111,16 +121,15 @@ kubectl get pv --sort-by=.spec.capacity.storage
 kubectl get pods --no-headers | wc -l
 ```
 
-`-l` lọc theo label, còn `--field-selector` lọc theo field. `--sort-by` nhận một biểu thức JSONPath và sắp xếp theo field đó. `--no-headers` bỏ dòng tiêu đề, nhờ vậy bạn đếm được số dòng.
+`-l` lọc theo label, còn `--field-selector` lọc theo field. `--sort-by` nhận một biểu thức JSONPath và sắp xếp theo field đó. `--no-headers` bỏ dòng tiêu đề, nhờ vậy bạn đếm được số dòng. Hãy thay `worker1` bằng tên một node của bạn.
 
 ## Tạo và thay đổi object
 
 ### Imperative command
 
+Ở đầu bài bạn đã dùng ba imperative command: `kubectl run`, `kubectl create deployment` và `kubectl expose`. Thêm một lệnh nữa:
+
 ```bash
-kubectl run web --image=nginx:1.28 --port=80
-kubectl create deployment api --image=nginx:1.28 --replicas=3
-kubectl expose deployment api --port=80
 kubectl create configmap app-config --from-literal=MODE=dev
 ```
 
@@ -132,7 +141,7 @@ Nhiều thiết lập không có flag tương ứng, ví dụ probe và volume. 
 
 ```bash
 kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
-kubectl run web --image=nginx:1.28 --port=80 --dry-run=client -o yaml > web.yaml
+kubectl run web --image=nginx:1.28 --port=80 --labels=app=web --dry-run=client -o yaml > web.yaml
 ```
 
 `--dry-run=client` dựng object rồi in ra. Không có gì được gửi tới cluster. `--dry-run=server` gửi request đi, API server chạy đủ mọi bước kiểm tra nhưng không lưu gì.
@@ -175,10 +184,12 @@ Hãy sinh manifest bằng `--dry-run=client -o yaml`, sửa file rồi apply. C�
 ```bash
 kubectl diff -f api.yaml
 kubectl apply -f api.yaml
-kubectl apply -f manifests/
+kubectl get -f api.yaml
 ```
 
-`kubectl diff` cho thấy `apply` sẽ thay đổi gì trong cluster. Exit code của nó là 0 khi không có khác biệt và là 1 khi có khác biệt. `apply` nhận một file, một thư mục, một URL, hoặc `-` để đọc từ standard input. Thêm `--server-side` để dùng server-side apply.
+`kubectl diff` cho thấy `apply` sẽ thay đổi gì trong cluster. Exit code của nó là 0 khi không có khác biệt và là 1 khi có khác biệt. Ở đây nó không in gì, vì Deployment `api` đã khớp với file. `apply` nhận một file, một thư mục, một URL, hoặc `-` để đọc từ standard input. Thêm `--server-side` để dùng server-side apply.
+
+Lần `apply` đầu tiên trên một object được tạo bằng `kubectl create` in ra một cảnh báo: thiếu annotation `kubectl.kubernetes.io/last-applied-configuration`. kubectl tự thêm annotation này nên bạn có thể bỏ qua cảnh báo.
 
 ### Edit, patch và replace
 
@@ -207,29 +218,14 @@ kubectl annotate pod web description='public web site'
 
 Muốn đặt giá trị mới cho một key đã có, bạn cần `--overwrite`. Để xóa label hoặc annotation, hãy thêm dấu trừ vào cuối key.
 
-### Delete
-
-```bash
-kubectl delete pod web
-kubectl delete -f api.yaml
-kubectl delete pods -l app=web
-kubectl delete pod web --grace-period=0 --force
-```
-
-`delete` chờ cho tới khi object biến mất. Pod có một khoảng thời gian để dừng gọn gàng: xem bài [Pod](/learn/kubernetes/workloads/pods).
-
-<Callout type="warning" title="Force delete">
-`--grace-period=0 --force` xóa Pod khỏi API ngay lập tức. kubectl không chờ node xác nhận các container đã dừng, nên chúng có thể còn chạy thêm một lúc. Chỉ dùng cách này cho Pod bị kẹt.
-</Callout>
-
 ## Làm việc với container đang chạy
 
 ```bash
 kubectl logs web
-kubectl logs -f deployment/api
+kubectl logs -f deployment/api         # dừng bằng Ctrl+C
 kubectl exec web -- ls /usr/share/nginx/html
-kubectl exec -it web -- sh
-kubectl port-forward pod/web 8080:80
+kubectl exec -it web -- sh             # thoát bằng exit
+kubectl port-forward pod/web 8080:80   # dừng bằng Ctrl+C
 kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
 ```
 
@@ -238,7 +234,22 @@ kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
 | `logs` | In output của một container. `-f` theo dõi các dòng mới, `-c` chọn container, `--previous` xem container trước lần restart gần nhất. Xem bài [Log](/learn/kubernetes/troubleshooting/logs). |
 | `exec` | Chạy một lệnh trong container. Mọi thứ đứng sau `--` thuộc về lệnh đó. `-it` cho bạn một shell tương tác. |
 | `port-forward` | Lắng nghe trên một port local (8080) và chuyển tiếp tới một port của Pod (80) cho tới khi bạn nhấn Ctrl+C. Lệnh này cũng nhận `service/api` hoặc `deployment/api`. |
-| `cp` | Copy file giữa máy của bạn và một container. Container image phải có chương trình `tar`. |
+| `cp` | Copy file giữa máy của bạn và một container. Container image phải có chương trình `tar`. Thông báo ``tar: Removing leading `/' from member names`` là bình thường. |
+
+## Xóa object
+
+```bash
+kubectl delete pod web
+kubectl delete -f api.yaml
+kubectl delete services -l app=api
+kubectl delete configmap app-config
+```
+
+`delete` chờ cho tới khi object biến mất. Pod có một khoảng thời gian để dừng gọn gàng: xem bài [Pod](/learn/kubernetes/workloads/pods).
+
+<Callout type="warning" title="Force delete">
+`kubectl delete pod web --grace-period=0 --force` xóa Pod khỏi API ngay lập tức. kubectl không chờ node xác nhận các container đã dừng, nên chúng có thể còn chạy thêm một lúc. Chỉ dùng cách này cho Pod bị kẹt.
+</Callout>
 
 ## Completion và alias
 
@@ -314,7 +325,7 @@ kubectl apply -f shop.yaml
 kubectl rollout status deployment/shop
 ```
 
-Diff cho thấy một dòng thay đổi với image mới. Truy vấn các Pod và Deployment:
+Diff cho thấy image mới. Dòng `generation` cũng đổi, vì API server đếm mỗi lần `spec` thay đổi. Truy vấn các Pod và Deployment:
 
 ```bash
 kubectl get pods -l app=shop --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\n"}{end}' > /tmp/shop-pods.txt
