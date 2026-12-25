@@ -33,7 +33,7 @@ export function Header({ locale, dict }: Props) {
         <Link
           href={`/${locale}`}
           aria-label={siteConfig.name}
-          className="flex h-10 shrink-0 items-center gap-2.5 rounded-lg font-bold tracking-tight"
+          className="flex h-10 min-w-10 shrink-0 items-center gap-2.5 rounded-lg font-bold tracking-tight"
         >
           <Logo className="size-8" />
           <span className="hidden text-[0.95rem] sm:block">{siteConfig.name}</span>

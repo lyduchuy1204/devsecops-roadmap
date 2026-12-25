@@ -19,11 +19,7 @@ export function LocaleSwitch({ locale, label }: Props) {
   const pathname = usePathname()
 
   return (
-    <div
-      role="group"
-      aria-label={label}
-      className="flex h-10 items-center rounded-lg border border-border-control bg-surface p-0.5"
-    >
+    <div role="group" aria-label={label} className="flex rounded-lg bg-surface ring-1 ring-border-control ring-inset">
       {locales.map((item) => (
         <Link
           key={item}
@@ -34,12 +30,16 @@ export function LocaleSwitch({ locale, label }: Props) {
           title={localeNames[item]}
           aria-current={item === locale ? "true" : undefined}
           onClick={() => rememberLocale(item)}
-          className={clsx(
-            "grid h-full min-w-10 place-items-center rounded-md text-xs font-bold tracking-wide uppercase transition-colors",
-            item === locale ? "bg-primary text-primary-fg" : "text-muted hover:text-fg",
-          )}
+          className="group grid size-10 place-items-center rounded-lg"
         >
-          {item}
+          <span
+            className={clsx(
+              "rounded-md px-2 py-1.5 text-xs font-bold tracking-wide uppercase transition-colors",
+              item === locale ? "bg-primary text-primary-fg" : "text-muted group-hover:text-fg",
+            )}
+          >
+            {item}
+          </span>
         </Link>
       ))}
     </div>

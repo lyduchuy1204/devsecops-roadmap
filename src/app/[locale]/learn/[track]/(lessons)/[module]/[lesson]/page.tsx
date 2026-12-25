@@ -120,7 +120,7 @@ export default async function LessonPage({ params }: Props) {
                 {format(dict.course.minutes, { minutes: lesson.minutes })}
               </span>
               {lesson.exams.map((exam) => (
-                <Link key={exam} href={`/${locale}/exams/${exam}`} className="rounded-md">
+                <Link key={exam} href={`/${locale}/exams/${exam}`} className="-my-1 rounded-md py-1">
                   <ExamBadge exam={exam} />
                 </Link>
               ))}
