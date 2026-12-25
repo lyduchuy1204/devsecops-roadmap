@@ -54,9 +54,24 @@ Scheduler chỉ biết các zone có trong label của node. Nếu không node n
 | `topologyKey` | Node label dùng để chia domain. Node không có label này bị bỏ qua. |
 | `whenUnsatisfiable` | `DoNotSchedule` (mặc định) giữ Pod ở trạng thái Pending. `ScheduleAnyway` vẫn schedule Pod và chỉ ưu tiên node có skew thấp hơn. |
 | `labelSelector` | Những Pod nào được đếm. Thường là chính label của Pod. Chỉ Pod trong cùng namespace mới được đếm. |
-| `minDomains` | Không bắt buộc, chỉ dùng với `DoNotSchedule`. Nếu số domain hợp lệ ít hơn giá trị này, số Pod nhỏ nhất được tính là 0. |
+| `minDomains` | Số domain tối thiểu cần có. Không bắt buộc, chỉ dùng với `DoNotSchedule`. Ví dụ bạn đặt `minDomains: 3` nhưng chỉ có 2 zone. Khi đó scheduler coi như có zone thứ ba với 0 Pod, nên mỗi zone chỉ nhận tối đa `maxSkew` Pod. |
 | `matchLabelKeys` | Danh sách key của Pod label (không bắt buộc), ví dụ `pod-template-hash`, để mỗi revision của Deployment được đếm riêng. |
 | `nodeAffinityPolicy`, `nodeTaintsPolicy` | Node affinity và taint có ảnh hưởng đến việc node nào được đếm hay không. Giá trị mặc định là `Honor` và `Ignore`. |
+
+<Callout type="warning" title="Control plane node cũng được đếm">
+Với `topologyKey: kubernetes.io/hostname`, mỗi node là một domain, kể cả control plane node. Mặc định, constraint không xét taint. Vì vậy control plane node là một domain luôn có 0 Pod. Với `maxSkew: 1` và `DoNotSchedule`, mỗi worker khi đó chỉ nhận được 1 Pod, và mọi Pod còn lại ở mãi trạng thái `Pending`. Hãy đặt `nodeTaintsPolicy: Honor` để scheduler không đếm những node có taint mà Pod không tolerate.
+</Callout>
+
+```yaml {5}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    nodeTaintsPolicy: Honor
+    labelSelector:
+      matchLabels:
+        app: web
+```
 
 Bạn có thể khai báo nhiều constraint, ví dụ một constraint cho zone và một constraint cho node. Node phải thỏa mãn tất cả. Nếu bạn không khai báo constraint nào, scheduler áp dụng constraint mặc định có sẵn với `ScheduleAnyway`, nên Pod của một Deployment vốn đã có xu hướng dàn ra một chút.
 
@@ -97,23 +112,38 @@ kubectl get priorityclasses
 kubectl get pod -n kube-system -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
 ```
 
+Với Deployment, `priorityClassName` nằm trong Pod template. Pod đang chạy giữ priority cũ. Khi bạn đổi template, Deployment thay chúng bằng Pod mới có priority mới:
+
+```bash
+kubectl apply -f high-priority.yaml
+kubectl create deployment api --image=nginx:1.29
+kubectl patch deployment api -p '{"spec":{"template":{"spec":{"priorityClassName":"high-priority"}}}}'
+kubectl rollout status deployment api
+kubectl get pods -l app=api -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl get priorityclasses --sort-by=.value
+kubectl delete deployment api
+kubectl delete priorityclass high-priority
+```
+
+`--sort-by=.value` xếp giá trị cao nhất ở cuối. Hãy xem dòng cuối khi task yêu cầu một giá trị cao hơn hoặc thấp hơn class đã có.
+
 ## Preemption
 
-Nếu không schedule được một Pod có priority cao hơn, scheduler thử **preemption**: nó tìm một node mà nếu gỡ các Pod có priority thấp hơn trên đó thì sẽ đủ chỗ.
+Nếu không schedule được một Pod có priority cao hơn, scheduler thử **preemption**: nó tìm một node mà nếu gỡ các Pod có priority thấp hơn trên đó thì sẽ đủ chỗ. Diagram gọi Pod mới này là "Pod P". Những Pod phải nhường chỗ gọi là Pod bị preempt.
 
 <Diagram name="preemption" />
 
 Một số chi tiết quan trọng trong thực tế:
 
-- Các Pod bị preempt được dừng theo cơ chế graceful termination. P phải chờ chúng dừng hẳn, nên P không được schedule ngay.
-- P không phải lúc nào cũng được đặt lên node đã được nominate. Nếu một node khác có chỗ trước, scheduler có thể dùng node đó.
+- Các Pod bị preempt được dừng theo cơ chế graceful termination. Pod P phải chờ chúng dừng hẳn, nên không được schedule ngay.
+- Pod P không phải lúc nào cũng được đặt lên node đã được nominate. Nếu một node khác có chỗ trước, scheduler có thể dùng node đó.
 - Scheduler cố gắng chọn Pod để preempt sao cho không vi phạm PodDisruptionBudget, nhưng không bảo đảm điều này.
 - Scheduler chỉ gỡ Pod trên một node. QoS class không được xét đến, chỉ priority mới quan trọng.
 
-Sau một lần preemption, hãy kiểm tra status của Pod và các event. Thay `P` bằng tên Pod của bạn:
+Sau một lần preemption, hãy kiểm tra status của Pod mới và các event:
 
 ```bash
-kubectl get pod P -o jsonpath='{.status.nominatedNodeName}'
+kubectl get pod <pod-name> -o jsonpath='{.status.nominatedNodeName}'
 kubectl get events --field-selector reason=Preempted
 ```
 
@@ -165,7 +195,7 @@ kubectl delete pdb web-pdb
 | Taint-based eviction | Control plane, khi node có taint `NoExecute` mà Pod không tolerate | Không | Có |
 | Node-pressure eviction | Kubelet, khi node thiếu memory, disk hoặc PID | Không | Không phải lúc nào cũng có |
 
-Node-pressure eviction bảo vệ chính node. Kubelet bỏ qua PDB và, với hard threshold, không chờ hết grace period. Request và limit trong bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giúp kubelet chọn đúng Pod để evict.
+Node-pressure eviction bảo vệ chính node. Kubelet bỏ qua PDB. Khi node chạm một **hard threshold**, kubelet kill Pod ngay và không chờ grace period. Hard threshold là ngưỡng khai báo trong cấu hình của kubelet. Trên Linux, giá trị mặc định cho memory là còn dưới `100Mi`. Request và limit trong bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giúp kubelet chọn đúng Pod để evict.
 
 <Callout type="exam">
 Hãy nhớ các lệnh nhanh: `kubectl create priorityclass NAME --value=1000 --description="..."` (thêm `--global-default` hoặc `--preemption-policy=Never` khi đề yêu cầu) và `kubectl create pdb NAME --selector=app=x --min-available=1`. Dùng `kubectl explain pod.spec.topologySpreadConstraints` để nhớ lại tên các field. Nếu drain bị treo với thông báo "Cannot evict pod", nguyên nhân thường là PDB.
@@ -175,13 +205,18 @@ Hãy nhớ các lệnh nhanh: `kubectl create priorityclass NAME --value=1000 --
 
 <Lab title="Dàn đều, ưu tiên và bảo vệ một Deployment">
 
-Dùng một cluster có các node `cp1`, `worker1` và `worker2`.
+Dùng một cluster có các node `cp1`, `worker1` và `worker2`. Trên cluster kind, ba tên này là `kind-control-plane`, `kind-worker` và `kind-worker2`. Tạo Deployment `stock` mà bạn sẽ sửa ở task cuối:
+
+```bash
+kubectl create deployment stock --image=nginx:1.29 --replicas=4
+```
 
 1. Đặt `worker1` vào zone `zone-a` và `worker2` vào zone `zone-b` bằng label `topology.kubernetes.io/zone`.
 2. Tạo một PriorityClass tên `shop-high` với giá trị `100000`. Class này không được là global default.
-3. Tạo một Deployment tên `shop` có 4 replica với image `nginx:1.29`, dùng `shop-high`. Các replica phải dàn đều qua các zone, và Pod nào khiến các zone không còn đồng đều thì phải ở trạng thái Pending.
+3. Tạo một Deployment tên `shop` có 4 replica với image `nginx:1.29`, dùng `shop-high`. Số Pod giữa hai zone không được chênh nhau quá 1. Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`.
 4. Tạo một PodDisruptionBudget tên `shop-pdb` giữ ít nhất 3 Pod `shop` luôn sẵn sàng. Kiểm tra xem lúc này một lần drain có thể evict bao nhiêu Pod.
 5. Scale `shop` xuống 3 replica và kiểm tra lại PDB.
+6. Sửa Deployment `stock` đã có. Các Pod của nó cũng dùng `shop-high`. Số Pod giữa hai node không được chênh nhau quá 1, và Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`. Cả 4 Pod đều phải chạy.
 
 <Solution>
 
@@ -246,11 +281,43 @@ kubectl get pdb shop-pdb
 
 Lệnh scale down không bị chặn, vì scale không dùng Eviction API. Lúc này `ALLOWED DISRUPTIONS` là 0, nên drain `worker1` hoặc `worker2` sẽ phải chờ đến khi bạn thêm replica hoặc sửa PDB.
 
+Với task cuối, cả hai field đều nằm trong Pod template của Deployment đã có:
+
+```bash
+kubectl edit deployment stock
+```
+
+```yaml
+  template:
+    spec:
+      priorityClassName: shop-high
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app: stock
+```
+
+```bash
+kubectl rollout status deployment stock
+kubectl get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PRIORITY:.spec.priority
+```
+
+Mỗi worker chạy hai Pod, và mọi Pod đều có priority 100000. Một Pod cũ có priority 0 có thể còn trong danh sách thêm vài giây. Có hai dòng dễ bị quên:
+
+- Nếu thiếu `nodeTaintsPolicy: Honor`, control plane node được đếm như một domain có 0 Pod, và hai Pod ở mãi trạng thái `Pending`.
+- Nếu thiếu `matchLabelKeys`, trong lúc rollout scheduler đếm cả các Pod cũ. Khi Pod cũ đã dừng hết, các Pod mới có thể phân bố không đều.
+
 Dọn dẹp:
 
 ```bash
 kubectl delete pdb shop-pdb
-kubectl delete deployment shop
+kubectl delete deployment shop stock
 kubectl delete priorityclass shop-high
 kubectl label node worker1 worker2 topology.kubernetes.io/zone-
 ```
