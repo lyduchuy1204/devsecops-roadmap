@@ -56,7 +56,7 @@ spec:
 | `metadata.labels` | Các cặp key-value mà Service và controller dùng để chọn Pod. |
 | `spec.containers` | Danh sách container. Mỗi container cần `name` và `image`. |
 | `ports.containerPort` | Port mà ứng dụng listen. Field này chỉ là thông tin cho người đọc và các tool. Nó không mở hay chặn port nào. |
-| `resources` | CPU và memory mà container yêu cầu, và giới hạn mà container được dùng. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits). |
+| `resources` | CPU và memory mà container yêu cầu, và giới hạn mà container được dùng. `100m` là một phần mười của một CPU core, còn `64Mi` là 64 mebibyte. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits). |
 | `spec.restartPolicy` | Việc kubelet làm khi một container kết thúc: `Always` (mặc định), `OnFailure` hoặc `Never`. |
 | `spec.terminationGracePeriodSeconds` | Khoảng thời gian dành cho các container để dừng gọn gàng. Mặc định là 30 giây. |
 
@@ -78,7 +78,7 @@ kubectl run web --image=nginx:1.30 --port=80 --labels=app=web
 kubectl run web --image=nginx:1.30 --port=80 --dry-run=client -o yaml > pod.yaml
 ```
 
-Dùng các lệnh sau để xem một Pod. Lệnh đầu tiên chờ tới khi node có image và container chạy:
+Dùng các lệnh sau để xem một Pod:
 
 ```bash
 kubectl wait --for=condition=Ready pod/web --timeout=120s
@@ -87,10 +87,35 @@ kubectl describe pod web             # container, condition, event
 kubectl logs web                     # output của container
 kubectl exec web -- nginx -v         # chạy một lệnh trong container
 kubectl exec -it web -- sh           # mở shell trong container, thoát bằng exit
-kubectl delete pod web
 ```
 
-Phần **Events** ở cuối output của `kubectl describe pod` là chỗ đầu tiên cần xem khi Pod không start. Nó cho thấy từng bước mà scheduler và kubelet đã làm.
+`kubectl wait` dừng ngay khi Pod có condition `Ready`. Nếu hết thời gian ghi trong `--timeout` mà Pod vẫn chưa ready, lệnh báo lỗi. Các bài lab dùng lệnh này để lệnh kế tiếp không chạy quá sớm.
+
+Phần **Events** ở cuối output của `kubectl describe pod` là chỗ đầu tiên cần xem khi Pod không start. Nó cho thấy từng bước mà scheduler và kubelet đã làm. `kubectl events --for pod/web` chỉ in riêng phần này.
+
+Khi `kubectl describe` tìm thấy nhiều object, ví dụ với `-l app=web`, nó ẩn phần event. Flag `--show-events=true` hiện phần này.
+
+### Pod tạm để kiểm tra
+
+Bạn thường cần chạy một lệnh từ bên trong cluster, ví dụ để gọi một Pod hoặc một Service. Hãy tạo một Pod tạm, Pod này tự biến mất khi lệnh kết thúc. Ví dụ sau gọi Pod `web` qua IP address của nó:
+
+```bash
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP
+```
+
+- `-it` nối terminal của bạn với container, nhờ vậy bạn thấy output.
+- `--rm` xóa Pod khi lệnh kết thúc. Flag này chỉ dùng được cùng với `-i` hoặc `-it`.
+- `--restart=Never` đặt `restartPolicy`. Với giá trị mặc định `Always`, container sẽ chạy lại lệnh hết lần này tới lần khác.
+- Mọi thứ đứng sau `--` là lệnh chạy trong container. `wget -qO-` in nội dung trang ra màn hình.
+
+kubectl còn in ra các thông báo về phiên terminal. Khi lệnh kết thúc rất nhanh, bạn thấy `couldn't attach to pod/tmp`, hoặc output xuất hiện hai lần. Bạn có thể bỏ qua điều này.
+
+Xóa Pod `web`:
+
+```bash
+kubectl delete pod web
+```
 
 ## Lifecycle của Pod
 
@@ -131,7 +156,7 @@ Condition cho biết Pod đã đi tới bước nào trên đường tới trạ
 | `PodScheduled` | Scheduler đã chọn node. |
 | `PodReadyToStartContainers` | Sandbox và network của Pod đã sẵn sàng. |
 | `Initialized` | Mọi init container đã chạy xong và thành công. |
-| `ContainersReady` | Mọi container đều qua readiness check. |
+| `ContainersReady` | Mọi container đã sẵn sàng. Nếu container có readiness probe, phép kiểm tra này phải thành công. Xem bài [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks). |
 | `Ready` | Pod phục vụ được request. Service chỉ gửi traffic tới các Pod đang `Ready`. |
 
 ### Restart policy
@@ -170,7 +195,7 @@ Control plane đánh dấu Pod là chưa ready trong EndpointSlice của mọi S
 
 ### preStop hook chạy
 
-Nếu container có `preStop` hook, kubelet chạy hook đó trước. Thời gian chạy hook được tính vào grace period.
+`preStop` hook là một lệnh mà bạn khai báo trong container. Kubelet chạy nó ngay trước khi dừng container. Thời gian chạy hook được tính vào grace period.
 
 ### Container nhận SIGTERM
 
@@ -212,7 +237,7 @@ Pod mà bạn tạo trực tiếp gọi là **bare Pod**. Không có gì theo d�
 
 - Nếu node hỏng hoặc Pod bị evict, Pod mất luôn. Không ai tạo Pod mới.
 - Bạn không scale được nó và không cập nhật được nó bằng một rollout.
-- Phần lớn field của một Pod đang chạy không đổi được. Bạn đổi được `image` của container, nhưng với hầu hết thay đổi khác, bạn phải xóa Pod rồi tạo lại.
+- Phần lớn field của một Pod đang chạy không đổi được. Bạn đổi được image bằng `kubectl set image pod/web CONTAINER=IMAGE`, nhưng với hầu hết thay đổi khác, bạn phải xóa Pod rồi tạo lại.
 
 Vì vậy, với workload thật, bạn tạo một controller, và controller tạo Pod từ một Pod template: [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets) cho ứng dụng stateless, [StatefulSet](/learn/kubernetes/workloads/statefulsets), [DaemonSet](/learn/kubernetes/workloads/daemonsets) hoặc [Job](/learn/kubernetes/workloads/jobs-and-cronjobs). Bare Pod vẫn có ích khi thử nhanh, khi debug và trong các task của kỳ thi.
 
@@ -232,6 +257,7 @@ Làm việc trong một namespace mới tên `demo`.
 2. Tìm status của Pod, phase của nó và event giải thích vấn đề.
 3. Sửa Pod để nó chạy `nginx:1.30`. Không xóa Pod.
 4. Kiểm tra Pod đang `Running` và in phiên bản nginx từ bên trong container.
+5. Gọi trang chủ của `web` từ một Pod tạm. Pod tạm không được nằm lại trong cluster.
 
 <Solution>
 
@@ -272,12 +298,12 @@ Event tương tự như sau. Event `Failed` nêu tên image mà kubelet không t
 ```text
 Type     Reason     Age                From               Message
 ----     ------     ----               ----               -------
-Normal   Scheduled  60s                default-scheduler  Successfully assigned demo/web to worker1
-Normal   Pulling    20s (x3 over 60s)  kubelet            spec.containers{web}: Pulling image "nginx:1.300"
-Warning  Failed     18s (x3 over 58s)  kubelet            spec.containers{web}: Failed to pull image "nginx:1.300": ... not found
-Warning  Failed     18s (x3 over 58s)  kubelet            spec.containers{web}: Error: ErrImagePull
-Normal   BackOff    5s (x4 over 57s)   kubelet            spec.containers{web}: Back-off pulling image "nginx:1.300"
-Warning  Failed     5s (x4 over 57s)   kubelet            spec.containers{web}: Error: ImagePullBackOff
+Normal   Scheduled  45s                default-scheduler  Successfully assigned demo/web to kind-worker
+Normal   BackOff    21s (x2 over 44s)  kubelet            spec.containers{web}: Back-off pulling image "nginx:1.300"
+Warning  Failed     21s (x2 over 44s)  kubelet            spec.containers{web}: Error: ImagePullBackOff
+Normal   Pulling    6s (x3 over 45s)   kubelet            spec.containers{web}: Pulling image "nginx:1.300"
+Warning  Failed     6s (x3 over 45s)   kubelet            spec.containers{web}: Failed to pull image "nginx:1.300": ... not found
+Warning  Failed     6s (x3 over 45s)   kubelet            spec.containers{web}: Error: ErrImagePull
 ```
 
 Image của container là một trong số ít field bạn đổi được trên Pod đang chạy. `kubectl run` đặt tên container giống tên Pod, nên container tên là `web`:
@@ -299,6 +325,13 @@ NAME   READY   STATUS    RESTARTS   AGE
 web    1/1     Running   0          2m
 ```
 
+Gọi trang từ một Pod tạm. Output có dòng `Welcome to nginx!`:
+
+```bash
+POD_IP=$(kubectl get pod web -n demo -o jsonpath='{.status.podIP}')
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP
+```
+
 Dọn dẹp:
 
 ```bash
@@ -314,5 +347,6 @@ kubectl delete namespace demo
 - Pod gồm một hoặc nhiều container dùng chung một IP address, `localhost` và các volume, và chạy cùng nhau trên một node.
 - `status.phase` là `Pending`, `Running`, `Succeeded` hoặc `Failed`. Cột `STATUS` của `kubectl get pods` hiện các lý do như `ImagePullBackOff` và `CrashLoopBackOff`.
 - Kubelet restart container theo `restartPolicy`, với thời gian chờ tăng dần tới tối đa 5 phút.
+- `kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- COMMAND` chạy một lệnh bên trong cluster và không để lại Pod nào.
 - Khi Pod bị xóa, các container được dừng gọn gàng: `preStop` hook, rồi `SIGTERM`, rồi `SIGKILL` khi hết `terminationGracePeriodSeconds` (mặc định 30 giây).
 - Bare Pod bị mất thì không được thay thế. Hãy dùng controller như Deployment cho workload thật.

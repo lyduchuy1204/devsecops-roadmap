@@ -56,7 +56,7 @@ spec:
 | `metadata.labels` | Key-value pairs that Services and controllers use to select the Pod. |
 | `spec.containers` | List of containers. Each one needs a `name` and an `image`. |
 | `ports.containerPort` | The port the application listens on. The field is information for people and tools. It does not open or block a port. |
-| `resources` | CPU and memory that the container asks for and the limit it may use. See [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits). |
+| `resources` | CPU and memory that the container asks for and the limit it may use. `100m` is one tenth of a CPU core, and `64Mi` is 64 mebibytes. See [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits). |
 | `spec.restartPolicy` | What the kubelet does when a container exits: `Always` (default), `OnFailure`, or `Never`. |
 | `spec.terminationGracePeriodSeconds` | Time that the containers get to stop cleanly. The default is 30 seconds. |
 
@@ -78,7 +78,7 @@ kubectl run web --image=nginx:1.30 --port=80 --labels=app=web
 kubectl run web --image=nginx:1.30 --port=80 --dry-run=client -o yaml > pod.yaml
 ```
 
-Use these commands to look at a Pod. The first one waits until the image is on the node and the container runs:
+Use these commands to look at a Pod:
 
 ```bash
 kubectl wait --for=condition=Ready pod/web --timeout=120s
@@ -87,10 +87,35 @@ kubectl describe pod web             # containers, conditions, events
 kubectl logs web                     # output of the container
 kubectl exec web -- nginx -v         # run one command in the container
 kubectl exec -it web -- sh           # open a shell in the container, leave it with exit
-kubectl delete pod web
 ```
 
-The **Events** section at the end of `kubectl describe pod` is the first place to look when a Pod does not start. It shows what the scheduler and the kubelet did, step by step.
+`kubectl wait` stops as soon as the Pod has the condition `Ready`. After the time in `--timeout` it ends with an error. The labs use it, so that the next command does not come too early.
+
+The **Events** section at the end of `kubectl describe pod` is the first place to look when a Pod does not start. It shows what the scheduler and the kubelet did, step by step. `kubectl events --for pod/web` prints only this part.
+
+When `kubectl describe` finds more than one object, for example with `-l app=web`, it hides the events. The flag `--show-events=true` shows them.
+
+### A temporary Pod for tests
+
+You often need one command that runs inside the cluster, for example to call a Pod or a Service. Start a temporary Pod that disappears when its command ends. This example calls the Pod `web` on its IP address:
+
+```bash
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP
+```
+
+- `-it` connects your terminal to the container, so you see the output.
+- `--rm` deletes the Pod when the command ends. It works only together with `-i` or `-it`.
+- `--restart=Never` sets the `restartPolicy`. With the default `Always`, the container would run the command again and again.
+- Everything after `--` is the command in the container. `wget -qO-` prints the page.
+
+kubectl also prints messages about the terminal session. When the command ends very fast, you see `couldn't attach to pod/tmp`, or the output appears two times. You can ignore this.
+
+Delete the Pod `web`:
+
+```bash
+kubectl delete pod web
+```
 
 ## Pod lifecycle
 
@@ -131,7 +156,7 @@ Conditions show how far the Pod is on the way to serve traffic. Each one is `Tru
 | `PodScheduled` | The scheduler picked a node. |
 | `PodReadyToStartContainers` | The sandbox and the network of the Pod are ready. |
 | `Initialized` | All init containers finished with success. |
-| `ContainersReady` | All containers pass their readiness check. |
+| `ContainersReady` | All containers are ready. If a container has a readiness probe, this check must succeed. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks). |
 | `Ready` | The Pod can serve requests. Services send traffic only to Pods that are `Ready`. |
 
 ### Restart policy
@@ -170,7 +195,7 @@ The control plane marks the Pod as not ready in the EndpointSlices of every Serv
 
 ### The preStop hook runs
 
-If a container has a `preStop` hook, the kubelet runs it first. The time of the hook counts against the grace period.
+A `preStop` hook is a command that you declare in the container. The kubelet runs it just before it stops the container. The time of the hook counts against the grace period.
 
 ### The containers receive SIGTERM
 
@@ -212,7 +237,7 @@ A Pod that you create directly is a **bare Pod**. Nothing watches it:
 
 - If the node fails or the Pod is evicted, the Pod is gone. No one creates a new one.
 - You cannot scale it or update it with a rollout.
-- Most fields of a running Pod cannot be changed. You can change the container `image`, but for almost any other change you must delete the Pod and create it again.
+- Most fields of a running Pod cannot be changed. You can change the image with `kubectl set image pod/web CONTAINER=IMAGE`, but for almost any other change you must delete the Pod and create it again.
 
 So for real workloads you create a controller, and the controller creates the Pods from a Pod template: a [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets) for stateless applications, a [StatefulSet](/learn/kubernetes/workloads/statefulsets), a [DaemonSet](/learn/kubernetes/workloads/daemonsets), or a [Job](/learn/kubernetes/workloads/jobs-and-cronjobs). Bare Pods are still useful for a quick test, for debugging, and in exam tasks.
 
@@ -232,6 +257,7 @@ Work in a new namespace named `demo`.
 2. Find the status of the Pod, its phase, and the event that explains the problem.
 3. Fix the Pod so that it runs `nginx:1.30`. Do not delete the Pod.
 4. Check that the Pod is `Running` and print the nginx version from inside the container.
+5. Request the start page of `web` from a temporary Pod. The temporary Pod must not stay in the cluster.
 
 <Solution>
 
@@ -272,12 +298,12 @@ The events are similar to this. The `Failed` event names the image that the kube
 ```text
 Type     Reason     Age                From               Message
 ----     ------     ----               ----               -------
-Normal   Scheduled  60s                default-scheduler  Successfully assigned demo/web to worker1
-Normal   Pulling    20s (x3 over 60s)  kubelet            spec.containers{web}: Pulling image "nginx:1.300"
-Warning  Failed     18s (x3 over 58s)  kubelet            spec.containers{web}: Failed to pull image "nginx:1.300": ... not found
-Warning  Failed     18s (x3 over 58s)  kubelet            spec.containers{web}: Error: ErrImagePull
-Normal   BackOff    5s (x4 over 57s)   kubelet            spec.containers{web}: Back-off pulling image "nginx:1.300"
-Warning  Failed     5s (x4 over 57s)   kubelet            spec.containers{web}: Error: ImagePullBackOff
+Normal   Scheduled  45s                default-scheduler  Successfully assigned demo/web to kind-worker
+Normal   BackOff    21s (x2 over 44s)  kubelet            spec.containers{web}: Back-off pulling image "nginx:1.300"
+Warning  Failed     21s (x2 over 44s)  kubelet            spec.containers{web}: Error: ImagePullBackOff
+Normal   Pulling    6s (x3 over 45s)   kubelet            spec.containers{web}: Pulling image "nginx:1.300"
+Warning  Failed     6s (x3 over 45s)   kubelet            spec.containers{web}: Failed to pull image "nginx:1.300": ... not found
+Warning  Failed     6s (x3 over 45s)   kubelet            spec.containers{web}: Error: ErrImagePull
 ```
 
 The image of a container is one of the few fields that you can change on a running Pod. `kubectl run` names the container like the Pod, so the container is `web`:
@@ -299,6 +325,13 @@ NAME   READY   STATUS    RESTARTS   AGE
 web    1/1     Running   0          2m
 ```
 
+Request the page from a temporary Pod. The output contains `Welcome to nginx!`:
+
+```bash
+POD_IP=$(kubectl get pod web -n demo -o jsonpath='{.status.podIP}')
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP
+```
+
 Clean up:
 
 ```bash
@@ -314,5 +347,6 @@ kubectl delete namespace demo
 - A Pod is one or more containers that share one IP address, `localhost`, and volumes, and that run together on one node.
 - `status.phase` is `Pending`, `Running`, `Succeeded`, or `Failed`. The `STATUS` column of `kubectl get pods` shows reasons such as `ImagePullBackOff` and `CrashLoopBackOff`.
 - The kubelet restarts containers according to `restartPolicy`, with a delay that grows up to 5 minutes.
+- `kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- COMMAND` runs one command inside the cluster and leaves no Pod behind.
 - Deletion is graceful: `preStop` hook, then `SIGTERM`, then `SIGKILL` after `terminationGracePeriodSeconds` (30 seconds by default).
 - Bare Pods are not replaced when they are lost. Use a controller such as a Deployment for real workloads.
