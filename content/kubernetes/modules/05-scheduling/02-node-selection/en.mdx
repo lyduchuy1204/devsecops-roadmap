@@ -1,0 +1,322 @@
+---
+title: Node Selection
+description: Use node labels, nodeSelector, node affinity, and inter-Pod affinity and anti-affinity to control which nodes can run a Pod.
+---
+
+The scheduler can place a Pod on any node that has room for it. Often you need more control: a database must run on nodes with fast disks, and two replicas must not share a node. You express these rules with labels. Node rules use the labels of nodes. Inter-Pod rules use the labels of Pods that already run.
+
+## Node labels
+
+Every node has labels. The kubelet sets a standard set:
+
+| Label | Meaning |
+| --- | --- |
+| `kubernetes.io/hostname` | Host name of the node. Often the same as the node name, but not always. |
+| `kubernetes.io/os` | Operating system, for example `linux`. |
+| `kubernetes.io/arch` | CPU architecture, for example `amd64` or `arm64`. |
+| `topology.kubernetes.io/zone` | Zone of the node. Set when a cloud provider is used, or by you. |
+| `topology.kubernetes.io/region` | Region of the node. Set when a cloud provider is used, or by you. |
+| `node.kubernetes.io/instance-type` | Machine type, if the kubelet knows it. |
+
+kubeadm also adds `node-role.kubernetes.io/control-plane` to control plane nodes. You add your own labels with `kubectl label`:
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl get nodes --show-labels
+kubectl get nodes -L disktype
+kubectl get nodes -l disktype=ssd
+```
+
+`-L` adds a column with the value of the label, and `-l` selects nodes. To change a value, add `--overwrite`. To remove a label, put a hyphen after the key:
+
+```bash
+kubectl label node worker1 disktype=nvme --overwrite
+kubectl label node worker1 disktype-
+```
+
+## nodeSelector
+
+`nodeSelector` is the simplest rule. It is a map of labels in the Pod spec. A node must have **all** of these labels.
+
+```yaml title="fast.yaml" {6-7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  nodeSelector:
+    disktype: ssd
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+If no node has the labels, the Pod stays `Pending` with the message `didn't match Pod's node affinity/selector`. The scheduler places the Pod as soon as a node gets the label.
+
+## Node affinity
+
+Node affinity does the same job as `nodeSelector` with more options: operators, several alternatives, and soft rules. There are two types:
+
+- `requiredDuringSchedulingIgnoredDuringExecution`: a hard rule. The scheduler uses only nodes that match. It works in the filter step.
+- `preferredDuringSchedulingIgnoredDuringExecution`: a soft rule. The scheduler prefers nodes that match, but uses another node if none matches. It works in the score step.
+
+`IgnoredDuringExecution` means that the rule is checked only when the Pod is scheduled. If the labels of the node change later, the Pod keeps running there.
+
+```yaml title="fast-affinity.yaml" {6-22}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: disktype
+                operator: In
+                values:
+                  - ssd
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 80
+          preference:
+            matchExpressions:
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values:
+                  - zone-a
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+This Pod must run on a node with `disktype=ssd`. Among those nodes, the scheduler prefers a node in `zone-a`.
+
+```mermaid Which nodes pass the filter for the Pod fast
+flowchart LR
+    pod["Pod fast<br/>required: disktype In (ssd)<br/>preferred: zone In (zone-a)"]
+    pod --> n1["worker1<br/>disktype=ssd, zone-a<br/>passes and gets a higher score"]
+    pod --> n2["worker2<br/>disktype=ssd, zone-b<br/>passes"]
+    pod -. "removed by the filter" .-> n3["worker3<br/>disktype=hdd<br/>does not pass"]
+```
+
+### Operators
+
+| Operator | The node matches when |
+| --- | --- |
+| `In` | the label value is one of the listed values |
+| `NotIn` | the label value is not one of the listed values |
+| `Exists` | the node has a label with this key (do not set `values`) |
+| `DoesNotExist` | the node has no label with this key (do not set `values`) |
+| `Gt` | the label value, read as an integer, is greater than the given value |
+| `Lt` | the label value, read as an integer, is less than the given value |
+
+`NotIn` and `DoesNotExist` keep Pods away from nodes. `Gt` and `Lt` work only in node affinity, not in inter-Pod affinity.
+
+### How rules combine
+
+- Several entries in `nodeSelectorTerms` are combined with **OR**. One matching term is enough.
+- Several entries in one `matchExpressions` list are combined with **AND**. All of them must match.
+- If a Pod has both `nodeSelector` and node affinity, the node must satisfy both.
+
+For preferred rules, each rule has a `weight` from 1 to 100. For every node, the scheduler adds up the weights of the preferred rules that the node satisfies. It adds this sum to the other scores of the node. A higher weight makes a rule more important, but it is not a guarantee.
+
+## Inter-Pod affinity and anti-affinity
+
+These rules look at the Pods that already run, not at node labels. They have this form: "run this Pod in a place that already runs Pods with label X" (affinity) or "do not run it in such a place" (anti-affinity).
+
+The `topologyKey` defines what a "place" is. It is the key of a node label. All nodes with the same value for this label form one place, called a topology domain:
+
+- `topologyKey: kubernetes.io/hostname`: a place is one node.
+- `topologyKey: topology.kubernetes.io/zone`: a place is one zone.
+
+The rules use the same two types as node affinity: required and preferred. The operators are `In`, `NotIn`, `Exists`, and `DoesNotExist`.
+
+This Deployment uses both rules. The anti-affinity rule puts every replica on a different node. The affinity rule prefers nodes that run a Pod with the label `app=cache`, so that the web server is close to its cache:
+
+```yaml title="web.yaml" {15-29}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web
+              topologyKey: kubernetes.io/hostname
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: cache
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: web
+          image: nginx:1.29
+```
+
+```mermaid Required anti-affinity: where can a third web Pod go
+flowchart LR
+    newpod["New Pod<br/>app=web"]
+    newpod -. "blocked: a web Pod runs here" .-> w1["worker1<br/>web, cache"]
+    newpod -. "blocked: a web Pod runs here" .-> w2["worker2<br/>web, cache"]
+    newpod --> w3["worker3<br/>no web Pod"]
+```
+
+Details that cause problems:
+
+- The `labelSelector` looks for Pods in the namespace of the new Pod. To look in other namespaces, set `namespaces` or `namespaceSelector` next to `labelSelector`.
+- With a required anti-affinity rule on `kubernetes.io/hostname`, you can run at most one replica for each node. More replicas stay `Pending`.
+- Every node should have the label that you use as `topologyKey`. If some nodes do not have it, the result can surprise you.
+- Inter-Pod rules need a lot of work from the scheduler. The official documentation does not recommend them in clusters with more than several hundred nodes.
+
+<Callout type="warning" title="Rolling updates can get stuck">
+If a Deployment has a required anti-affinity rule on the host name and as many replicas as usable nodes, a rolling update with the default settings stops when there are fewer than 4 replicas. The new Pod has no free node, and `maxUnavailable: 25%` rounds down to 0, so the Deployment does not remove an old Pod first. Set `maxUnavailable: 1` and `maxSurge: 0` in the update strategy, or use a preferred rule. See [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets).
+</Callout>
+
+## Which rule to use
+
+| Goal | Use |
+| --- | --- |
+| Run only on nodes with a label | `nodeSelector`, or required node affinity |
+| Prefer some nodes, but accept others | Preferred node affinity |
+| Choose with `NotIn`, `Exists`, `Gt`, or several alternatives | Node affinity |
+| Run near other Pods (same node or zone) | Pod affinity |
+| Keep replicas on different nodes | Pod anti-affinity, or [topology spread constraints](/learn/kubernetes/scheduling/topology-priority-and-preemption) |
+| Keep other Pods away from a node | [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations) |
+
+Affinity rules attract a Pod to nodes. They do not stop other Pods from using the same nodes. For that, you need a taint.
+
+<Callout type="exam">
+The field names are long and easy to get wrong. If the task only says "schedule the Pod on a node with label X", use `nodeSelector`: it is two lines. For affinity, copy a block from the page "Assigning Pods to Nodes" on kubernetes.io, or print the structure with `kubectl explain pod.spec.affinity.nodeAffinity --recursive`. After you create the Pod, always check the node with `kubectl get pod -o wide`.
+</Callout>
+
+## Practice
+
+<Lab title="Place Pods with a node label and with anti-affinity">
+
+Use a cluster with one control plane node and the workers `worker1` and `worker2`.
+
+1. Label `worker1` with `disktype=ssd`.
+2. Create a Pod named `fast` with the image `nginx:1.29` that can run only on nodes with the label `disktype=ssd`.
+3. Create a Deployment named `api` with 2 replicas of `nginx:1.29`. Two replicas must never run on the same node.
+4. Scale `api` to 3 replicas and explain what you see.
+
+<Solution>
+
+Label the node and check:
+
+```bash
+kubectl label node worker1 disktype=ssd
+kubectl get nodes -L disktype
+```
+
+Generate the Pod manifest:
+
+```bash
+kubectl run fast --image=nginx:1.29 --dry-run=client -o yaml > fast.yaml
+```
+
+Add a `nodeSelector` under `spec:`. Without the generated default fields, the manifest looks like this:
+
+```yaml title="fast.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fast
+spec:
+  nodeSelector:
+    disktype: ssd
+  containers:
+    - name: fast
+      image: nginx:1.29
+```
+
+```bash
+kubectl apply -f fast.yaml
+kubectl get pod fast -o wide
+```
+
+The `NODE` column shows `worker1`.
+
+Generate the Deployment manifest:
+
+```bash
+kubectl create deployment api --image=nginx:1.29 --replicas=2 --dry-run=client -o yaml > api.yaml
+```
+
+The generated Pods have the label `app=api`. Add an anti-affinity rule to the Pod template that selects this label:
+
+```yaml title="api.yaml" {15-21}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: api
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: nginx
+          image: nginx:1.29
+```
+
+```bash
+kubectl apply -f api.yaml
+kubectl get pods -l app=api -o wide
+```
+
+One Pod runs on `worker1` and one on `worker2`.
+
+Scale to 3 replicas:
+
+```bash
+kubectl scale deployment api --replicas=3
+kubectl get pods -l app=api -o wide
+kubectl describe pod -l app=api | grep -A5 Events
+```
+
+The third Pod stays `Pending`. Each worker already runs an `api` Pod, so the anti-affinity rule blocks both workers. The control plane node has a taint that the Pod does not tolerate. The `FailedScheduling` event lists both reasons. Scale back to 2 replicas to clean up:
+
+```bash
+kubectl scale deployment api --replicas=2
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Node rules select nodes by node labels. Add labels with `kubectl label node`.
+- `nodeSelector` needs all listed labels. Node affinity adds operators, OR between terms, and preferred rules with weights.
+- Required rules filter nodes. Preferred rules only change the score. Both are checked only at scheduling time.
+- Inter-Pod affinity and anti-affinity select nodes by the Pods that run there. `topologyKey` says if "there" means a node or a zone.
+- A required rule that no node satisfies leaves the Pod `Pending`.
