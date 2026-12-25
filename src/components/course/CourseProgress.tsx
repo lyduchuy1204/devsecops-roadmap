@@ -6,9 +6,10 @@ import { useRef } from "react"
 
 import { ResetProgress } from "@/components/course/ResetProgress"
 import { buttonClass } from "@/components/ui/Button"
+import { ProgressBar } from "@/components/ui/ProgressBar"
 import type { Dictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
-import { resetProgress, useProgress } from "@/lib/progress"
+import { resetProgress, summarizeProgress, useProgress } from "@/lib/progress"
 
 type LessonLink = {
   id: string
@@ -37,10 +38,7 @@ type Props = {
 
 export function CourseProgress({ trackId, lessons, practiceHref, labels }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null)
-  const progress = useProgress()
-  const done = lessons.filter((lesson) => progress[lesson.id]).length
-  const next = lessons.find((lesson) => !progress[lesson.id])
-  const percent = lessons.length === 0 ? 0 : Math.floor((done / lessons.length) * 100)
+  const { done, next, percent } = summarizeProgress(lessons, useProgress())
 
   function reset() {
     resetProgress(`${trackId}/`)
@@ -58,15 +56,8 @@ export function CourseProgress({ trackId, lessons, practiceHref, labels }: Props
         </h2>
         <span className="text-sm font-bold">{percent}%</span>
       </div>
-      <div
-        className="mt-3 h-2 overflow-hidden rounded-full bg-bg-soft"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        aria-labelledby="course-progress"
-      >
-        <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${percent}%` }} />
+      <div className="mt-3">
+        <ProgressBar percent={percent} labelledBy="course-progress" />
       </div>
       <p className="mt-2 text-xs text-muted">{format(labels.progressValue, { done, total: lessons.length })}</p>
 
