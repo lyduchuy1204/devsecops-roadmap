@@ -143,7 +143,12 @@ CapBnd: 0000000000000400
 CapAmb: 0000000000000000
 ```
 
-`CapEff` là tập capability mà process dùng được ngay lúc này. Ở đây chỉ có bit 10 được bật, tức `NET_BIND_SERVICE`. Nếu không có khối `capabilities`, một container chạy bằng root trên containerd hiện `00000000a80425fb`, tức bộ mặc định. Trên máy có tool `capsh`, lệnh `capsh --decode=00000000a80425fb` in ra tên từng capability.
+`CapEff` là tập capability mà process dùng được ngay lúc này. Cách đọc như sau:
+
+- Mỗi capability có một số thứ tự, và số đó là vị trí của một bit. `0x400` là 2 mũ 10, tức capability số 10, `NET_BIND_SERVICE`. Bạn không cần thuộc các số này.
+- Toàn số 0 nghĩa là không có capability nào.
+- `00000000a80425fb` là bộ mặc định. Một container chạy bằng root trên containerd hiện giá trị này khi manifest không có khối `capabilities`.
+- Trên máy có tool `capsh`, lệnh `capsh --decode=00000000a80425fb` in ra tên từng capability.
 
 Process không chạy bằng root có `CapEff` rỗng, trừ khi chính file chương trình được gắn capability. Với container như vậy, hãy xem `CapBnd`, tức bounding set. Đây là giới hạn trên của những capability mà bất kỳ process nào trong container có thể có được. `drop: ["ALL"]` làm tập này rỗng.
 
@@ -231,7 +236,7 @@ spec:
     emptyDir: {}
 ```
 
-Hãy đặt các thiết lập dùng chung ở Pod level để init container và sidecar cũng nhận được chúng. Ba thiết lập chỉ có ở container level phải được lặp lại trong từng container.
+Hãy đặt các thiết lập dùng chung ở Pod level để init container và sidecar cũng nhận được chúng. `allowPrivilegeEscalation`, `readOnlyRootFilesystem` và `capabilities` chỉ có ở container level, nên bạn phải lặp lại chúng trong từng container. Trong Deployment, mọi khối này nằm trong Pod template, dưới `spec.template.spec`.
 
 ## Kiểm tra thiết lập từ bên trong container
 
@@ -265,7 +270,14 @@ kubectl delete pod user-demo cap-demo userns web --ignore-not-found
 
 ## Thực hành
 
-<Lab title="Siết chặt bảo mật cho một Pod bằng security context">
+<Lab title="Siết chặt bảo mật cho một Pod và một Deployment bằng security context">
+
+Tạo trạng thái ban đầu:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment web --image=nginx:1.29 -n demo
+```
 
 Tạo Pod tên `secure-app` trong namespace `demo` với image `busybox:1.36` và lệnh `sleep 3600`. Kết quả cuối cùng phải thỏa các điều kiện sau:
 
@@ -274,14 +286,13 @@ Tạo Pod tên `secure-app` trong namespace `demo` với image `busybox:1.36` v�
 - Thư mục `/data` ghi được. Đây là một volume `emptyDir`.
 - Mọi capability đều bị drop, và không cho phép privilege escalation.
 
-Chứng minh từng điều kiện bằng một lệnh.
+Sau đó sửa Deployment `web` có sẵn để container của nó cũng không cho phép privilege escalation. Chứng minh từng điều kiện bằng một lệnh.
 
 <Solution>
 
 Sinh manifest ban đầu, rồi thêm các khối `securityContext` và volume:
 
 ```bash
-kubectl create namespace demo
 kubectl -n demo run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > secure-app.yaml
 ```
 
@@ -363,6 +374,27 @@ kubectl -n demo exec secure-app -- grep NoNewPrivs /proc/1/status
 ```text
 NoNewPrivs: 1
 ```
+
+Với Deployment, hãy thêm field này vào container trong Pod template. Bạn cũng có thể gõ chính các dòng này bằng `kubectl edit deployment web -n demo`:
+
+```yaml title="web-security.yaml"
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        securityContext:
+          allowPrivilegeEscalation: false
+```
+
+```bash
+kubectl patch deployment web -n demo --patch-file web-security.yaml
+kubectl rollout status deployment web -n demo
+kubectl get pods -n demo -l app=web
+kubectl exec deployment/web -n demo -- grep NoNewPrivs /proc/1/status
+```
+
+Khi chỉ còn Pod mới, lệnh cuối cũng in ra `NoNewPrivs: 1`.
 
 Dọn dẹp bằng `kubectl delete namespace demo`.
 

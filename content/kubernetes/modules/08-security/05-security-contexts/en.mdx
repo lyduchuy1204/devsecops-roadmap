@@ -143,7 +143,12 @@ CapBnd: 0000000000000400
 CapAmb: 0000000000000000
 ```
 
-`CapEff` is the set that the process can use now. Here only bit 10 is set, which is `NET_BIND_SERVICE`. Without the `capabilities` block, a root container on containerd shows `00000000a80425fb`, the default set. On a machine with the `capsh` tool, `capsh --decode=00000000a80425fb` prints the names.
+`CapEff` is the set that the process can use now. You read it like this:
+
+- Every capability has a number, and the number is the position of a bit. `0x400` is 2 to the power of 10, so it is capability number 10, `NET_BIND_SERVICE`. You do not have to know these numbers.
+- Only zeros means no capability.
+- `00000000a80425fb` is the default set. A root container on containerd shows it when the manifest has no `capabilities` block.
+- On a machine with the `capsh` tool, `capsh --decode=00000000a80425fb` prints the names.
 
 A process that does not run as root has an empty `CapEff` unless the program file itself carries capabilities. For such a container look at `CapBnd`, the bounding set. It is the limit of what any process in the container can gain. `drop: ["ALL"]` makes it empty.
 
@@ -231,7 +236,7 @@ spec:
     emptyDir: {}
 ```
 
-Put the Pod-wide settings at the Pod level, so that init containers and sidecars get them too. The three container-only settings must be repeated in every container.
+Put the Pod-wide settings at the Pod level, so that init containers and sidecars get them too. `allowPrivilegeEscalation`, `readOnlyRootFilesystem`, and `capabilities` exist only at the container level, so you must repeat them in every container. In a Deployment, all these blocks are in the Pod template, under `spec.template.spec`.
 
 ## Check the settings inside a container
 
@@ -265,7 +270,14 @@ kubectl delete pod user-demo cap-demo userns web --ignore-not-found
 
 ## Practice
 
-<Lab title="Harden a Pod with a security context">
+<Lab title="Harden a Pod and a Deployment with a security context">
+
+Create the start state:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment web --image=nginx:1.29 -n demo
+```
 
 Create a Pod named `secure-app` in the namespace `demo` with the image `busybox:1.36` and the command `sleep 3600`. At the end:
 
@@ -274,14 +286,13 @@ Create a Pod named `secure-app` in the namespace `demo` with the image `busybox:
 - The directory `/data` is writable. It is an `emptyDir` volume.
 - All capabilities are dropped, and privilege escalation is not allowed.
 
-Prove each point with a command.
+Then change the existing Deployment `web`, so that its container does not allow privilege escalation either. Prove each point with a command.
 
 <Solution>
 
 Generate a starting manifest, then add the `securityContext` blocks and the volume:
 
 ```bash
-kubectl create namespace demo
 kubectl -n demo run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > secure-app.yaml
 ```
 
@@ -363,6 +374,27 @@ kubectl -n demo exec secure-app -- grep NoNewPrivs /proc/1/status
 ```text
 NoNewPrivs: 1
 ```
+
+For the Deployment, add the field to the container in the Pod template. `kubectl edit deployment web -n demo` with the same lines works too:
+
+```yaml title="web-security.yaml"
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        securityContext:
+          allowPrivilegeEscalation: false
+```
+
+```bash
+kubectl patch deployment web -n demo --patch-file web-security.yaml
+kubectl rollout status deployment web -n demo
+kubectl get pods -n demo -l app=web
+kubectl exec deployment/web -n demo -- grep NoNewPrivs /proc/1/status
+```
+
+When only the new Pod is left, the last command prints `NoNewPrivs: 1` here too.
 
 Clean up with `kubectl delete namespace demo`.
 

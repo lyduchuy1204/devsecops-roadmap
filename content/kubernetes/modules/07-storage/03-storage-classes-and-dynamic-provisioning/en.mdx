@@ -12,13 +12,13 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: fast
-provisioner: hostpath.csi.k8s.io
+provisioner: rancher.io/local-path
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 ```
 
-A StorageClass is cluster-scoped. Its name is what users write in `storageClassName`.
+A StorageClass is cluster-scoped. Its name is what users write in `storageClassName`. This class uses the provisioner of a kind cluster. `kubectl get storageclass` shows the provisioner of your cluster.
 
 | Field | Meaning | Default |
 | --- | --- | --- |
@@ -105,8 +105,8 @@ The `DefaultStorageClass` admission plugin of the API server writes the class na
 
 ```bash
 kubectl get storageclass
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
-kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
 ```
 
 If two classes are marked as default, new claims get the one created last. Keep only one default.
@@ -147,7 +147,64 @@ kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"
 kubectl get pvc data -n demo -w
 ```
 
-The CSI resizer grows the volume. If the file system must grow too, the kubelet does it while a Pod uses the claim, and the condition `FileSystemResizePending` shows the wait. When `CAPACITY` shows the new size, the expansion is done. A claim can never shrink. The API rejects a smaller size with `field can not be less than status.capacity`. Do not edit the size of the PV directly, because Kubernetes then skips the real resize.
+The expansion has two steps. The driver grows the volume, then the kubelet grows the file system while a Pod uses the claim. While the second step waits, the claim has the condition `FileSystemResizePending`.
+
+- When `CAPACITY` shows the new size, the expansion is done.
+- A claim can never shrink. The API server rejects a smaller size with `field can not be less than status.capacity`.
+- Do not edit the size of the PV. Kubernetes then skips the real resize.
+
+### Copy the data to a larger claim
+
+If the class or the driver does not support expansion, create a larger claim and copy the files. This manifest creates the new claim and a Pod that mounts both claims:
+
+```yaml title="copy.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-v2
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: copy
+  namespace: demo
+spec:
+  restartPolicy: Never
+  containers:
+    - name: copy
+      image: busybox:1.36
+      command: ["sh", "-c", "cp -a /old/. /new/"]
+      volumeMounts:
+        - name: old
+          mountPath: /old
+        - name: new
+          mountPath: /new
+  volumes:
+    - name: old
+      persistentVolumeClaim:
+        claimName: data
+    - name: new
+      persistentVolumeClaim:
+        claimName: data-v2
+```
+
+- The new claim has no `storageClassName`, so it gets the default class. Add the field if you need another class.
+- `cp -a` keeps owners and permissions. The dot in `/old/.` means the content of the directory, also hidden files.
+- With `restartPolicy: Never`, the Pod ends after the copy.
+
+The whole move has four steps, and the lab below runs them:
+
+1. Scale the Deployment to zero, so that no file changes during the copy. `kubectl wait --for=delete pod -l app=web` waits until its Pods are gone.
+2. Create the claim and the Pod, and wait until the Pod is `Completed`.
+3. Change `claimName` in the Pod template of the Deployment, and scale it up again.
+4. Check the files before you delete the old claim. With the reclaim policy `Delete`, the old volume disappears together with its claim.
 
 ## Snapshots
 
@@ -196,19 +253,20 @@ spec:
 
 ## VolumeAttributesClass
 
-A StorageClass is fixed at creation. A **VolumeAttributesClass** (`storage.k8s.io/v1`, GA since v1.34) describes settings that can change later, such as IOPS or throughput. A claim names one in `volumeAttributesClassName`, and you can change that name on a bound claim. The CSI driver must implement the `ModifyVolume` call. This is why `kubectl get pvc` shows a `VOLUMEATTRIBUTESCLASS` column, usually `<unset>`.
+A StorageClass is fixed at creation. A **VolumeAttributesClass** (`storage.k8s.io/v1`, stable since v1.34) describes settings that can change later, such as IOPS or throughput. A claim names one in `volumeAttributesClassName`, and you can change that name on a bound claim. The CSI driver must implement the `ModifyVolume` call. This is why `kubectl get pvc` shows a `VOLUMEATTRIBUTESCLASS` column, usually `<unset>`.
 
 ## Practice
 
 <Lab title="Create a default StorageClass and expand a claim">
 
-Use a cluster with a CSI driver that supports expansion. On minikube, enable the `csi-hostpath-driver` addon, shown above. The driver name there is `hostpath.csi.k8s.io`.
+The manifest `storageclass-fast.yaml` at the top of this lesson fits a kind cluster. On minikube, enable the `csi-hostpath-driver` addon, shown above, and write `provisioner: hostpath.csi.k8s.io`.
 
-1. Create a StorageClass `fast` with this driver, reclaim policy `Delete`, binding mode `WaitForFirstConsumer`, and volume expansion allowed.
+1. Create a StorageClass `fast` with the provisioner of your cluster, reclaim policy `Delete`, binding mode `WaitForFirstConsumer`, and volume expansion allowed.
 2. Make `fast` the only default StorageClass.
 3. In the namespace `demo`, create a PVC `data` of 1Gi (`ReadWriteOnce`) **without** `storageClassName`. Check that it gets the class `fast` and stays `Pending`.
-4. Create a Pod `app` (`nginx:1.29`) that mounts the claim at `/usr/share/nginx/html`. Check that the claim becomes `Bound`.
-5. Expand the claim to 2Gi.
+4. Create a Deployment `web` (`nginx:1.29`, one replica) that mounts the claim at `/usr/share/nginx/html`. Check that the claim becomes `Bound`, and write a file `index.html` into the volume.
+5. Raise the claim to 2Gi. On minikube, `CAPACITY` changes to 2Gi. On kind it stays at 1Gi, because the provisioner cannot expand a volume. Find the event that says so.
+6. Create a claim `data-v2` with 2Gi, copy all files of `data` to it, and let the Deployment `web` use the new claim.
 
 <Solution>
 
@@ -217,12 +275,12 @@ Create the class and change the default:
 ```bash
 kubectl apply -f storageclass-fast.yaml
 kubectl get storageclass
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
-kubectl patch storageclass fast -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
 kubectl get storageclass
 ```
 
-`storageclass-fast.yaml` is the manifest at the top of this lesson. Run the first `patch` for every class that shows `(default)`. At the end, only `fast` shows `(default)`.
+Run the first `annotate` for every class that shows `(default)`. At the end, only `fast` shows `(default)`.
 
 Create the claim without a class:
 
@@ -247,36 +305,46 @@ kubectl get pvc data -n demo -o jsonpath='{.spec.storageClassName}{"\n"}'
 kubectl describe pvc data -n demo
 ```
 
-The class is `fast`. The claim is `Pending` with the event `WaitForFirstConsumer`. Now create the Pod:
+The class is `fast`. The claim is `Pending` with the event `WaitForFirstConsumer`. Now create the Deployment:
 
-```yaml title="app.yaml"
-apiVersion: v1
-kind: Pod
+```yaml title="web.yaml"
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: app
+  name: web
   namespace: demo
 spec:
-  containers:
-    - name: app
-      image: nginx:1.29
-      volumeMounts:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.29
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      volumes:
         - name: data
-          mountPath: /usr/share/nginx/html
-  volumes:
-    - name: data
-      persistentVolumeClaim:
-        claimName: data
+          persistentVolumeClaim:
+            claimName: data
 ```
 
 ```bash
-kubectl apply -f app.yaml
-kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
+kubectl apply -f web.yaml
+kubectl rollout status deployment web -n demo --timeout=120s
+kubectl exec -n demo deployment/web -- sh -c 'echo hello > /usr/share/nginx/html/index.html'
 kubectl get pvc,pv -n demo
 ```
 
 After the Pod is scheduled, the claim is `Bound` to a new PV named `pvc-...`.
 
-Expand the claim and watch the capacity. Press `Ctrl+C` to stop watching when `CAPACITY` shows `2Gi`:
+Expand the claim and watch the capacity. Press `Ctrl+C` to stop watching when `CAPACITY` shows `2Gi`, or after a few seconds on kind:
 
 ```bash
 kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
@@ -284,14 +352,41 @@ kubectl get pvc data -n demo -w
 kubectl describe pvc data -n demo
 ```
 
-The events of the claim show the resize steps. You can also see the warning `VolumeResizeFailed` with the text `the object has been modified`. Two components changed the claim at the same time, and the resizer tried again. The resize worked when `CAPACITY` shows `2Gi`.
+On kind, the request is 2Gi, but nobody grows the volume. The claim keeps this event:
+
+```text
+Normal  ExternalExpanding  volume_expand  waiting for an external controller to expand this PVC
+```
+
+On minikube, the events of the claim show the resize steps. You can also see the warning `VolumeResizeFailed` with the text `the object has been modified`. Two components changed the claim at the same time, and the resizer tried again. The resize worked when `CAPACITY` shows `2Gi`.
+
+Now move the files to a larger claim. `copy.yaml` is the manifest from the section on larger claims:
+
+```bash
+kubectl scale deployment web -n demo --replicas=0
+kubectl wait -n demo --for=delete pod -l app=web --timeout=60s
+kubectl apply -f copy.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Succeeded pod/copy --timeout=120s
+```
+
+Change the claim in the Deployment, start it again, and read the file:
+
+```bash
+kubectl patch deployment web -n demo -p '{"spec":{"template":{"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-v2"}}]}}}}'
+kubectl scale deployment web -n demo --replicas=1
+kubectl rollout status deployment web -n demo
+kubectl exec -n demo deployment/web -- cat /usr/share/nginx/html/index.html
+kubectl get pvc -n demo
+```
+
+The last `exec` prints `hello`, now from the claim `data-v2`.
 
 Clean up and make the old class the default again:
 
 ```bash
 kubectl delete namespace demo
 kubectl delete storageclass fast
-kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=true --overwrite
 ```
 
 </Solution>
@@ -307,5 +402,5 @@ kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclas
 - A StorageClass names a provisioner and its settings. A claim that names the class gets a new PV on demand.
 - `WaitForFirstConsumer` creates the volume after the scheduler picks a node. Use it for local and zonal storage, and never combine it with `nodeName`.
 - The default class has the annotation `storageclass.kubernetes.io/is-default-class: "true"`. Keep only one.
-- Claims can grow, never shrink, when the class has `allowVolumeExpansion: true` and the driver supports it.
+- Claims can grow, never shrink, when the class has `allowVolumeExpansion: true` and the driver supports it. Otherwise, copy the files to a larger claim with a Pod that mounts both claims.
 - Snapshots use CRDs and a snapshot controller from the distribution. VolumeAttributesClass changes volume settings after creation.

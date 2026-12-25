@@ -17,11 +17,11 @@ Mọi request gửi tới Kubernetes API đều đi qua ba bước kiểm tra l�
 
 Đọc diagram từ trái sang phải:
 
-1. **Authentication** kiểm tra credential trong request để tìm ra username và các group. Nếu không có authenticator nào chấp nhận request, API server trả về HTTP `401`.
+1. **Authentication** kiểm tra credential trong request để tìm ra username và các group. Nếu credential không hợp lệ, API server trả về HTTP `401`. Request không có credential được xử lý theo cách khác, xem phần "Anonymous request" bên dưới.
 2. **Authorization** kiểm tra user này có được thực hiện hành động này trên resource này hay không. Nếu không, API server trả về HTTP `403`. [RBAC](/learn/kubernetes/security/rbac) là authorizer thường dùng.
 3. **Admission control** có thể sửa hoặc từ chối những request tạo, sửa hoặc xóa object. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
 
-Sau các bước này, API server validate object rồi ghi vào etcd.
+API server còn validate các field của object. Việc này diễn ra trong lúc admission control chạy: sau khi các plugin sửa object và trước lần kiểm tra cuối cùng. Khi mọi bước đều đạt, API server ghi object vào etcd.
 
 Status code cho bạn biết cần kiểm tra ở đâu. `401 Unauthorized` nghĩa là API server không biết bạn là ai. Khi đó hãy kiểm tra certificate hoặc token. `403 Forbidden` nghĩa là API server biết bạn là ai nhưng bạn không có quyền. Khi đó hãy kiểm tra các Role và binding.
 
@@ -47,8 +47,8 @@ API server có thể dùng nhiều phương thức cùng lúc. Authenticator đ�
 | Phương thức | Credential | Thường dùng cho |
 | --- | --- | --- |
 | X.509 client certificate | Certificate có chữ ký của một CA mà API server tin cậy | Quản trị viên, các component của control plane, kubelet |
-| ServiceAccount token | JWT do API server ký | Pod |
-| OIDC (JWT authenticator) | ID token từ một identity provider bên ngoài | Con người, đăng nhập bằng single sign-on |
+| ServiceAccount token | JWT (JSON Web Token) do API server ký | Pod |
+| OIDC (OpenID Connect, JWT authenticator) | ID token từ một identity provider bên ngoài | Con người, đăng nhập bằng single sign-on |
 | Bootstrap token | Token lưu dưới dạng Secret trong `kube-system` | Node tham gia cluster bằng `kubeadm join` |
 | Authenticating proxy | Header của request, ví dụ `X-Remote-User` | Một proxy được tin cậy đứng trước API server |
 
@@ -79,9 +79,15 @@ Client gửi token trong header `Authorization: Bearer <token>`. Có ba phương
 
 - **ServiceAccount token.** API server ký token và tự kiểm tra chữ ký của mình. Username là `system:serviceaccount:<namespace>:<name>`, các group là `system:serviceaccounts` và `system:serviceaccounts:<namespace>`.
 - **Bootstrap token.** `kubeadm join` dùng loại token này. User là `system:bootstrap:<token-id>`, thuộc group `system:bootstrappers`. kubeadm chỉ cấp cho group này những quyền mà một node đang tham gia cluster cần. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
-- **OIDC token.** User đăng nhập ở một identity provider và nhận về một ID token. API server kiểm tra chữ ký bằng public key của provider, rồi đọc username và các group từ các claim trong token. `kubectl` thường lấy token từ một credential plugin, tức một chương trình hỗ trợ được khai báo trong mục `users` của kubeconfig.
+- **OIDC token.** User đăng nhập ở một identity provider và nhận về một ID token. API server kiểm tra chữ ký bằng public key của provider, rồi đọc username và các group từ token. `kubectl` thường lấy token từ một credential plugin, tức một chương trình hỗ trợ được khai báo trong mục `users` của kubeconfig.
+
+### Cấu hình OIDC và authenticating proxy
+
+Curriculum CKA không nêu phần này. Nếu bạn chỉ thi CKA, bạn có thể đọc sau.
 
 Bạn cấu hình OIDC bằng các flag `--oidc-*` hoặc bằng một file truyền cho `--authentication-config`. File này được gọi là structured authentication configuration và đã stable từ Kubernetes v1.34. Nó hỗ trợ nhiều provider, và API server tự nạp lại file khi file thay đổi. Bạn không thể dùng file này cùng lúc với các flag `--oidc-*`.
+
+Mỗi cặp key và value trong token được gọi là một claim. Từ này không liên quan tới PersistentVolumeClaim. File sau đọc username từ claim `email`:
 
 ```yaml title="authentication-config.yaml"
 apiVersion: apiserver.config.k8s.io/v1
@@ -96,8 +102,6 @@ jwt:
       claim: email
       prefix: "oidc:"
 ```
-
-### Authenticating proxy
 
 Với các flag `--requestheader-*`, API server tin cậy một proxy đã chứng minh danh tính của chính nó bằng client certificate. Proxy thực hiện authentication cho user rồi gửi kết quả trong các header, ví dụ `X-Remote-User` và `X-Remote-Group`. kubeadm đặt các flag này cùng với front-proxy CA.
 
@@ -180,7 +184,7 @@ kubectl config set-credentials alex --client-key=alex.key --client-certificate=a
 kubectl config set-context alex --cluster=kubernetes --user=alex --namespace=dev
 ```
 
-Thay `kubernetes` bằng tên cluster mà lệnh `kubectl config get-clusters` in ra. Bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) giải thích các lệnh này.
+Thay `kubernetes` bằng tên cluster mà lệnh `kubectl config get-clusters` in ra, ví dụ `kind-kind` trên cluster kind. Bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) giải thích các lệnh này.
 
 </Steps>
 
@@ -208,9 +212,9 @@ kubectl --context alex auth can-i list pods
 kubectl auth can-i list pods --namespace dev --as alex --as-group dev
 ```
 
-Lệnh thứ hai chạy với quyền quản trị viên và impersonate user `alex`. Flag `--as` chỉ đặt username, nên hãy thêm `--as-group` khi quyền đến từ một group.
+Lệnh thứ hai chạy với quyền quản trị viên và impersonate user `alex`, tức là gửi request dưới danh nghĩa của `alex`. Flag `--as` chỉ đặt username, nên hãy thêm `--as-group` khi quyền đến từ một group. Cả hai lệnh đều in ra `no`, vì `alex` chưa có quyền nào.
 
-Một user mới có danh tính nhưng chưa có quyền nào:
+API server nhận ra user, nhưng từ chối request:
 
 ```bash
 kubectl --context alex get pods
@@ -221,6 +225,15 @@ Error from server (Forbidden): pods is forbidden: User "alex" cannot list resour
 ```
 
 Lỗi `403` này cho thấy authentication đã hoạt động. Bài tiếp theo, [RBAC](/learn/kubernetes/security/rbac), cấp quyền cho user.
+
+Hãy xóa user ví dụ. Bài lab bên dưới tạo user riêng:
+
+```bash
+kubectl config delete-context alex
+kubectl config delete-user alex
+kubectl delete csr alex
+rm alex.key alex.csr alex.crt
+```
 
 <Callout type="exam">
 Với task yêu cầu tạo user mới, hãy mở trang task "Issue a Certificate for a Kubernetes API Client Using A CertificateSigningRequest" trên kubernetes.io và copy manifest. Các lỗi thường gặp là giá trị `request` bị xuống dòng, `signerName` sai và quên chạy `kubectl certificate approve`. Kiểm tra kết quả bằng `kubectl auth whoami` và `kubectl auth can-i`.
@@ -235,7 +248,7 @@ Một developer mới cần truy cập cluster. Khi hoàn thành:
 - Có private key `jane.key` và certificate đã ký `jane.crt` cho user `jane` thuộc group `developers`.
 - Certificate được cấp từ một object CertificateSigningRequest tên `jane` và có hiệu lực 7 ngày.
 - Kubeconfig có user `jane` và context `jane-dev` dùng namespace `dev`.
-- `jane` đọc được Pod trong namespace `dev` và không đọc được Secret ở đó.
+- Namespace `dev` tồn tại. `jane` đọc được Pod ở đó nhưng không đọc được Secret. Bài tiếp theo giải thích cách cấp quyền. Ở đây, hãy dùng lệnh `kubectl create rolebinding jane-view --clusterrole=view --user=jane --namespace=dev`.
 
 <Solution>
 

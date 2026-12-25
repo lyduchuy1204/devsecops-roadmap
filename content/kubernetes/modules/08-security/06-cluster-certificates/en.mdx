@@ -149,7 +149,7 @@ The renewal does not look at the expiry date. It always writes a new certificate
 
 ### Restart the control plane Pods
 
-The running components read most certificates only when they start. The API server is an exception for its own serving certificate: it watches the file and loads a new version by itself after some seconds. Other components and client certificates do not all do this, so the kubeadm documentation tells you to restart the control plane Pods after every renewal. They are static Pods, so `kubectl delete pod` does not restart them. Move the manifests out of the folder, wait until the kubelet has stopped the Pods, and move them back:
+The files on disk are new, but most components read a certificate only when they start. So restart the control plane Pods after every renewal. They are static Pods, and `kubectl delete pod` does not restart them. Move the manifests out of the folder, wait until the kubelet has stopped the Pods, and move them back:
 
 ```bash
 sudo mkdir -p /root/manifests-off
@@ -158,7 +158,7 @@ sleep 20
 sudo sh -c 'mv /root/manifests-off/*.yaml /etc/kubernetes/manifests/'
 ```
 
-The kubelet checks the folder every 20 seconds (`fileCheckFrequency`).
+The kubelet checks the folder every 20 seconds (`fileCheckFrequency`). There is one exception to the rule: the API server watches its own serving certificate and loads the new file by itself after some seconds. The other certificates still need the restart.
 
 ### Update your kubeconfig
 
@@ -218,26 +218,154 @@ A cluster that was not upgraded for a year, or a node that was powered off for a
 | `kubectl` prints `Unable to connect to the server` with `x509: certificate has expired or is not yet valid` | The serving certificate of the API server has expired. |
 | `kubectl` prints `error: You must be logged in to the server`, followed by `(Unauthorized)` or `(the server has asked for the client to provide credentials)` | The client certificate in your kubeconfig has expired. |
 | The `kube-apiserver` container restarts again and again, and its log shows x509 errors for port 2379 | The etcd certificates or `apiserver-etcd-client.crt` have expired. |
-| A node is `NotReady` and `journalctl -u kubelet` shows `x509: certificate has expired or is not yet valid` | The client certificate of the kubelet has expired, because rotation did not happen. |
+| A node is `NotReady`. After a restart of its kubelet, `journalctl -u kubelet` shows `part of the existing bootstrap client certificate in /etc/kubernetes/kubelet.conf is expired` | The client certificate of the kubelet has expired, because rotation did not happen. |
 
 The same error text appears when the clock of a machine is wrong, so check `date` first.
 
 The fix on the control plane node is the manual renewal above: `kubeadm certs check-expiration`, `kubeadm certs renew all`, restart the static Pods, copy `admin.conf` again. These kubeadm commands work on the local files, so they also work when the API server is down. Read the container logs with `crictl` while `kubectl` does not work, as shown in [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
 
-For a kubelet with an expired client certificate, create a new `kubelet.conf` on a control plane node with `kubeadm kubeconfig user --org system:nodes --client-name system:node:$NODE`, copy it to the node, and restart the kubelet. The full procedure is in [Troubleshooting kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/#kubelet-client-cert).
+### Give a kubelet a new client certificate
+
+`kubeadm certs renew` does not touch the certificate of a kubelet, and a kubelet with an expired certificate cannot ask for a new one. So a node can still be `NotReady` after the renewal, also `cp1` itself. A worker can also be [reset and joined again](/learn/kubernetes/troubleshooting/troubleshoot-nodes). To repair a node without a reset, create the certificate on a control plane node. This example repairs `worker1`. Repeat it for every node that needs it.
+
+<Steps>
+
+### Create a kubelet.conf on cp1
+
+`cp1` has the key of the cluster CA, so it can sign a certificate for `worker1`:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+sudo kubeadm kubeconfig user --config kubeadm.yaml --org system:nodes --client-name system:node:worker1 > kubelet.conf
+scp kubelet.conf worker1:
+rm kubelet.conf
+```
+
+`--client-name` becomes the CN and `--org` the O of the certificate, as in the table at the start of this lesson. `--config` puts the address of your API server into the file. The file contains a private key, so delete the copies.
+
+### Replace the old files on worker1
+
+Move the old files away and start the kubelet with the new one:
+
+```bash
+sudo systemctl stop kubelet
+sudo mkdir -p /root/kubelet-old
+sudo sh -c 'mv /etc/kubernetes/kubelet.conf /var/lib/kubelet/pki/kubelet-client* /root/kubelet-old/'
+sudo install -m 600 kubelet.conf /etc/kubernetes/kubelet.conf
+rm kubelet.conf
+sudo systemctl start kubelet
+sleep 10
+sudo ls /var/lib/kubelet/pki
+```
+
+After some seconds, `kubelet-client-current.pem` is there again: the kubelet used the certificate from `cp1` to request its own certificate.
+
+### Use the certificate that the kubelet renews
+
+`kubelet.conf` still contains the certificate from `cp1`, and nobody renews that one. Replace both `-data` lines with the path of the file that the kubelet renews, and restart the kubelet:
+
+```bash
+sudo sed -i -E 's#client-(certificate|key)-data: .*#client-\1: /var/lib/kubelet/pki/kubelet-client-current.pem#' /etc/kubernetes/kubelet.conf
+sudo systemctl restart kubelet
+sudo openssl x509 -in /var/lib/kubelet/pki/kubelet-client-current.pem -noout -subject -enddate
+```
+
+### Check the node
+
+```bash
+kubectl get nodes
+```
+
+`worker1` is `Ready` again.
+
+</Steps>
+
+The official steps are in [Troubleshooting kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/#kubelet-client-cert).
 
 ## Add a name to the API server certificate
 
-When you reach the API server through a new DNS name or a load balancer address, `kubectl` fails with an x509 error that says the certificate is not valid for that name. The name is missing in the SAN list. The fix has three parts:
+When you reach the API server through a new DNS name or a load balancer address, `kubectl` can fail with an error like this:
 
-1. Add the name to `apiServer.certSANs` in the kubeadm `ClusterConfiguration` (ConfigMap `kubeadm-config` in `kube-system`).
-2. Move the old `apiserver.crt` and `apiserver.key` to a backup folder, because kubeadm does not overwrite an existing certificate. Then run `kubeadm init phase certs apiserver --config <config-file>`.
-3. Restart the `kube-apiserver` static Pod.
+```text
+Unable to connect to the server: tls: failed to verify certificate: x509: certificate is valid for cp1, k8s-api, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, not k8s-api.example.com
+```
 
-The official steps are in [Reconfiguring a kubeadm cluster](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/).
+The name is missing in the SAN list. `kubeadm certs renew` does not help, because it copies the old list. You need a new certificate. Do these steps on `cp1`. With several control plane nodes, do the steps for the certificate and the restart on each of them.
+
+<Steps>
+
+### Add the name to the kubeadm configuration
+
+Write the current configuration of the cluster to a file:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+```
+
+Replace the line `apiServer: {}` in `kubeadm.yaml`:
+
+```yaml
+apiServer:
+  certSANs:
+    - k8s-api.example.com
+```
+
+You do not have to list the default names, kubeadm adds them. It also adds the IP address of the network interface with the default route. If `--advertise-address` in `/etc/kubernetes/manifests/kube-apiserver.yaml` shows another address, add this part with your address to the end of the file:
+
+```yaml
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: 10.0.0.11
+```
+
+### Create the new certificate
+
+kubeadm does not overwrite an existing certificate. Move the old files away first:
+
+```bash
+sudo mkdir -p /root/pki-old
+sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old/
+sudo kubeadm init phase certs apiserver --config kubeadm.yaml
+sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName
+```
+
+```text
+X509v3 Subject Alternative Name:
+    DNS:cp1, DNS:k8s-api, DNS:k8s-api.example.com, DNS:kubernetes, DNS:kubernetes.default, DNS:kubernetes.default.svc, DNS:kubernetes.default.svc.cluster.local, IP Address:10.96.0.1, IP Address:10.0.0.11
+```
+
+### Restart the API server
+
+The API server also loads the new file by itself after some seconds. After a restart you know for sure that it uses the file:
+
+```bash
+sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+sleep 20
+sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+```
+
+Wait until `kubectl get nodes` works. Then check the names that the running API server shows:
+
+```bash
+echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -ext subjectAltName
+```
+
+### Save the configuration in the cluster
+
+```bash
+sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
+```
+
+This command writes `kubeadm.yaml` back to the ConfigMap `kubeadm-config`. Without it, the next control plane node that joins gets a certificate without the new name.
+
+</Steps>
+
+More about this is in [Reconfiguring a kubeadm cluster](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/).
 
 <Callout type="exam">
-For "when does certificate X expire", `kubeadm certs check-expiration` is the fastest answer on a control plane node. If the task asks for `openssl`, use `openssl x509 -in <file> -noout -enddate`, or `-text` when you need the issuer, the subject, or the SANs. After a renewal, restart the component, or the task is not complete. The page "Certificate Management with kubeadm" is in the allowed documentation.
+For "when does certificate X expire", `kubeadm certs check-expiration` is the fastest answer on a control plane node. If the task asks for `openssl`, use `openssl x509 -in <file> -noout -enddate`, or `-text` when you need the issuer, the subject, or the SANs. After a renewal, restart the component, or the task is not complete. A renewal never adds a name: for a new name you need `kubeadm init phase certs apiserver`. The page "Certificate Management with kubeadm" is in the allowed documentation.
 </Callout>
 
 ## Practice

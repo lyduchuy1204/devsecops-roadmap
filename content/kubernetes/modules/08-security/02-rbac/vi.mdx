@@ -137,6 +137,12 @@ kubectl get rolebindings -n demo -o wide
 kubectl get clusterrolebindings -o wide
 ```
 
+Một lệnh `create role` đặt cùng một bộ verb cho mọi resource trong lệnh. Khi các resource cần verb khác nhau, hãy sinh manifest cho resource đầu tiên, thêm một mục thứ hai vào `rules` như trong `role-pod-reader.yaml`, rồi apply file:
+
+```bash
+kubectl create role deployer --verb=get,list,update,patch --resource=deployments.apps -n demo --dry-run=client -o yaml > role.yaml
+```
+
 ## ClusterRole mặc định và aggregation
 
 Cluster nào cũng có sẵn các ClusterRole dành cho con người. Hãy dùng lại chúng trước khi tự viết role riêng.
@@ -150,7 +156,7 @@ Cluster nào cũng có sẵn các ClusterRole dành cho con người. Hãy dùng
 
 `admin`, `edit` và `view` được thiết kế để dùng với RoleBinding trong một namespace. Những tên bắt đầu bằng `system:` thuộc về các component của Kubernetes. Đừng sửa chúng.
 
-Ba role này là **aggregated ClusterRole**. Một controller ghép rule của chúng từ mọi ClusterRole mang label tương ứng. Đây là cách bạn thêm một custom resource vào các role đó. ClusterRole dưới đây cho mọi subject có `view` đọc được resource `backups` trong bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds):
+`admin`, `edit` và `view` là các **aggregated ClusterRole**. Một controller ghép rule của chúng từ mọi ClusterRole mang label tương ứng. Đây là cách bạn thêm một custom resource vào các role đó. ClusterRole dưới đây cho mọi subject có `view` đọc được resource `backups` trong bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds):
 
 ```yaml title="clusterrole-backups-view.yaml"
 apiVersion: rbac.authorization.k8s.io/v1
@@ -202,7 +208,48 @@ pods/log                                        []                  []          
 configmaps                                      []                  [app-config]     [get update]
 ```
 
-Thử lệnh xong, hãy xóa các object ví dụ. `jane-edit` cấp quyền ghi, và bài tiếp theo dùng lại những tên này:
+## Từ lỗi Forbidden tới rule còn thiếu
+
+Thông báo `403` nêu đủ mọi thứ mà rule cần. Hãy xin danh sách Deployment với danh tính của ServiceAccount `app`:
+
+```bash
+kubectl get deployments -n demo --as=system:serviceaccount:demo:app
+```
+
+```text
+Error from server (Forbidden): deployments.apps is forbidden: User "system:serviceaccount:demo:app" cannot list resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+| Trong thông báo | Trong các object RBAC |
+| --- | --- |
+| `User "system:serviceaccount:demo:app"` | `subjects` của binding: ServiceAccount `app` trong `demo` |
+| `cannot list` | `verbs: ["list"]` |
+| `resource "deployments"` | `resources: ["deployments"]` |
+| `API group "apps"` | `apiGroups: ["apps"]` |
+| `in the namespace "demo"` | Role và RoleBinding trong `demo`. Nếu thông báo ghi `at the cluster scope`, bạn cần ClusterRole và ClusterRoleBinding. |
+
+Hãy tìm các binding của danh tính này, thêm rule vào role rồi kiểm tra lại. Với `-o wide`, ServiceAccount hiện ở dạng `<namespace>/<name>`:
+
+```bash
+kubectl get rolebindings,clusterrolebindings -A -o wide | grep demo/app
+kubectl edit role pod-reader -n demo
+kubectl auth can-i list deployments.apps -n demo --as=system:serviceaccount:demo:app
+```
+
+Đây là output đã bớt khoảng trắng. Dòng đầu cho biết binding và role của nó:
+
+```text
+demo   rolebinding.rbac.authorization.k8s.io/read-pods   Role/pod-reader   1s   jane   dev   demo/app
+role.rbac.authorization.k8s.io/pod-reader edited
+yes
+```
+
+- Nếu không binding nào nêu tên danh tính này, hãy tạo binding, hoặc sửa subject của binding bị sai bằng `kubectl edit rolebinding`.
+- Nếu đã có binding nêu tên nó, role đang thiếu rule phù hợp. Hãy so sánh verb, resource và API group.
+
+Thay đổi có hiệu lực ngay. Bạn không phải restart Pod.
+
+Hãy xóa các object ví dụ. `jane-edit` cấp quyền ghi, và bài tiếp theo dùng lại những tên này:
 
 ```bash
 kubectl delete namespace demo
@@ -217,7 +264,7 @@ Hãy tạo các object RBAC bằng lệnh imperative và kiểm tra từng task 
 ## Những chi tiết dễ gây lỗi
 
 - **`list` và `watch` trả về toàn bộ object.** Một subject có quyền `list` Secret đọc được giá trị của mọi Secret, kể cả khi không có `get`.
-- **`resourceNames` có giới hạn.** Nó không giới hạn được `create` với object cấp cao nhất, và cũng không giới hạn được `deletecollection`. Với `list` và `watch`, client phải chọn object theo tên.
+- **`resourceNames` có giới hạn.** Nó không giới hạn được `create` với object cấp cao nhất, và cũng không giới hạn được `deletecollection`. Với `list` và `watch`, client phải chọn object theo tên, ví dụ `kubectl get configmaps --field-selector metadata.name=app-config`. Lệnh `kubectl get configmaps` không có selector vẫn bị từ chối.
 - **Quyền tạo Pod là một quyền mạnh.** Một Pod có thể mount bất kỳ Secret nào và dùng bất kỳ ServiceAccount nào trong namespace của nó. Ai tạo được workload thì dùng được quyền của các ServiceAccount đó.
 - **Phạm vi của wildcard lớn dần theo thời gian.** `resources: ["*"]` và `verbs: ["*"]` bao gồm cả những resource được thêm vào sau này.
 
@@ -232,7 +279,7 @@ Một ClusterRoleBinding tới `cluster-admin` cho toàn quyền kiểm soát cl
 
 ## Các authorizer khác
 
-RBAC là một trong số các authorization mode. API server đọc chúng từ flag `--authorization-mode`. Cluster dựng bằng kubeadm dùng Node authorizer và RBAC:
+RBAC là một trong số các authorization mode. API server đọc chúng từ flag `--authorization-mode`. Cluster dựng bằng kubeadm dùng Node authorizer và RBAC. Bạn xem được điều đó trên control plane node:
 
 ```bash
 sudo grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml
@@ -248,7 +295,7 @@ sudo grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml
 
 API server hỏi các authorizer theo thứ tự. Mỗi authorizer có thể cho phép request, từ chối request, hoặc không có ý kiến. Câu trả lời rõ ràng đầu tiên sẽ được dùng. Nếu không có authorizer nào cho phép request, API server trả về `403`.
 
-Thay cho flag trên, bạn có thể truyền một file bằng `--authorization-config`. Cấu hình này gọi là structured authorization configuration (kind `AuthorizationConfiguration`, stable từ Kubernetes v1.32) và có thể khai báo nhiều webhook, mỗi webhook có thiết lập riêng. File này thay thế flag `--authorization-mode`, và bạn không dùng được cả hai cùng lúc.
+Thay cho flag trên, bạn có thể truyền một file bằng `--authorization-config` (kind `AuthorizationConfiguration`, stable từ Kubernetes v1.32), ví dụ để khai báo nhiều webhook. Bạn không dùng được file và flag cùng lúc.
 
 ## Thực hành
 
@@ -257,19 +304,48 @@ Thay cho flag trên, bạn có thể truyền một file bằng `--authorization
 Một tool monitoring chạy bằng ServiceAccount `monitor` trong namespace `demo`. Khi hoàn thành:
 
 - ServiceAccount `monitor` tồn tại trong `demo`.
-- Role `pod-viewer` trong `demo` cho phép `get`, `list` và `watch` với Pod và log của Pod.
+- Role `pod-viewer` trong `demo` cho phép `get`, `list` và `watch` với Pod, còn với log của Pod thì chỉ cho phép `get`.
 - RoleBinding `monitor-pod-viewer` cấp Role này cho ServiceAccount.
 - ServiceAccount không xóa được Pod và không đọc được Pod ở namespace khác.
 - Group `dev` list được Node thông qua ClusterRole `node-viewer` và ClusterRoleBinding `dev-node-viewer`.
 
 <Solution>
 
-Tạo namespace, ServiceAccount, Role và RoleBinding:
+Tạo namespace và ServiceAccount, rồi sinh Role cho resource đầu tiên:
 
 ```bash
 kubectl create namespace demo
 kubectl create serviceaccount monitor -n demo
-kubectl create role pod-viewer --verb=get,list,watch --resource=pods,pods/log -n demo
+kubectl create role pod-viewer --verb=get,list,watch --resource=pods -n demo --dry-run=client -o yaml > role.yaml
+```
+
+Log cần bộ verb khác, nên hãy thêm một mục thứ hai vào `rules`:
+
+```yaml title="role.yaml" {15-20}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-viewer
+  namespace: demo
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+```
+
+```bash
+kubectl apply -f role.yaml
 kubectl create rolebinding monitor-pod-viewer --role=pod-viewer --serviceaccount=demo:monitor -n demo
 ```
 
@@ -309,10 +385,79 @@ kubectl delete clusterrole node-viewer
 
 </Lab>
 
+<Lab title="Sửa quyền của một tool deploy">
+
+Tạo trạng thái ban đầu:
+
+```bash
+kubectl create namespace demo
+kubectl create deployment web --image=nginx:1.29 -n demo
+kubectl create serviceaccount deployer -n demo
+kubectl create role deployer --verb=get,list --resource=deployments.apps -n demo
+kubectl create rolebinding deployer --role=deployer --serviceaccount=default:deployer -n demo
+```
+
+ServiceAccount `deployer` trong `demo` phải chạy được lệnh sau, nhưng lệnh đang thất bại:
+
+```bash
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+```
+
+Hãy sửa các object có sẵn để lệnh chạy được. Không tạo object mới. ServiceAccount không được có quyền xóa Deployment.
+
+<Solution>
+
+Lệnh in ra thông báo sau:
+
+```text
+Error from server (Forbidden): deployments.apps "web" is forbidden: User "system:serviceaccount:demo:deployer" cannot get resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+Role đã cho phép `get` với Deployment, nên hãy xem binding:
+
+```bash
+kubectl get rolebinding deployer -n demo -o wide
+```
+
+```text
+NAME       ROLE            AGE   USERS   GROUPS   SERVICEACCOUNTS
+deployer   Role/deployer   5s                     default/deployer
+```
+
+Subject là ServiceAccount `deployer` trong namespace `default`. Hãy mở binding, đổi namespace của subject thành `demo` rồi chạy lại lệnh:
+
+```bash
+kubectl edit rolebinding deployer -n demo
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+```
+
+```text
+error: failed to patch image update to pod template: deployments.apps "web" is forbidden: User "system:serviceaccount:demo:deployer" cannot patch resource "deployments" in API group "apps" in the namespace "demo"
+```
+
+ServiceAccount đã đọc được Deployment, và thông báo nêu verb tiếp theo còn thiếu. Hãy thêm `patch` vào `verbs` trong Role:
+
+```bash
+kubectl edit role deployer -n demo
+kubectl set image deployment/web nginx=nginx:1.30 -n demo --as=system:serviceaccount:demo:deployer
+kubectl auth can-i delete deployments.apps -n demo --as=system:serviceaccount:demo:deployer
+```
+
+```text
+deployment.apps/web image updated
+no
+```
+
+Dọn dẹp bằng `kubectl delete namespace demo`.
+
+</Solution>
+
+</Lab>
+
 ## Tóm tắt
 
 - Role hoặc ClusterRole liệt kê các hành động được phép. RoleBinding hoặc ClusterRoleBinding cấp role cho user, group và ServiceAccount.
 - RoleBinding cấp quyền trong namespace của chính nó, kể cả khi nó tham chiếu một ClusterRole. ClusterRoleBinding cấp quyền trên toàn cluster.
 - Quyền được cộng dồn và không có rule deny. Hãy bắt đầu từ trạng thái không có quyền nào, rồi thêm bộ rule tối thiểu.
 - Các ClusterRole mặc định `view`, `edit`, `admin` và `cluster-admin` đáp ứng phần lớn nhu cầu cấp quyền cho con người. Bạn ghép rule tự viết vào chúng qua các aggregation label.
-- Kiểm tra bằng `kubectl auth can-i <verb> <resource> --as=<identity>`. Danh tính của một ServiceAccount là `system:serviceaccount:<namespace>:<name>`.
+- Thông báo `403` nêu danh tính, verb, resource, API group và namespace của rule còn thiếu. Kiểm tra bằng `kubectl auth can-i <verb> <resource> --as=<identity>`. Danh tính của một ServiceAccount là `system:serviceaccount:<namespace>:<name>`.

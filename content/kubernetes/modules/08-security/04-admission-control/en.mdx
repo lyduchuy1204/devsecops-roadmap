@@ -38,10 +38,11 @@ Admission plugins are compiled into the `kube-apiserver` binary. Some only mutat
 | `DefaultStorageClass` | Mutating | Adds the default StorageClass to a PersistentVolumeClaim that names none. |
 | `PodSecurity` | Validating | Checks Pods against the Pod Security Standards of the namespace. |
 | `NodeRestriction` | Validating | Limits a kubelet to its own Node object and the Pods bound to its node. |
+| `AlwaysPullImages` | Mutating and validating | Sets `imagePullPolicy` of every new container to `Always`. |
 | `MutatingAdmissionWebhook`, `ValidatingAdmissionWebhook` | Mutating, validating | Call the admission webhooks registered in the cluster. |
 | `MutatingAdmissionPolicy`, `ValidatingAdmissionPolicy` | Mutating, validating | Run the CEL policies stored in the cluster. |
 
-All of these except `NodeRestriction` are in the default set of Kubernetes v1.38. The lessons on [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas), [ServiceAccounts](/learn/kubernetes/security/service-accounts), and [StorageClasses](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) show the effect of each plugin.
+All of these except `NodeRestriction` and `AlwaysPullImages` are in the default set of Kubernetes v1.38. The lessons on [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas), [ServiceAccounts](/learn/kubernetes/security/service-accounts), and [StorageClasses](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) show the effect of each plugin.
 
 ### Enable or disable a plugin
 
@@ -142,7 +143,7 @@ spec:
 
 - `matchConstraints` selects the requests: create and update of Deployments.
 - `validations` lists CEL expressions. `object` is the incoming object. Each expression must be true.
-- `validationActions` in the binding: `Deny` rejects the request, `Warn` returns a warning to the client, `Audit` adds the failure to the audit event.
+- `validationActions` in the binding: `Deny` rejects the request, `Warn` returns a warning to the client, `Audit` adds the failure to the audit event of the request. These events are in the audit log, a record of API requests that the administrator must turn on.
 - `matchResources` limits the binding to namespaces with the label `environment=test`.
 
 Apply it and try to create a Deployment with six replicas in a labeled namespace. The API server needs a few seconds to load a new policy:
@@ -201,14 +202,21 @@ metadata:
 
 The optional `-version` label pins the rules to a Kubernetes minor version. Without it the value is `latest`.
 
-For an existing namespace, use `kubectl label`. A server-side dry run first shows which running Pods would break the new level, as warnings:
+For an existing namespace, use `kubectl label`. A server-side dry run changes nothing, but it shows which running Pods break the new level. The Pod `old` in this example has no security settings:
 
 ```bash
+kubectl -n demo run old --image=nginx:1.27
 kubectl label --dry-run=server --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
 kubectl label --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
 ```
 
-A new label does not delete the Pods that already run in the namespace. It applies to Pods that are created or updated after the change.
+```text
+Warning: existing pods in namespace "demo" violate the new PodSecurity enforce level "restricted:latest"
+Warning: old: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/demo labeled (server dry run)
+```
+
+The second `label` command prints the same warnings and really sets the label. It does not delete the Pods that already run in the namespace. The level applies to Pods that are created or updated after the change.
 
 ### A rejected Pod
 
@@ -242,7 +250,7 @@ kubectl delete namespace demo
 You need a kubeadm cluster and shell access to the control plane node for part 3.
 
 1. Create the namespace `team-a`. It must enforce the `baseline` level and warn at the `restricted` level.
-2. Create this Pod in `team-a`. Then change the manifest so that the Pod is created with no warning.
+2. Create the Pod below in `team-a` and read the warning. Then change the manifest so that the Pod is `Running` and `kubectl apply` prints no warning. Put every field that the warning names into a `securityContext` block of the container, at the level of `image`. The `busybox` image runs as root, so also add `runAsUser: 1000`. The next lesson, [Security contexts](/learn/kubernetes/security/security-contexts), explains these fields.
 
 ```yaml title="api.yaml"
 apiVersion: v1
@@ -268,7 +276,13 @@ kubectl create namespace team-a
 kubectl label namespace team-a pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted
 ```
 
-**Part 2.** `kubectl apply -f api.yaml` creates the Pod, because it passes `baseline`, but prints a warning that starts with `Warning: would violate PodSecurity "restricted:latest"`. Add the fields that the warning names:
+**Part 2.** Create the Pod. It passes `baseline`, but the command prints a warning that starts with `Warning: would violate PodSecurity "restricted:latest"`:
+
+```bash
+kubectl apply -f api.yaml
+```
+
+Add the fields that the warning names, and `runAsUser`:
 
 ```yaml title="api.yaml"
 apiVersion: v1
@@ -277,19 +291,18 @@ metadata:
   name: api
   namespace: team-a
 spec:
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    seccompProfile:
-      type: RuntimeDefault
   containers:
   - name: api
     image: busybox:1.36
     command: ["sleep", "3600"]
     securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
       allowPrivilegeEscalation: false
       capabilities:
         drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
 ```
 
 Most `securityContext` fields of a running Pod cannot be changed, so delete the Pod and create it again:
@@ -297,10 +310,11 @@ Most `securityContext` fields of a running Pod cannot be changed, so delete the 
 ```bash
 kubectl delete pod api -n team-a
 kubectl apply -f api.yaml
+kubectl wait -n team-a --for=condition=Ready pod/api --timeout=60s
 kubectl get pod api -n team-a
 ```
 
-The second `apply` prints only `pod/api created`. The `busybox` image runs as root by default, so `runAsUser: 1000` is needed together with `runAsNonRoot: true`.
+The second `apply` prints only `pod/api created`. Without `runAsUser: 1000`, the warning is gone too, but the Pod shows `CreateContainerConfigError`: `runAsNonRoot: true` does not let the root user of the image start.
 
 **Part 3.** On the control plane node, save a copy of the manifest outside the manifests folder and edit the file:
 

@@ -17,11 +17,11 @@ Every request to the Kubernetes API passes three checks: authentication, authori
 
 Read the diagram from left to right:
 
-1. **Authentication** checks the credential in the request and finds the username and the groups. If no authenticator accepts the request, the API server answers with HTTP `401`.
+1. **Authentication** checks the credential in the request and finds the username and the groups. If the credential is not valid, the API server answers with HTTP `401`. A request without a credential is handled in another way: see "Anonymous requests" below.
 2. **Authorization** checks if this user may do this action on this resource. If not, the answer is HTTP `403`. [RBAC](/learn/kubernetes/security/rbac) is the usual authorizer.
 3. **Admission control** can change or reject requests that create, change, or delete objects. See [Admission control](/learn/kubernetes/security/admission-control).
 
-After these steps the API server validates the object and writes it to etcd.
+The API server also validates the fields of the object. This happens while admission control runs: after the plugins change the object and before the last checks. When every step passes, the API server writes the object to etcd.
 
 The status code tells you where to look. `401 Unauthorized` means the API server does not know who you are: check the certificate or the token. `403 Forbidden` means it knows you, but you do not have the permission: check the Roles and bindings.
 
@@ -47,8 +47,8 @@ The API server can use several methods at the same time. The first authenticator
 | Method | Credential | Typical use |
 | --- | --- | --- |
 | X.509 client certificate | Certificate signed by a CA that the API server trusts | Administrators, control plane components, kubelets |
-| ServiceAccount token | JWT signed by the API server | Pods |
-| OIDC (JWT authenticator) | ID token from an external identity provider | People, with single sign-on |
+| ServiceAccount token | JWT (JSON Web Token) signed by the API server | Pods |
+| OIDC (OpenID Connect, JWT authenticator) | ID token from an external identity provider | People, with single sign-on |
 | Bootstrap token | Token stored as a Secret in `kube-system` | Nodes that join with `kubeadm join` |
 | Authenticating proxy | Request headers such as `X-Remote-User` | A trusted proxy in front of the API server |
 
@@ -79,9 +79,15 @@ A client sends a token in the header `Authorization: Bearer <token>`. Three meth
 
 - **ServiceAccount tokens.** The API server signs them and checks its own signature. The username is `system:serviceaccount:<namespace>:<name>`, and the groups are `system:serviceaccounts` and `system:serviceaccounts:<namespace>`.
 - **Bootstrap tokens.** `kubeadm join` uses them. The user is `system:bootstrap:<token-id>` in the group `system:bootstrappers`. kubeadm gives this group only the permissions that a joining node needs. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
-- **OIDC tokens.** The user logs in at an identity provider and gets an ID token. The API server checks the signature with the public keys of the provider and reads the username and the groups from the token claims. `kubectl` usually gets the token from a credential plugin, a helper program that the `users` entry of the kubeconfig names.
+- **OIDC tokens.** The user logs in at an identity provider and gets an ID token. The API server checks the signature with the public keys of the provider and reads the username and the groups from the token. `kubectl` usually gets the token from a credential plugin, a helper program that the `users` entry of the kubeconfig names.
+
+### OIDC configuration and authenticating proxy
+
+The CKA curriculum does not name this part. If you take only the CKA, you can read it later.
 
 You configure OIDC with the `--oidc-*` flags or with a file passed to `--authentication-config`. The file is called structured authentication configuration and is stable since Kubernetes v1.34. It supports several providers, and the API server reloads it when it changes. You cannot use the file and the `--oidc-*` flags together.
+
+Each key and value pair in a token is called a claim. The word has nothing to do with a PersistentVolumeClaim. This file reads the username from the claim `email`:
 
 ```yaml title="authentication-config.yaml"
 apiVersion: apiserver.config.k8s.io/v1
@@ -96,8 +102,6 @@ jwt:
       claim: email
       prefix: "oidc:"
 ```
-
-### Authenticating proxy
 
 With the `--requestheader-*` flags, the API server trusts a proxy that proves its own identity with a client certificate. The proxy authenticates the user and sends the result in headers, for example `X-Remote-User` and `X-Remote-Group`. kubeadm sets these flags with the front-proxy CA.
 
@@ -180,7 +184,7 @@ kubectl config set-credentials alex --client-key=alex.key --client-certificate=a
 kubectl config set-context alex --cluster=kubernetes --user=alex --namespace=dev
 ```
 
-Replace `kubernetes` with the cluster name that `kubectl config get-clusters` prints. [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) explains these commands.
+Replace `kubernetes` with the cluster name that `kubectl config get-clusters` prints, for example `kind-kind` on a kind cluster. [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) explains these commands.
 
 </Steps>
 
@@ -208,9 +212,9 @@ kubectl --context alex auth can-i list pods
 kubectl auth can-i list pods --namespace dev --as alex --as-group dev
 ```
 
-The second command runs as the administrator and impersonates `alex`. The flag `--as` sets only the username, so add `--as-group` when the permission comes from a group.
+The second command runs as the administrator and impersonates `alex`. The flag `--as` sets only the username, so add `--as-group` when the permission comes from a group. Both commands print `no`, because `alex` has no permissions yet.
 
-A new user has an identity but no permissions:
+The API server knows the user, but rejects the request:
 
 ```bash
 kubectl --context alex get pods
@@ -221,6 +225,15 @@ Error from server (Forbidden): pods is forbidden: User "alex" cannot list resour
 ```
 
 This `403` shows that authentication works. The next lesson, [RBAC](/learn/kubernetes/security/rbac), gives the user permissions.
+
+Remove the example user. The lab below creates its own user:
+
+```bash
+kubectl config delete-context alex
+kubectl config delete-user alex
+kubectl delete csr alex
+rm alex.key alex.csr alex.crt
+```
 
 <Callout type="exam">
 For a task that asks for a new user, open the kubernetes.io task page "Issue a Certificate for a Kubernetes API Client Using A CertificateSigningRequest" and copy the manifest. The usual mistakes are a `request` value with line breaks, a wrong `signerName`, and a missing `kubectl certificate approve`. Check the result with `kubectl auth whoami` and `kubectl auth can-i`.
@@ -235,7 +248,7 @@ A new developer needs access to the cluster. At the end:
 - A private key `jane.key` and a signed certificate `jane.crt` exist for the user `jane` in the group `developers`.
 - The certificate comes from a CertificateSigningRequest object named `jane` and is valid for 7 days.
 - The kubeconfig has a user `jane` and a context `jane-dev` that uses the namespace `dev`.
-- `jane` can read Pods in the namespace `dev`, and cannot read Secrets there.
+- The namespace `dev` exists. `jane` can read Pods there, and cannot read Secrets. The next lesson explains permissions. Here, use this command: `kubectl create rolebinding jane-view --clusterrole=view --user=jane --namespace=dev`.
 
 <Solution>
 
