@@ -3,7 +3,8 @@ import type { Metadata } from "next"
 import Link from "next/link"
 import { notFound } from "next/navigation"
 
-import { CourseProgress, LessonCheck } from "@/components/lesson/Progress"
+import { ModuleList } from "@/components/course/ModuleList"
+import { CourseProgress } from "@/components/lesson/Progress"
 import { Badge, ExamBadge } from "@/components/ui/Badge"
 import { PageHeader } from "@/components/ui/PageHeader"
 import { getExams, getTrack, getTracks, lessonPath } from "@/lib/content"
@@ -39,6 +40,20 @@ export default async function CoursePage({ params }: Props) {
   const dict = getDictionary(locale)
   const exams = getExams().filter((exam) => exam.trackId === track.id)
   const hours = Math.max(1, Math.round(track.minutes / 60))
+  const modules = track.modules.map((courseModule) => ({
+    slug: courseModule.slug,
+    number: courseModule.number,
+    title: courseModule.title[locale],
+    description: courseModule.description[locale],
+    lessons: courseModule.lessons.map((lesson) => ({
+      id: lesson.id,
+      href: `/${locale}${lessonPath(lesson)}`,
+      title: lesson.title[locale],
+      description: lesson.description[locale],
+      minutes: lesson.minutes,
+      exams: lesson.exams,
+    })),
+  }))
 
   return (
     <>
@@ -63,66 +78,12 @@ export default async function CoursePage({ params }: Props) {
       </PageHeader>
 
       <div className="container-page grid gap-10 py-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
-        <section aria-labelledby="course-content">
-          <h2 id="course-content" className="text-2xl font-extrabold tracking-tight">
-            {dict.course.content}
-          </h2>
-
-          <ol className="mt-6 space-y-5">
-            {track.modules.map((courseModule) => (
-              <li
-                key={courseModule.slug}
-                id={courseModule.slug}
-                className="overflow-hidden rounded-2xl border border-border bg-surface"
-              >
-                <div className="border-b border-border bg-bg-soft px-5 py-4">
-                  <p className="font-mono text-xs font-bold tracking-wide text-muted uppercase">
-                    {dict.course.module} {String(courseModule.number).padStart(2, "0")}
-                  </p>
-                  <h3 className="mt-0.5 text-lg font-bold tracking-tight">{courseModule.title[locale]}</h3>
-                  <p className="mt-1 text-sm leading-6 text-muted">{courseModule.description[locale]}</p>
-                </div>
-                <ol className="divide-y divide-border">
-                  {courseModule.lessons.map((lesson) => (
-                    <li key={lesson.id}>
-                      <Link
-                        href={`/${locale}${lessonPath(lesson)}`}
-                        className="flex items-start gap-3 px-5 py-3.5 transition-colors hover:bg-bg-soft"
-                      >
-                        <LessonCheck lessonId={lesson.id} className="mt-1" />
-                        <span className="min-w-0 flex-1">
-                          <span className="block font-semibold">{lesson.title[locale]}</span>
-                          <span className="mt-0.5 line-clamp-2 block text-sm leading-6 text-muted">
-                            {lesson.description[locale]}
-                          </span>
-                        </span>
-                        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-1.5">
-                          <span className="text-xs font-medium text-muted">
-                            {format(dict.course.minutes, { minutes: lesson.minutes })}
-                          </span>
-                          <span className="flex gap-1">
-                            {lesson.exams.map((exam) => (
-                              <ExamBadge key={exam} exam={exam} />
-                            ))}
-                          </span>
-                        </span>
-                      </Link>
-                    </li>
-                  ))}
-                </ol>
-              </li>
-            ))}
-          </ol>
-        </section>
+        <ModuleList modules={modules} labels={dict.course} />
 
         <aside className="space-y-5 lg:sticky lg:top-24 lg:self-start">
           <CourseProgress
             trackId={track.id}
-            lessons={track.lessons.map((lesson) => ({
-              id: lesson.id,
-              href: `/${locale}${lessonPath(lesson)}`,
-              title: lesson.title[locale],
-            }))}
+            lessons={modules.flatMap((courseModule) => courseModule.lessons)}
             labels={dict.course}
           />
 

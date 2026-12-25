@@ -1,7 +1,10 @@
 import type { NextConfig } from "next"
 
+import { imageHeaders, securityHeaders } from "./src/config/security-headers"
+
 const nextConfig: NextConfig = {
   agentRules: false,
+  poweredByHeader: false,
   cacheComponents: true,
   partialPrefetching: true,
   outputFileTracingIncludes: {
@@ -15,6 +18,12 @@ const nextConfig: NextConfig = {
         as: "*.css",
       },
     },
+  },
+  async headers() {
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      { source: "/images/:path*", headers: imageHeaders },
+    ]
   },
 }
 

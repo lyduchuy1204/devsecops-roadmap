@@ -10,8 +10,11 @@ type PageMetadataInput = {
   description: string
 }
 
+const openGraphLocales: Record<Locale, string> = { en: "en_US", vi: "vi_VN" }
+
 export function pageMetadata({ locale, path, title, description }: PageMetadataInput): Metadata {
   const languages = Object.fromEntries(locales.map((item) => [item, `/${item}${path}`]))
+  const image = { url: `/images/social/${locale}.png`, width: 1200, height: 630, alt: siteConfig.name }
 
   return {
     title,
@@ -25,8 +28,10 @@ export function pageMetadata({ locale, path, title, description }: PageMetadataI
       description,
       url: `/${locale}${path}`,
       siteName: siteConfig.name,
-      locale: locale === "vi" ? "vi_VN" : "en_US",
+      locale: openGraphLocales[locale],
       type: "website",
+      images: [image],
     },
+    twitter: { card: "summary_large_image", title, description, images: [image] },
   }
 }
