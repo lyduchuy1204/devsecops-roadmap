@@ -72,7 +72,7 @@ Các yêu cầu từ hướng dẫn chính thức:
 
 Bài lab dùng một host HAProxy tên `lb` ở `10.0.0.10`. Chỉ có một load balancer thì chính nó lại là điểm hỏng duy nhất. Môi trường production chạy từ hai host HAProxy trở lên, và **keepalived** chuyển một virtual IP giữa các host đó. Một lựa chọn khác là **kube-vip**, một static Pod trên mỗi control plane node làm cả hai việc. Trên cloud, hãy dùng TCP load balancer của cloud provider.
 
-Bài này cần thêm ba máy. Hãy tạo `cp2` và `cp3` giống `cp1`, rồi chuẩn bị chúng theo đúng các bước trong bài [Chuẩn bị các node](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). Với `lb`, 1 CPU và 1 GB RAM là đủ, và máy này không cần package nào của Kubernetes. Nếu địa chỉ trên máy của bạn khác, hãy thay các địa chỉ từ `10.0.0.10` tới `10.0.0.13` trong mọi file và lệnh của bài này.
+Bài này cần thêm ba máy. Hãy tạo `cp2` và `cp3` giống `cp1`, rồi chuẩn bị chúng theo đúng các bước trong bài [Chuẩn bị các node](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). Với `lb`, 1 CPU và 1 GB RAM là đủ, và máy này không cần package nào của Kubernetes. Cả sáu máy cần 11 GB RAM. Nếu máy tính của bạn không đủ, hãy đọc kỹ bài này và bỏ qua phần thực hành. Các bài sau chỉ cần `cp1`, `worker1` và `worker2`. Nếu địa chỉ trên máy của bạn khác, hãy thay các địa chỉ từ `10.0.0.10` tới `10.0.0.13` trong mọi file và lệnh của bài này.
 
 Cấu hình HAProxy của `lb` là bản rút gọn từ ví dụ của project kubeadm:
 
@@ -114,7 +114,7 @@ Bạn chỉ cần chú ý bốn chỗ:
 - `mode tcp` chuyển tiếp traffic TLS mà không giải mã.
 - `bind *:6443` là port mà load balancer lắng nghe.
 - Ba dòng `server` liệt kê các API server. `check` bật health check cho từng server.
-- Các dòng `http-check` định nghĩa health check này: một request tới `/healthz` qua HTTPS phải trả về status 200.
+- Các dòng `http-check` định nghĩa health check này: một request tới `/healthz` qua HTTPS phải trả về status 200. `/healthz` là endpoint cũ mà ví dụ của kubeadm vẫn dùng. Bạn có thể thay nó bằng `/readyz`.
 
 Trên `lb`, cài HAProxy bằng `sudo apt-get install -y haproxy` (`sudo dnf install -y haproxy` trên hệ thống họ RHEL) rồi lưu file này. Trên hệ thống họ RHEL, SELinux không cho HAProxy dùng port 6443, vì vậy hãy chạy `sudo setsebool -P haproxy_connect_any 1` trước. Sau đó kiểm tra file và restart service. Chỉ `enable --now` là không đủ, vì Debian và Ubuntu đã start HAProxy với file mặc định ngay trong lúc cài đặt:
 
@@ -198,7 +198,7 @@ sudo kubeadm join k8s-api:6443 --token <token> \
 
 ### Join các worker và dàn đều CoreDNS
 
-Join `worker1` và `worker2` bằng lệnh join cho worker, không có `--control-plane`. Các Pod CoreDNS có lẽ đều đã chạy trên node đầu tiên. Hãy dàn đều chúng ra:
+Join `worker1` và `worker2` bằng lệnh join cho worker, không có `--control-plane`. Lúc này, các Pod CoreDNS thường nằm hết trên node đầu tiên. Hãy chia chúng ra nhiều node:
 
 ```bash
 kubectl -n kube-system rollout restart deployment coredns
@@ -273,7 +273,7 @@ Giả sử `cp2` mất điện:
 - Health check của load balancer thất bại với `cp2`, và HAProxy chỉ gửi traffic API tới `cp1` và `cp3`.
 - etcd vẫn còn hai trong ba member, đủ quorum. Thao tác đọc và ghi tiếp tục bình thường. Nếu `cp2` là leader thì etcd bầu leader mới.
 - Nếu `cp2` đang giữ Lease của scheduler hoặc controller manager, Lease đó hết hạn và một instance trên node khác tiếp quản.
-- `cp2` chuyển sang `NotReady`, và các Pod của nó (không tính static Pod) bị evict sang node khác sau thời gian toleration mặc định là năm phút.
+- `cp2` chuyển sang `NotReady`, và các Pod của nó (không tính static Pod và Pod của DaemonSet) bị evict sau thời gian toleration mặc định là năm phút. Controller của chúng tạo Pod mới trên những node khác.
 
 Nếu control plane node thứ hai hỏng, etcd mất quorum. API server cuối cùng không đọc và không ghi được vào etcd, health check của nó thất bại, và HAProxy không còn backend nào healthy. `kubectl` không hoạt động cho tới khi một member chạy trở lại. Các container đang chạy trên worker vẫn tiếp tục chạy.
 
@@ -346,6 +346,8 @@ kubectl -n kube-system rollout restart deployment coredns
 ```
 
 Bạn thấy ba control plane node, ba Pod `etcd-cp*` và ba etcd endpoint, trong đó có một leader. Với ba member, đa số là hai, nên cluster chịu được một control plane node hỏng.
+
+Các bài sau chỉ cần `cp1`, `worker1` và `worker2`. Muốn lấy lại memory, hãy chạy `sudo kubeadm reset` trên `cp3`, rồi trên `cp2`, và xóa cả hai Node object bằng `kubectl delete node cp3 cp2`. Hãy để `lb` tiếp tục chạy, vì tên `k8s-api` trỏ tới máy này.
 
 </Solution>
 
