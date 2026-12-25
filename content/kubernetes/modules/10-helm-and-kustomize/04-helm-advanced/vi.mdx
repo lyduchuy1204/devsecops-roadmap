@@ -3,7 +3,9 @@ title: "Helm nâng cao: dependency, hook và OCI registry"
 description: Thêm subchart, chạy hook và test, publish chart lên OCI registry và tránh các lỗi upgrade thường gặp trong Helm 4.
 ---
 
-Một chart lúc đầu chỉ có một Deployment rồi sẽ lớn dần. Nó cần thêm chart của database, một bước migration trước mỗi lần upgrade và một nơi để các team khác tải chart về. Bài này trình bày những tính năng đó. Nội dung dựa trên các bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts), [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) và [Create charts](/learn/kubernetes/helm-and-kustomize/helm-create-charts). Mọi lệnh trong bài dùng cho Helm 4.
+Một chart lúc đầu chỉ có một Deployment rồi sẽ lớn dần. Nó cần thêm chart của database, một bước migration trước mỗi lần upgrade và một nơi để các team khác tải chart về. Bài này trình bày những tính năng đó. Nội dung dựa trên các bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts), [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) và [Tạo Helm chart](/learn/kubernetes/helm-and-kustomize/helm-create-charts). Mọi lệnh trong bài dùng cho Helm 4.
+
+Curriculum CKA không nêu các tính năng này. Nếu bạn chỉ thi CKA, bạn có thể đọc bài này sau.
 
 ## Dependency và subchart
 
@@ -70,7 +72,7 @@ global:
 - `global` là ngoại lệ: mọi chart trong cây đều đọc được nó bằng `.Values.global.env`.
 - Trên command line, bạn dùng cùng đường dẫn đó: `--set api.replicaCount=3`.
 
-Mọi object của chart cha và các subchart nằm chung trong một release. Helm sắp xếp chúng theo kind. Các object cùng kind giữ thứ tự của file template, dù tài liệu ghi là sắp xếp theo tên. Helm không cài chart này xong rồi mới cài chart kia.
+Mọi object của chart cha và các subchart nằm chung trong một release. Helm sắp xếp chúng theo kind, ví dụ ConfigMap trước Deployment. Helm không cài chart này xong rồi mới cài chart kia. Đừng dựa vào thứ tự giữa các object cùng kind.
 
 ### Library chart
 
@@ -115,10 +117,10 @@ spec:
 ```
 
 - `helm.sh/hook` nhận một hoặc nhiều tên hook, cách nhau bằng dấu phẩy.
-- `helm.sh/hook-weight` là một số nguyên viết dưới dạng chuỗi. Helm sắp xếp hook theo weight (nhỏ trước, mặc định `0`), rồi theo tên, và chạy lần lượt từng hook. Tài liệu xếp kind trước tên, nhưng Helm 4.3 so sánh tên trước. Hãy đặt weight khác nhau khi thứ tự quan trọng.
+- `helm.sh/hook-weight` là một số nguyên viết dưới dạng chuỗi. Helm sắp xếp hook theo weight (nhỏ trước, mặc định `0`) và chạy lần lượt từng hook. Hãy đặt weight khác nhau khi thứ tự quan trọng.
 - `helm.sh/hook-delete-policy` cho biết khi nào Helm xóa object của hook: `before-hook-creation` (mặc định: xóa object cũ trước lần chạy kế tiếp), `hook-succeeded` hoặc `hook-failed`.
 
-Helm chờ hook dạng Job hoặc Pod chạy đến khi hoàn tất, tối đa bằng `--timeout` (mặc định 5 phút). Nếu hook lỗi thì cả thao tác thất bại. `--no-hooks` bỏ qua hook. Hook của subchart cũng chạy, và chart cha không tắt được chúng.
+Helm chờ tới khi hook dạng Job hoặc Pod chạy xong, tối đa bằng `--timeout` (mặc định 5 phút). Nếu hook lỗi thì cả thao tác thất bại. `--no-hooks` bỏ qua hook. Hook của subchart cũng chạy, và chart cha không tắt được chúng.
 
 <Callout type="warning" title="Object của hook không thuộc release">
 Helm không theo dõi các object do hook tạo ra, và `helm uninstall` không xóa chúng. Hãy đặt delete policy như `hook-succeeded`, hoặc đặt `ttlSecondsAfterFinished` cho Job.
@@ -227,7 +229,7 @@ Bạn cần một cluster, Helm 4 và Docker để chạy registry trên máy. H
 1. Tạo hai chart `web` và `api` bằng `helm create`. Cho `api` làm dependency của `web`, chỉ bật khi `api.enabled` là true. Chart cha đặt 2 replica cho `api`.
 2. Cài release `web` vào namespace `demo` và chạy các chart test.
 3. Thêm vào `web` một hook `pre-upgrade` dạng Job in ra một thông báo.
-4. Chạy một registry ở `localhost:5000`. Package `web` với version `0.2.0` rồi push lên `oci://localhost:5000/charts`.
+4. Chạy một registry ở `localhost:5000` bằng `docker run -d -p 5000:5000 --name registry registry:3`. Package `web` với version `0.2.0` rồi push lên `oci://localhost:5000/charts`. Registry này không có TLS, nên mọi lệnh Helm gọi tới nó cần flag `--plain-http`.
 5. Upgrade release từ registry và chứng minh hook đã chạy.
 
 <Solution>
@@ -251,7 +253,7 @@ web       1/1     1            1           40s
 web-api   2/2     2            2           40s
 ```
 
-Lưu Job trong phần về hook thành file `web/templates/pre-upgrade-job.yaml`. Chạy registry, package rồi push. Registry trên máy không có TLS, nên Helm cần `--plain-http`:
+Lưu Job trong phần về hook thành file `web/templates/pre-upgrade-job.yaml`. Chạy registry, package rồi push:
 
 ```bash
 docker run -d -p 5000:5000 --name registry registry:3

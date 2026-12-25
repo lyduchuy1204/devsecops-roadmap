@@ -47,7 +47,15 @@ Bạn cũng có thể thử từ máy của mình mà không cần đi qua Pod n
 kubectl -n shop port-forward pod/<pod-name> 8080:80
 ```
 
-Nếu `port-forward` chạy được mà gọi IP của Pod thì không, ứng dụng chỉ lắng nghe trên `127.0.0.1`, hoặc một NetworkPolicy đang chặn client. Nếu cả hai cách đều không được, ứng dụng đang lắng nghe trên một port khác. Hãy kiểm tra bằng `kubectl exec` và log của container.
+Nếu `port-forward` chạy được mà gọi IP của Pod thì không, ứng dụng chỉ lắng nghe trên `127.0.0.1`, hoặc một NetworkPolicy đang chặn client. Nếu cả hai cách đều không được, ứng dụng đang lắng nghe trên một port khác. Một debug container liệt kê được các port đang mở, kể cả khi image của ứng dụng không có tool nào:
+
+```bash
+kubectl -n shop debug -it <pod-name> --image=busybox:1.36 -- sh -c 'sleep 2; netstat -tln'
+```
+
+Lệnh `sleep` cho `kubectl` đủ thời gian kết nối trước khi output được in ra.
+
+Hãy đọc cột `Local Address`. `0.0.0.0:80` hoặc `:::80` nghĩa là Pod khác kết nối được tới port 80. Với `127.0.0.1:80`, chỉ các container trong cùng Pod kết nối được.
 
 ## Bước 3: Service có chọn đúng Pod không?
 
@@ -65,7 +73,7 @@ Cột `SELECTOR` của Service phải khớp với label ở bước 1. Endpoint
 | EndpointSlice có address, nhưng `Endpoints` trong `kubectl describe svc` trống | Các Pod chưa `Ready`. EndpointSlice vẫn giữ chúng với `ready: false`, và chúng không nhận traffic. | Quay lại bước 1. |
 | Có address nhưng sai port | `targetPort` không phải port của container. | Đặt `targetPort` bằng port của container. |
 | EndpointSlice có address, nhưng `PORTS` hiện `<unset>` | `targetPort` là một tên, và không container port nào có tên đó. | Dùng cùng một tên trong Pod và trong Service. |
-| Service trả lời ở port khác | Client phải gọi `port`. `targetPort` chỉ dùng cho phía Pod. | Dùng `port` của Service trong client. |
+| EndpointSlice đúng, nhưng client vẫn không kết nối được | Client gọi `targetPort`. Nó phải gọi `port` của Service, còn `targetPort` chỉ dùng cho phía Pod. | Dùng `port` của Service trong client. |
 
 Service và các Pod của nó phải nằm cùng namespace. Bài [Service](/learn/kubernetes/services-networking/services) giải thích `port`, `targetPort` và `nodePort`.
 
@@ -88,6 +96,7 @@ kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
 - Tên ngắn `web` chỉ dùng được bên trong namespace `shop`. Từ namespace khác hãy dùng `web.shop`.
 - `nameserver` trong `/etc/resolv.conf` phải là ClusterIP của Service `kube-dns` trong `kube-system`.
 - Nếu `nslookup kubernetes.default.svc.cluster.local` cũng lỗi, vấn đề nằm ở chính CoreDNS hoặc đường tới nó, không phải ở Service của bạn.
+- Nếu Pod thử của bạn gọi được Service mà một ứng dụng thì không, ứng dụng đó đang gọi một địa chỉ khác. Hãy đọc log của nó, và so sánh host name cùng port trong environment variable của nó với Service: `kubectl -n shop exec <pod-name> -- env`.
 
 Bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) trình bày cấu hình của CoreDNS.
 
@@ -112,7 +121,7 @@ Một cách thử nhanh là so sánh hai client: một Pod được policy chọ
   sourceUrl="https://kubernetes.io/docs/reference/networking/virtual-ips/"
 />
 
-`kube-proxy` trên mỗi node watch Service và EndpointSlice, rồi ghi các rule chuyển ClusterIP thành IP của Pod. Nếu nó không chạy trên một node, Service chỉ lỗi với client trên node đó.
+`kube-proxy` trên mỗi node watch Service và EndpointSlice, rồi ghi các rule chuyển ClusterIP thành IP của Pod. Nếu nó không chạy trên một node, các rule cuối cùng vẫn còn ở đó: Service đã có vẫn hoạt động, nhưng Service mới tạo hoặc vừa thay đổi sẽ lỗi với client trên node đó.
 
 ```bash
 kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide
@@ -129,6 +138,25 @@ ipvsadm -ln
 ```
 
 Không có rule nào cho Service nghĩa là kube-proxy chưa xử lý nó. Hãy đọc log của kube-proxy.
+
+### Sửa kube-proxy
+
+Trên cluster dựng bằng kubeadm hoặc kind, kube-proxy là một DaemonSet, và cấu hình của nó nằm trong ConfigMap `kube-proxy`. Khi một Pod ở trạng thái `CrashLoopBackOff`, hãy so sánh lỗi trong log của nó với những chỗ sau:
+
+- DaemonSet start kube-proxy với `--config=/var/lib/kube-proxy/config.conf` và mount ConfigMap tại `/var/lib/kube-proxy`.
+- ConfigMap có hai key. `config.conf` chứa các thiết lập, còn `kubeconfig.conf` chứa địa chỉ của API server.
+- Trong `config.conf`, field `kubeconfig` nằm dưới `clientConnection` phải là `/var/lib/kube-proxy/kubeconfig.conf`.
+
+kube-proxy chỉ đọc cấu hình lúc start, vì vậy hãy restart DaemonSet sau khi thay đổi:
+
+```bash
+kubectl -n kube-system describe daemonset kube-proxy | grep -A 4 Command
+kubectl -n kube-system edit configmap kube-proxy
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+```
+
+Sau đó hãy xem cả các Pod. kube-proxy không có readiness probe, nên `rollout status` có thể báo thành công trong khi các Pod mới đang crash.
 
 CNI plugin kết nối các Pod trên những node khác nhau. Nếu Pod trên cùng node gọi nhau được nhưng Pod ở hai node khác nhau thì không, hãy kiểm tra Pod của CNI trên từng node và firewall giữa các node. Xem bài [Networking model](/learn/kubernetes/services-networking/networking-model).
 
@@ -173,7 +201,7 @@ Nếu một HTTPRoute hoàn toàn không có status thì mục `parentRefs` củ
 
 <Lab title="Sửa một Service có ba lỗi">
 
-Cluster của bạn cần một CNI plugin có thực thi NetworkPolicy, ví dụ Calico hoặc Cilium. Nếu bạn đã tạo namespace `shop` cho phần ví dụ, hãy xóa nó trước bằng `kubectl delete namespace shop`. Sau đó apply manifest sau:
+Cluster của bạn cần một CNI plugin có thực thi NetworkPolicy. Cluster kind của khóa học và cluster kubeadm dùng Calico đều đáp ứng được. Nếu bạn đã tạo namespace `shop` cho phần ví dụ, hãy xóa nó trước bằng `kubectl delete namespace shop`. Sau đó apply manifest sau:
 
 ```yaml title="shop.yaml"
 apiVersion: v1
@@ -263,6 +291,8 @@ Không được sửa Deployment, và không được xóa hay sửa NetworkPoli
 
 <Solution>
 
+Lệnh thử in ra `wget: bad address 'web'`, và bảng ở đầu bài gọi đây là lỗi DNS. Nhưng thông báo chỉ cho biết lớp đầu tiên mà client gặp lỗi. Phía sau nó có thể còn lỗi khác, vì vậy hãy đi theo checklist từ Pod.
+
 **Lỗi 1: không có endpoint.** Các Pod đều `Ready`, và IP của Pod trả lời từ `client`, vậy Pod không có vấn đề:
 
 ```bash
@@ -278,12 +308,18 @@ EndpointSlice không có address nào. Selector là `app=wbe`, nhưng Pod có la
 kubectl -n shop set selector service web app=web
 ```
 
-**Lỗi 2: sai targetPort.** Bây giờ EndpointSlice liệt kê IP của Pod với port 8080, nhưng nginx lắng nghe trên port 80. Gọi ClusterIP vẫn lỗi:
+**Lỗi 2: sai targetPort.** Gọi ClusterIP vẫn lỗi:
 
 ```bash
-kubectl -n shop get endpointslices -l kubernetes.io/service-name=web
-kubectl -n shop patch service web --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
 kubectl -n shop get svc web
+kubectl -n shop exec client -- wget -qO- -T 3 http://<cluster-ip>
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=web
+```
+
+Bây giờ EndpointSlice liệt kê IP của Pod với port 8080, nhưng nginx lắng nghe trên port 80. Lệnh gọi kết thúc bằng `download timed out` chứ không phải `Connection refused`, vì policy `client-egress` chỉ cho phép port 80 và drop các packet tới port 8080. Hãy sửa port:
+
+```bash
+kubectl -n shop patch service web --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
 kubectl -n shop exec client -- wget -qO- -T 3 http://<cluster-ip>
 ```
 
@@ -343,9 +379,169 @@ kubectl delete namespace shop
 
 </Lab>
 
+<Lab title="Sửa kube-proxy">
+
+Chỉ dùng cluster luyện tập. Hai lệnh đầu thay đổi cấu hình của kube-proxy. Các lệnh còn lại tạo một ứng dụng với một Service mới:
+
+```bash
+kubectl -n kube-system get configmap kube-proxy -o yaml \
+  | sed 's#/var/lib/kube-proxy/kubeconfig.conf#/var/lib/kube-proxy/kubeconfig.yaml#' \
+  | kubectl replace -f -
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl create namespace proxy-lab
+kubectl -n proxy-lab create deployment web --image=nginx:1.29
+kubectl -n proxy-lab rollout status deployment web
+kubectl -n proxy-lab expose deployment web --port=80
+```
+
+Request sau phải in ra trang chào mừng của nginx, nhưng nó kết thúc bằng `download timed out`:
+
+```bash
+kubectl -n proxy-lab run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web
+```
+
+Deployment và Service `web` đều đúng. Hãy tìm nguyên nhân và sửa nó. Khi xong, request trả về kết quả, và không Pod nào trong `kube-system` bị crash.
+
+<Solution>
+
+Tên phân giải được, vậy DNS vẫn hoạt động, mà DNS là một Service đã có từ trước. EndpointSlice của `web` có address. Chỉ Service mới không trả lời, vì vậy hãy xem kube-proxy:
+
+```bash
+kubectl -n proxy-lab get endpointslices
+kubectl -n kube-system get pods -l k8s-app=kube-proxy
+kubectl -n kube-system logs <pod-name>
+```
+
+Các Pod restart liên tục, và log nêu tên một file không tồn tại:
+
+```text
+"command failed" err="stat /var/lib/kube-proxy/kubeconfig.yaml: no such file or directory"
+```
+
+ConfigMap có key `kubeconfig.conf`, nên đường dẫn trong `config.conf` bị sai. Hãy viết `kubeconfig: /var/lib/kube-proxy/kubeconfig.conf` dưới `clientConnection`, rồi restart DaemonSet:
+
+```bash
+kubectl -n kube-system edit configmap kube-proxy
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+kubectl -n kube-system get pods -l k8s-app=kube-proxy
+kubectl -n proxy-lab run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://web
+```
+
+Mọi Pod đều `Running`, và request in ra trang chào mừng của nginx.
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace proxy-lab
+```
+
+</Solution>
+
+</Lab>
+
 <Callout type="exam">
 Hãy luôn chuẩn bị sẵn một lệnh thử: `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://<name>:<port>`. Chạy nó trong namespace mà task yêu cầu. Với một Service không có endpoint, hãy so sánh `kubectl get svc -o wide` với `kubectl get pods --show-labels` trước khi xem bất cứ thứ gì khác.
 </Callout>
+
+<Lab title="Sửa một HTTPRoute">
+
+Bạn cần Gateway controller đã cài trong bài [Gateway API](/learn/kubernetes/services-networking/gateway-api). Tạo một ứng dụng chạy tốt và một Gateway kèm route:
+
+```bash
+kubectl create namespace route-infra
+kubectl create namespace route-lab
+kubectl -n route-lab create deployment web --image=nginx:1.29
+kubectl -n route-lab expose deployment web --port=80
+```
+
+```yaml title="route-lab.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: lab-gw
+  namespace: route-infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: route-lab
+spec:
+  parentRefs:
+  - name: lab-gw
+    namespace: route-infra
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: web
+      port: 8080
+```
+
+```bash
+kubectl apply -f route-lab.yaml
+```
+
+Request tới `shop.example.com` phải đến được Service `web`, nhưng Gateway không trả về kết quả mong muốn. Deployment và Service đều đúng. Hãy tìm và sửa cả hai lỗi.
+
+<Solution>
+
+Đọc các condition của route trước:
+
+```bash
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=False NotAllowedByListeners: No listeners included by this parent ref allowed this attachment.
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+Mỗi dòng nêu một lỗi. Hãy bắt đầu với `Accepted`. Listener không khai báo `allowedRoutes` chỉ nhận route trong cùng namespace với Gateway. Route này nằm trong `route-lab`, vì vậy hãy mở listener:
+
+```bash
+kubectl -n route-infra patch gateway lab-gw --type=json -p='[{"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/from","value":"All"}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False PortNotFound: Failed to process route rule 0 backendRef 0: TCP Port 8080 not found on Service route-lab/web.
+```
+
+Giờ route đã gắn vào Gateway. Condition thứ hai cho biết Service không có port 8080. Reason `PortNotFound` là của riêng Envoy Gateway. Đọc port đúng từ Service rồi sửa route:
+
+```bash
+kubectl -n route-lab get service web
+kubectl -n route-lab patch httproute web --type=json -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":80}]'
+kubectl -n route-lab get httproute web -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+Cả hai condition đều là `True`. Hãy thử đường đi của một request. Chạy `port-forward` ở terminal thứ hai:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=lab-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=lab-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Câu trả lời chứa title của trang nginx. Sau đó dọn dẹp:
+
+```bash
+curl -s -H "Host: shop.example.com" http://127.0.0.1:8888/ | grep title
+kubectl delete namespace route-lab route-infra
+```
+
+</Solution>
+
+</Lab>
 
 ## Tóm tắt
 
@@ -353,4 +549,5 @@ Hãy luôn chuẩn bị sẵn một lệnh thử: `kubectl run tmp --rm -it --re
 - EndpointSlice không có address thường có nghĩa là selector không khớp. Pod chưa `Ready` vẫn nằm trong EndpointSlice với `ready: false` và không nhận traffic.
 - Nếu gọi bằng ClusterIP được mà gọi bằng tên thì không, hãy xem CoreDNS và các rule egress cho port 53.
 - Timeout là dấu hiệu packet bị drop, còn `connection refused` là dấu hiệu sai port hoặc thiếu endpoint.
+- Muốn sửa kube-proxy, hãy sửa ConfigMap `kube-proxy` rồi restart DaemonSet.
 - Với Ingress, đọc `kubectl describe ingress`. Với Gateway API, đọc các condition `Accepted`, `Programmed` và `ResolvedRefs`.

@@ -30,7 +30,7 @@ helm show values podinfo/podinfo --version 7.0.0
 helm pull podinfo/podinfo --version 7.0.0 --untar
 ```
 
-`helm show values` prints every setting with its default. `helm pull --untar` downloads the chart and unpacks it into a directory, so you can read the templates.
+`helm pull --untar` downloads the chart and unpacks it into a directory, so you can read the templates.
 
 ## Install a release
 
@@ -59,7 +59,7 @@ helm install web oci://ghcr.io/stefanprodan/charts/podinfo \
 | `--wait` | Wait until the objects are ready, for at most `--timeout` (default `5m0s`). |
 | `--rollback-on-failure` | If the install fails, remove the release. If an upgrade fails, go back to the last good revision. It turns on `--wait`. |
 
-Without `--wait`, Helm returns as soon as the API server accepts the objects and the hooks of the chart finish. The release has the status `deployed` even when the Pods still start or crash. Use `--wait` in scripts, so the command fails when the application does not become ready.
+Without `--wait`, Helm returns as soon as the API server accepts the objects and the hooks of the chart finish. A hook is a Job or a Pod that the chart runs before or after the installation. The release has the status `deployed` even when the Pods still start or crash. Use `--wait` in scripts, so the command fails when the application does not become ready.
 
 Helm 3 names the last flag `--atomic`. Helm 4 still accepts `--atomic` and prints a deprecation warning.
 
@@ -96,7 +96,7 @@ When the same key appears more than once, the later source wins:
 | --- | --- |
 | `helm list -n demo` | Releases in one namespace. `-A` lists all namespaces. |
 | `helm status web -n demo` | Status, revision, and the notes of the chart. |
-| `helm get values web -n demo` | The values that you supplied. Add `--all` to include the chart defaults. |
+| `helm get values web -n demo` | The values that you supplied. Add `--all` to include the chart defaults. Add `-o yaml` when you save them to a file, because the normal output starts with the line `USER-SUPPLIED VALUES:`. |
 | `helm get manifest web -n demo` | The rendered manifests that Helm sent to the cluster. |
 | `helm get notes web -n demo` | The notes of the chart. |
 | `helm get all web -n demo` | Values, manifests, hooks, and notes together. |
@@ -165,7 +165,7 @@ helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --dr
 
 - `helm template` renders the chart on your machine and prints the manifests. It does not contact the cluster. Add `--show-only templates/deployment.yaml` to print one file.
 - `helm install --dry-run=client` also renders without a connection to the cluster, and it prints the notes and the release information.
-- `--dry-run=server` on `install` or `upgrade` renders the chart with data from the cluster, such as its API versions and the results of `lookup`. It finds unknown kinds and objects that already exist. It does not submit the objects, so it does not report a wrong field name or a rejection by an admission policy. `helm upgrade` needs the cluster in every mode, because it reads the current release.
+- `--dry-run=server` on `install` or `upgrade` renders the chart with data from the cluster, such as its API versions and the results of `lookup`, a template function that reads an object from the cluster. It finds unknown kinds and objects that already exist. It does not submit the objects, so it does not report a wrong field name or a rejection by an admission policy. `helm upgrade` needs the cluster in every mode, because it reads the current release.
 - To let the API server check the objects, send the manifests to `kubectl`: `helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml | kubectl apply -n demo --dry-run=server -f -`. The namespace must exist. When the release is already installed, `kubectl` prints a warning about a missing annotation. The dry run changes nothing, so you can ignore it.
 
 Helm 3 accepts `--dry-run` without a value. In Helm 4 this form still works as `--dry-run=client`, with a deprecation warning.
@@ -173,6 +173,34 @@ Helm 3 accepts `--dry-run` without a value. In Helm 4 this form still works as `
 <Callout type="warning" title="Dry run output shows Secrets">
 A dry run prints every rendered manifest, and that includes Secret objects with their values. Add `--hide-secret` when the output goes to a log or a CI job.
 </Callout>
+
+### Render a chart to a file, with or without its CRDs
+
+A task can ask you to install nothing and to save the manifests to a file. Redirect the output of `helm template` for this. Charts of cluster components often contain CRDs, and sometimes you must leave them out. The way depends on where the chart keeps its CRDs:
+
+| Place in the chart | In the output of `helm template` | What you can do |
+| --- | --- | --- |
+| Directory `crds/` | No | `--include-crds` adds them. With `helm install`, `--skip-crds` leaves them out. |
+| Directory `templates/` | Yes | Only a value of the chart removes them. `--skip-crds` has no effect. |
+
+The chart of Argo CD keeps its CRDs in `templates/`. Find the value first, then render the chart and count the CRDs:
+
+```bash
+helm repo add argo https://argoproj.github.io/argo-helm
+helm repo update
+helm show values argo/argo-cd --version 10.20.14 | grep -A 2 '^crds:'
+helm template argocd argo/argo-cd --version 10.20.14 -n argocd --set crds.install=false > argocd.yaml
+grep -c 'kind: CustomResourceDefinition' argocd.yaml
+```
+
+```text
+crds:
+  # -- Install and upgrade CRDs
+  install: true
+0
+```
+
+Without `--set crds.install=false`, the file contains 3 CRDs.
 
 ## Uninstall
 
@@ -186,7 +214,7 @@ Some things stay after an uninstall: the namespace that `--create-namespace` cre
 
 ## Install a cluster component
 
-Many cluster components are published as charts: CNI plugins, ingress and gateway controllers, cert-manager, Metrics Server. The steps are always the same. This example installs Metrics Server with its official chart:
+Many cluster components are published as charts: CNI plugins, ingress and gateway controllers, cert-manager, Metrics Server. The steps are always the same. This example installs Metrics Server with its official chart. If you installed Metrics Server from `components.yaml` in the lesson [Autoscaling](/learn/kubernetes/scheduling/autoscaling), delete it first with `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm refuses to install over objects that it did not create:
 
 ```bash
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
@@ -198,7 +226,7 @@ helm upgrade --install metrics-server metrics-server/metrics-server \
   --wait
 ```
 
-The value `args` adds command line arguments to the container. `--kubelet-insecure-tls` is for lab clusters only. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) explains why. If Metrics Server already runs from its `components.yaml` manifest, delete it first with `kubectl delete -f`. Helm refuses to install over objects that it did not create. Check the result:
+The value `args` adds command line arguments to the container. `--kubelet-insecure-tls` is for lab clusters only. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) explains why. Check the result:
 
 ```bash
 helm list -n kube-system
@@ -220,6 +248,7 @@ You need a cluster and Helm 4.
 3. Upgrade the release to chart version `7.1.0` with 3 replicas. Keep the message.
 4. Roll the release back to revision 1.
 5. Write the user-supplied values of the current revision to `/tmp/web-values.yaml`.
+6. Add the repository `https://charts.external-secrets.io` with the name `external-secrets`. Render its chart `external-secrets/external-secrets` in the chart version `3.0.0` with the release name `eso` for the namespace `eso`. Save the manifests to `/tmp/eso.yaml`. The file must not contain CRDs, and nothing is installed in the cluster.
 
 <Solution>
 
@@ -283,6 +312,29 @@ helm get values web -n demo -o yaml > /tmp/web-values.yaml
 cat /tmp/web-values.yaml
 ```
 
+For the last task, search the values of the chart for the setting of the CRDs:
+
+```bash
+helm repo add external-secrets https://charts.external-secrets.io
+helm repo update
+helm show values external-secrets/external-secrets --version 3.0.0 | grep -i -B 1 '^installCRDs'
+```
+
+```text
+# -- If set, install and upgrade CRDs through helm chart.
+installCRDs: true
+```
+
+Render the chart without them, then check that the file has no CRD and that no release `eso` exists:
+
+```bash
+helm template eso external-secrets/external-secrets --version 3.0.0 -n eso --set installCRDs=false > /tmp/eso.yaml
+grep -c 'kind: CustomResourceDefinition' /tmp/eso.yaml
+helm list -A
+```
+
+`grep` prints `0`. If you render the chart with the default values, it prints `25`.
+
 Clean up with `helm uninstall web -n demo` and `kubectl delete namespace demo`.
 
 </Solution>
@@ -290,7 +342,7 @@ Clean up with `helm uninstall web -n demo` and `kubectl delete namespace demo`.
 </Lab>
 
 <Callout type="exam">
-Three things cost points in Helm tasks. A missing `-n`: the release goes to the wrong namespace, or Helm reports that the release is not found. A missing `helm repo update`: the chart version in the task is not in your local index. A wrong chart version: read the task again and check with `helm list -n <namespace>`, where the `CHART` column shows the name and version. If a task says "do not install, only render", use `helm template` and redirect the output to the file that the task names.
+Three things cost points in Helm tasks. A missing `-n`: the release goes to the wrong namespace, or Helm reports that the release is not found. A missing `helm repo update`: the chart version in the task is not in your local index. A wrong chart version: read the task again and check with `helm list -n <namespace>`, where the `CHART` column shows the name and version. If a task says "do not install, only render", use `helm template`, redirect the output to the file that the task names, and read if the CRDs belong in it.
 </Callout>
 
 ## Summary

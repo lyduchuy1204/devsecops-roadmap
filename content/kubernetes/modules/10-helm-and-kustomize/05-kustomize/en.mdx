@@ -18,7 +18,7 @@ You can run Kustomize in two ways:
 
 ## Create a base
 
-A base holds manifests that work without any change.
+A base holds manifests that work without any change. Save the three files below in the directory `~/app/base`, and run the commands of this lesson in the directory `~/app`.
 
 ```yaml title="base/deployment.yaml"
 apiVersion: apps/v1
@@ -206,6 +206,45 @@ The `patches` field takes a list. Each entry is a file (`path`) or inline text (
 
 A `target` selects objects by `group`, `version`, `kind`, `name`, `namespace`, `labelSelector`, or `annotationSelector`. With a target that has only `kind: Deployment`, one patch changes every Deployment of the build.
 
+### Paths in a JSON 6902 patch
+
+`path` names the field, with a `/` between the levels:
+
+- A number is a position in a list and starts at 0: `/spec/template/spec/containers/0/image`.
+- `-` at the end appends to a list: `/spec/template/spec/containers/0/args/-`. The list must exist. If it does not, the build fails with `doc is missing path`. Then use the path `/spec/template/spec/containers/0/args` and give the whole list as the `value`.
+- Write a `/` inside a key as `~1`. The annotation `example.com/team` has the path `/metadata/annotations/example.com~1team`. The base does not need to have any annotation yet.
+
+This patch removes the ports of the first container and adds the annotation:
+
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/containers/0/ports
+      - op: add
+        path: /metadata/annotations/example.com~1team
+        value: shop
+```
+
+### Leave out an object of the base
+
+An overlay can also remove an object that comes from the base. Write a strategic merge patch with `$patch: delete`:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: web
+      $patch: delete
+```
+
+Now the output of the build has no Service. But if the Service already runs in the cluster, it stays there, because `kubectl apply -k` only creates and updates objects. Delete it yourself, for example with `kubectl -n prod delete service prod-web`. This is also necessary when you remove a file from `resources`.
+
 ## Components, replacements, and Helm charts
 
 - **Components.** A component is a kustomization with `apiVersion: kustomize.config.k8s.io/v1alpha1` and `kind: Component`. It holds one optional feature, for example the patches and generators for an external database. Overlays include it with the `components` field.
@@ -229,7 +268,7 @@ kubectl delete namespace prod
 `kubectl diff -k` compares the build with the live objects and changes nothing.
 
 <Callout type="exam">
-Render with `kubectl kustomize <dir>` and read the output before you run `kubectl apply -k <dir>`. Use `-k` with the directory: `kubectl apply -f kustomization.yaml` fails, because `Kustomization` is not a kind in the cluster API. If a task gives you a base, do not edit it. Put every change in the overlay.
+Render with `kubectl kustomize <dir>` and read the output before you run `kubectl apply -k <dir>`. Use `-k` with the directory: `kubectl apply -f kustomization.yaml` fails, because `Kustomization` is not a kind in the cluster API. Put a change for one environment in its overlay. Edit the base only when the task wants the change in every environment. If the task removes an object, also delete it in the cluster.
 </Callout>
 
 ## Install a cluster component
@@ -276,11 +315,18 @@ The two tools work together. A common pattern renders a vendor chart with `helm 
 
 <Lab title="Write an overlay for staging">
 
-The directory `~/app/base` holds the base from this lesson. Do not change it. Create the overlay `~/app/overlays/staging` and apply it. At the end:
+Create the directory `~/app/base` and save the three files from the section "Create a base" in it. After that, do not change them.
+
+**Part 1.** Create the overlay `~/app/overlays/staging` and apply it. At the end:
 
 - All objects are in the namespace `staging`.
 - The Deployment `web` has 3 replicas and runs the image `nginx:1.29`.
 - A generated ConfigMap `web-config` holds `LOG_LEVEL=debug`, and the container `nginx` gets all its keys as environment variables.
+
+**Part 2.** Change the overlay that is already applied:
+
+- Staging does not need the Service `web` any more. It is not in the output of the overlay and not in the cluster.
+- The Deployment has the annotation `example.com/team` with the value `shop`.
 
 <Solution>
 
@@ -346,6 +392,39 @@ kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
 debug
 ```
 
+For part 2, extend the list `patches`. The first new patch leaves out the Service, and the second one adds the annotation:
+
+```yaml title="overlays/staging/kustomization.yaml (end)"
+patches:
+  - path: env-patch.yaml
+  - patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: web
+      $patch: delete
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      - op: add
+        path: /metadata/annotations/example.com~1team
+        value: shop
+```
+
+```bash
+kubectl kustomize .
+kubectl apply -k .
+kubectl -n staging get deployment,service
+kubectl -n staging get deployment web -o jsonpath='{.metadata.annotations.example\.com/team}{"\n"}'
+```
+
+The annotation is there, but the Service still runs. Delete it:
+
+```bash
+kubectl -n staging delete service web
+```
+
 Clean up:
 
 ```bash
@@ -362,5 +441,6 @@ kubectl delete namespace staging
 - A kustomization is a directory with a `kustomization.yaml`. An overlay points to a base and adds changes. The source files stay unchanged.
 - `kubectl kustomize <dir>` renders, `kubectl apply -k <dir>` renders and applies, and `diff`, `get`, and `delete` take `-k` too.
 - `namespace`, `namePrefix`, `labels`, `images`, and `replicas` cover the common changes. `patches` covers the rest, as a strategic merge patch or a JSON 6902 patch.
+- `kubectl apply -k` never deletes an object. After you remove an object from a kustomization, delete it in the cluster yourself.
 - Generators add a content hash to the name of a ConfigMap or Secret, so a data change starts a rollout.
 - Use `labels` and `patches`, not the deprecated `commonLabels`, `patchesStrategicMerge`, and `patchesJson6902`.

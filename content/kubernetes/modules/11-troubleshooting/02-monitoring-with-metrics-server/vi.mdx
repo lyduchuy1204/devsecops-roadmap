@@ -7,7 +7,7 @@ Cluster không cho bạn biết các Pod dùng bao nhiêu CPU và memory cho t�
 
 ## Resource metrics pipeline
 
-Số liệu đi qua bốn component trước khi tới tay bạn.
+Số liệu đi qua bốn component rồi mới tới các client như `kubectl top`:
 
 <Diagram name="resource-metrics-pipeline" />
 
@@ -65,7 +65,7 @@ minikube addons enable metrics-server
 
 metrics-server kết nối tới từng kubelet qua TLS và kiểm tra certificate của kubelet bằng cluster CA. Trên cluster dựng bằng kubeadm, serving certificate của kubelet mặc định là self-signed, nên bước kiểm tra này thất bại. Khi đó Pod metrics-server cứ ở mức `0/1` Ready, và log của nó có các lỗi `x509`. Cluster kind cũng gặp tình trạng tương tự, vì kind dùng kubeadm.
 
-Với lab cluster, hãy cho metrics-server bỏ qua bước kiểm tra bằng flag `--kubelet-insecure-tls`:
+Với lab cluster, hãy cho metrics-server bỏ qua bước kiểm tra bằng flag `--kubelet-insecure-tls`. Nếu bạn đã cài metrics-server trong bài Autoscaling hoặc bài về Helm, nó đã có flag này và bạn bỏ qua các lệnh dưới đây:
 
 ```bash
 kubectl patch deployment metrics-server -n kube-system --type=json \
@@ -90,13 +90,20 @@ metrics-server cần khoảng 30 giây mới Ready. Hãy chờ rollout xong rồ
 ```bash
 kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
 kubectl get deployment metrics-server -n kube-system
-kubectl get apiservices | grep metrics.k8s.io
 ```
 
 ```text
 NAME             READY   UP-TO-DATE   AVAILABLE   AGE
-metrics-server   1/1     1            1           2m
-v1beta1.metrics.k8s.io   kube-system/metrics-server   True   2m
+metrics-server   1/1     1            1           39s
+```
+
+```bash
+kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
+```
+
+```text
+NAME                              SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io            kube-system/metrics-server   True        39s
 ```
 
 APIService phải hiển thị `True` ở cột `AVAILABLE`. Ngay sau rollout, nó có thể vẫn là `False (FailedDiscoveryCheck)`. Hãy chạy lại lệnh cuối sau vài giây. Các metric đầu tiên xuất hiện sau đó một lúc.
@@ -157,7 +164,6 @@ kubectl top pods -n demo --sort-by=cpu --no-headers
 NAME    CPU(cores)   MEMORY(bytes)
 web-1   412m         96Mi
 web-2   38m          91Mi
-db-0    21m          310Mi
 ```
 
 `--sort-by` nhận giá trị `cpu` hoặc `memory` và đặt giá trị cao nhất lên đầu. `kubectl top nodes` cũng nhận `--sort-by` và `-l`. Pod vừa mới start thì chưa có metric. `kubectl top pods` bỏ Pod đó khỏi danh sách mà không báo gì, còn `kubectl top pod <name>` trả về lỗi. Nếu chưa Pod nào có metric, bạn thấy `error: metrics not available yet`. Hãy chờ rồi chạy lại lệnh.
@@ -181,7 +187,7 @@ kubectl get pod web-1 -n demo -o custom-columns='NAME:.metadata.name,CPU_REQ:.sp
 
 | Điều bạn thấy | Ý nghĩa |
 | --- | --- |
-| Mức dùng thấp hơn nhiều so với request | Pod giữ chỗ phần capacity mà nó không dùng. Các Pod khác có thể bị `Pending` trên một node trông có vẻ rảnh. |
+| Mức dùng thấp hơn nhiều so với request | Pod giữ chỗ phần capacity mà nó không dùng. Các Pod khác có thể bị `Pending` dù node trông có vẻ rảnh. |
 | Mức dùng CPU chạm limit | Container bị throttle và ứng dụng chậm đi. |
 | Mức dùng memory gần limit | Container sắp bị kill với reason `OOMKilled`. |
 | Mức dùng cao hơn nhiều so với request | Node có thể cạn tài nguyên, và Pod này nằm trong nhóm bị evict sớm. |
@@ -256,7 +262,7 @@ Không có Deployment nghĩa là metrics-server chưa được cài. `0/1` ở c
 ### Kiểm tra APIService
 
 ```bash
-kubectl get apiservices | grep metrics.k8s.io
+kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
 ```
 
 Cột `AVAILABLE` cho biết lý do. `False (MissingEndpoints)` nghĩa là không có Pod metrics-server nào Ready. `False (FailedDiscoveryCheck)` nghĩa là API server không kết nối được tới Pod. Lệnh `kubectl describe apiservice` kèm tên ở cột đầu tiên sẽ in ra message đầy đủ.

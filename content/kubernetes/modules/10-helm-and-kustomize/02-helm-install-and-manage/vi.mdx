@@ -30,7 +30,7 @@ helm show values podinfo/podinfo --version 7.0.0
 helm pull podinfo/podinfo --version 7.0.0 --untar
 ```
 
-`helm show values` in ra mọi thiết lập kèm giá trị mặc định. `helm pull --untar` tải chart về và giải nén vào một thư mục, nhờ vậy bạn đọc được các template.
+`helm pull --untar` tải chart về và giải nén vào một thư mục, nhờ vậy bạn đọc được các template.
 
 ## Cài một release
 
@@ -59,7 +59,7 @@ helm install web oci://ghcr.io/stefanprodan/charts/podinfo \
 | `--wait` | Chờ tới khi các object sẵn sàng, tối đa bằng `--timeout` (mặc định `5m0s`). |
 | `--rollback-on-failure` | Nếu install lỗi thì gỡ release. Nếu upgrade lỗi thì quay về revision chạy tốt gần nhất. Flag này tự bật `--wait`. |
 
-Không có `--wait`, lệnh kết thúc ngay khi API server nhận các object và các hook của chart chạy xong. Release có status `deployed` kể cả khi Pod vẫn đang khởi động hoặc đang crash. Hãy dùng `--wait` trong script để lệnh báo lỗi khi ứng dụng không sẵn sàng.
+Không có `--wait`, lệnh kết thúc ngay khi API server nhận các object và các hook của chart chạy xong. Hook là một Job hoặc Pod mà chart chạy trước hoặc sau khi cài. Release có status `deployed` kể cả khi Pod vẫn đang khởi động hoặc đang crash. Hãy dùng `--wait` trong script để lệnh báo lỗi khi ứng dụng không sẵn sàng.
 
 Trong Helm 3, flag cuối cùng của bảng có tên là `--atomic`. Helm 4 vẫn nhận `--atomic` nhưng in ra cảnh báo deprecation.
 
@@ -96,7 +96,7 @@ Khi cùng một key xuất hiện nhiều lần, nguồn đứng sau thắng:
 | --- | --- |
 | `helm list -n demo` | Các release trong một namespace. `-A` liệt kê mọi namespace. |
 | `helm status web -n demo` | Status, revision và notes của chart. |
-| `helm get values web -n demo` | Các values bạn đã truyền. Thêm `--all` để có cả giá trị mặc định của chart. |
+| `helm get values web -n demo` | Các values bạn đã truyền. Thêm `--all` để có cả giá trị mặc định của chart. Thêm `-o yaml` khi lưu vào file, vì output thông thường bắt đầu bằng dòng `USER-SUPPLIED VALUES:`. |
 | `helm get manifest web -n demo` | Các manifest đã render mà Helm gửi lên cluster. |
 | `helm get notes web -n demo` | Notes của chart. |
 | `helm get all web -n demo` | Values, manifest, hook và notes cùng lúc. |
@@ -165,7 +165,7 @@ helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --dr
 
 - `helm template` render chart ngay trên máy của bạn và in ra các manifest. Lệnh này không kết nối tới cluster. Thêm `--show-only templates/deployment.yaml` để chỉ in một file.
 - `helm install --dry-run=client` cũng render mà không cần kết nối cluster, và in thêm notes cùng thông tin release.
-- `--dry-run=server` trên `install` hoặc `upgrade` render chart với dữ liệu lấy từ cluster, ví dụ các API version và kết quả của `lookup`. Nó phát hiện kind không tồn tại và các object đã có sẵn. Nó không gửi object đi, nên không báo lỗi khi bạn viết sai tên field hoặc khi một admission policy từ chối object. `helm upgrade` luôn cần cluster ở mọi chế độ, vì nó phải đọc release hiện tại.
+- `--dry-run=server` trên `install` hoặc `upgrade` render chart với dữ liệu lấy từ cluster, ví dụ các API version và kết quả của `lookup`, function mà template dùng để đọc một object trong cluster. Nó phát hiện kind không tồn tại và các object đã có sẵn. Nó không gửi object đi, nên không báo lỗi khi bạn viết sai tên field hoặc khi một admission policy từ chối object. `helm upgrade` luôn cần cluster ở mọi chế độ, vì nó phải đọc release hiện tại.
 - Để API server kiểm tra các object, hãy chuyển manifest sang `kubectl`: `helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml | kubectl apply -n demo --dry-run=server -f -`. Namespace phải có sẵn. Khi release đã được cài, `kubectl` in một warning về annotation bị thiếu. Dry run không thay đổi gì, nên bạn có thể bỏ qua warning này.
 
 Helm 3 nhận `--dry-run` không kèm giá trị. Trong Helm 4, dạng này vẫn chạy như `--dry-run=client`, kèm cảnh báo deprecation.
@@ -173,6 +173,34 @@ Helm 3 nhận `--dry-run` không kèm giá trị. Trong Helm 4, dạng này vẫ
 <Callout type="warning" title="Output của dry run hiện cả Secret">
 Dry run in ra mọi manifest đã render, gồm cả các object Secret và giá trị của chúng. Hãy thêm `--hide-secret` khi output được ghi vào log hoặc CI job.
 </Callout>
+
+### Render chart ra file, có hoặc không có CRD
+
+Một task có thể yêu cầu bạn không cài gì cả mà chỉ lưu manifest vào một file. Khi đó hãy redirect output của `helm template`. Chart của các component trong cluster thường có CRD, và đôi khi bạn phải bỏ chúng ra. Cách làm phụ thuộc vào chỗ chart đặt CRD:
+
+| Vị trí trong chart | Trong output của `helm template` | Bạn làm được gì |
+| --- | --- | --- |
+| Thư mục `crds/` | Không có | `--include-crds` thêm chúng vào. Với `helm install`, `--skip-crds` bỏ chúng ra. |
+| Thư mục `templates/` | Có | Chỉ một value của chart bỏ được chúng. `--skip-crds` không có tác dụng. |
+
+Chart của Argo CD đặt CRD trong `templates/`. Hãy tìm value đó trước, rồi render chart và đếm số CRD:
+
+```bash
+helm repo add argo https://argoproj.github.io/argo-helm
+helm repo update
+helm show values argo/argo-cd --version 10.20.14 | grep -A 2 '^crds:'
+helm template argocd argo/argo-cd --version 10.20.14 -n argocd --set crds.install=false > argocd.yaml
+grep -c 'kind: CustomResourceDefinition' argocd.yaml
+```
+
+```text
+crds:
+  # -- Install and upgrade CRDs
+  install: true
+0
+```
+
+Không có `--set crds.install=false`, file chứa 3 CRD.
 
 ## Uninstall
 
@@ -186,7 +214,7 @@ Một số thứ vẫn còn sau khi uninstall: namespace do `--create-namespace`
 
 ## Cài một component của cluster
 
-Nhiều component của cluster được phát hành dưới dạng chart: CNI plugin, ingress controller và gateway controller, cert-manager, Metrics Server. Các bước luôn giống nhau. Ví dụ này cài Metrics Server bằng chart chính thức của nó:
+Nhiều component của cluster được phát hành dưới dạng chart: CNI plugin, ingress controller và gateway controller, cert-manager, Metrics Server. Các bước luôn giống nhau. Ví dụ này cài Metrics Server bằng chart chính thức của nó. Nếu bạn đã cài Metrics Server từ `components.yaml` trong bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling), hãy xóa nó trước bằng `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm từ chối cài đè lên các object không do nó tạo ra:
 
 ```bash
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
@@ -198,7 +226,7 @@ helm upgrade --install metrics-server metrics-server/metrics-server \
   --wait
 ```
 
-Value `args` thêm command line argument cho container. `--kubelet-insecure-tls` chỉ dành cho cluster lab. Bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) giải thích lý do. Nếu Metrics Server đã chạy từ manifest `components.yaml`, hãy xóa nó trước bằng `kubectl delete -f`. Helm từ chối cài đè lên các object không do nó tạo ra. Kiểm tra kết quả:
+Value `args` thêm command line argument cho container. `--kubelet-insecure-tls` chỉ dành cho cluster lab. Bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) giải thích lý do. Kiểm tra kết quả:
 
 ```bash
 helm list -n kube-system
@@ -220,6 +248,7 @@ Bạn cần một cluster và Helm 4.
 3. Upgrade release lên chart version `7.1.0` với 3 replica. Giữ nguyên message.
 4. Rollback release về revision 1.
 5. Ghi các values mà người dùng đã truyền cho revision hiện tại ra file `/tmp/web-values.yaml`.
+6. Thêm repository `https://charts.external-secrets.io` với tên `external-secrets`. Render chart `external-secrets/external-secrets` của nó ở chart version `3.0.0`, với tên release `eso` cho namespace `eso`. Lưu manifest vào `/tmp/eso.yaml`. File không được chứa CRD, và bạn không cài gì vào cluster.
 
 <Solution>
 
@@ -283,6 +312,29 @@ helm get values web -n demo -o yaml > /tmp/web-values.yaml
 cat /tmp/web-values.yaml
 ```
 
+Với task cuối, hãy tìm thiết lập về CRD trong values của chart:
+
+```bash
+helm repo add external-secrets https://charts.external-secrets.io
+helm repo update
+helm show values external-secrets/external-secrets --version 3.0.0 | grep -i -B 1 '^installCRDs'
+```
+
+```text
+# -- If set, install and upgrade CRDs through helm chart.
+installCRDs: true
+```
+
+Render chart mà không có CRD, rồi kiểm tra rằng file không chứa CRD nào và không có release `eso`:
+
+```bash
+helm template eso external-secrets/external-secrets --version 3.0.0 -n eso --set installCRDs=false > /tmp/eso.yaml
+grep -c 'kind: CustomResourceDefinition' /tmp/eso.yaml
+helm list -A
+```
+
+`grep` in ra `0`. Nếu bạn render chart với values mặc định, nó in ra `25`.
+
 Dọn dẹp bằng `helm uninstall web -n demo` và `kubectl delete namespace demo`.
 
 </Solution>
@@ -290,7 +342,7 @@ Dọn dẹp bằng `helm uninstall web -n demo` và `kubectl delete namespace de
 </Lab>
 
 <Callout type="exam">
-Ba lỗi hay làm mất điểm trong các task về Helm. Thiếu `-n`: release vào nhầm namespace, hoặc Helm báo không tìm thấy release. Thiếu `helm repo update`: chart version trong đề không có trong index local. Sai chart version: đọc lại đề và kiểm tra bằng `helm list -n <namespace>`, cột `CHART` hiện tên và version. Nếu đề ghi "không cài, chỉ render", hãy dùng `helm template` và ghi output vào đúng file mà đề yêu cầu.
+Ba lỗi hay làm mất điểm trong các task về Helm. Thiếu `-n`: release vào nhầm namespace, hoặc Helm báo không tìm thấy release. Thiếu `helm repo update`: chart version trong đề không có trong index local. Sai chart version: đọc lại đề và kiểm tra bằng `helm list -n <namespace>`, cột `CHART` hiện tên và version. Nếu đề ghi "không cài, chỉ render", hãy dùng `helm template`, ghi output vào đúng file mà đề yêu cầu và đọc kỹ xem file có cần CRD hay không.
 </Callout>
 
 ## Tóm tắt
