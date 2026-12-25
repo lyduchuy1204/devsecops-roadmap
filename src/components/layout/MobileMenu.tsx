@@ -1,10 +1,10 @@
 "use client"
 
 import { Menu, X } from "lucide-react"
-import { usePathname } from "next/navigation"
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import type { ReactNode } from "react"
 
 import { NavLinks, type NavItem } from "@/components/layout/NavLinks"
+import { usePopover } from "@/lib/use-popover"
 
 type Props = {
   items: NavItem[]
@@ -17,18 +17,10 @@ type Props = {
 const PANEL_ID = "mobile-menu"
 
 export function MobileMenu({ items, label, openLabel, closeLabel, children }: Props) {
-  const panelRef = useRef<HTMLDivElement>(null)
-  const [open, setOpen] = useState(false)
-  const pathname = usePathname()
-
-  function close() {
-    panelRef.current?.hidePopover()
-  }
-
-  useEffect(close, [pathname])
+  const { panelRef, open, close, onToggle } = usePopover()
 
   return (
-    <div className="lg:hidden">
+    <div className="xl:hidden">
       <button
         type="button"
         popoverTarget={PANEL_ID}
@@ -43,7 +35,7 @@ export function MobileMenu({ items, label, openLabel, closeLabel, children }: Pr
         ref={panelRef}
         id={PANEL_ID}
         popover="auto"
-        onToggle={(event) => setOpen(event.newState === "open")}
+        onToggle={onToggle}
         className="fixed inset-x-0 top-16 bottom-auto m-0 max-h-[calc(100dvh-4rem)] w-full overflow-y-auto border-b border-border bg-bg px-5 py-4 text-fg shadow-card"
       >
         <nav aria-label={label}>
