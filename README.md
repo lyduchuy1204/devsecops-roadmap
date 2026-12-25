@@ -54,7 +54,7 @@ Each lesson follows the same rules:
 
 ## Kubernetes track
 
-The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 69 lessons.
+The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 70 lessons.
 
 | Module | Topics |
 | --- | --- |

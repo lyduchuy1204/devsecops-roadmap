@@ -50,7 +50,7 @@ start() {
 }
 
 check() {
-  need docker kubectl
+  need docker kubectl helm
   [[ -f "$STATE_FILE" ]] || fail "the lab is not running. Run \"labs/exam.sh start $EXAM $MOCK\" first"
   if [[ $# -eq 0 ]]; then
     set -- $(sed -n 's/^task //p' "$STATE_FILE")
