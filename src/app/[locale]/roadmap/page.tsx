@@ -1,11 +1,11 @@
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 
-import { TrackCard } from "@/components/home/TrackCard"
+import { CourseCard } from "@/components/course/CourseCard"
 import { ButtonLink } from "@/components/ui/Button"
 import { PageHeader } from "@/components/ui/PageHeader"
 import { siteConfig } from "@/config/site"
-import { getRoadmap } from "@/lib/content"
+import { getStages } from "@/lib/courses"
 import { getDictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
 import { isLocale } from "@/lib/i18n"
@@ -23,7 +23,6 @@ export default async function RoadmapPage({ params }: PageProps<"/[locale]/roadm
   if (!isLocale(locale)) notFound()
 
   const dict = getDictionary(locale)
-  const roadmap = getRoadmap()
 
   return (
     <>
@@ -31,8 +30,8 @@ export default async function RoadmapPage({ params }: PageProps<"/[locale]/roadm
 
       <div className="container-page py-12">
         <ol className="relative space-y-12 border-l-2 border-border pl-6 sm:pl-10">
-          {roadmap.stages.map((stage, index) => (
-            <li key={stage.id} className="relative">
+          {getStages().map((stage, index) => (
+            <li key={stage.id} id={stage.id} className="relative">
               <span
                 className="absolute top-0 -left-[2.3rem] grid size-8 place-items-center rounded-full bg-primary font-mono text-sm font-bold text-primary-fg sm:-left-[3.3rem]"
                 aria-hidden="true"
@@ -45,22 +44,10 @@ export default async function RoadmapPage({ params }: PageProps<"/[locale]/roadm
               <h2 className="mt-1 text-2xl font-extrabold tracking-tight">{stage.title[locale]}</h2>
               <p className="mt-2 max-w-3xl leading-7 text-muted">{stage.description[locale]}</p>
 
-              <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {stage.tracks.map((track) => {
-                  const available = track.status === "available"
-                  return (
-                    <TrackCard
-                      key={track.id}
-                      title={track.title}
-                      summary={track.summary[locale]}
-                      topics={track.topics}
-                      available={available}
-                      statusLabel={available ? dict.roadmap.available : dict.roadmap.planned}
-                      href={available ? `/${locale}/learn/${track.id}` : `/${locale}/contribute`}
-                      actionLabel={available ? dict.roadmap.open : dict.roadmap.help}
-                    />
-                  )
-                })}
+              <div className="mt-6 grid gap-x-6 gap-y-10 sm:grid-cols-2 lg:grid-cols-3">
+                {stage.courses.map((course) => (
+                  <CourseCard key={course.id} course={course} locale={locale} dict={dict} />
+                ))}
               </div>
             </li>
           ))}

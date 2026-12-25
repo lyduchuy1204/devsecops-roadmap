@@ -25,8 +25,8 @@ export function NotFoundMessage({ texts }: Props) {
         <Link href={`/${locale}`} className={buttonClass("primary")}>
           {text.home}
         </Link>
-        <Link href={`/${locale}/learn/kubernetes`} className={buttonClass("outline")}>
-          {text.course}
+        <Link href={`/${locale}/roadmap`} className={buttonClass("outline")}>
+          {text.courses}
         </Link>
       </div>
     </div>
