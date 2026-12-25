@@ -56,7 +56,7 @@ Traps that cost points:
 - **A changed unit or drop-in file is not active yet.** Run `systemctl daemon-reload` before the restart. A change in `/var/lib/kubelet/config.yaml` needs only the restart.
 - **The connection to `localhost:8080` was refused.** The cluster is probably fine, but this shell has no kubeconfig. As root on the control plane node, run `export KUBECONFIG=/etc/kubernetes/admin.conf`.
 - **One fault hides the next one.** A Service can have a wrong selector and a wrong `targetPort`. After each fix, run the failing request again.
-- **A static Pod needs time.** The API server can need a minute or more after an edit. Watch `crictl ps`, and do not edit the file again while the container starts.
+- **A static Pod needs time.** The API server can need a minute or more after an edit. Watch `crictl ps`, and do not edit the file again while the container starts. If it does not come back, run `systemctl restart kubelet`. A kubelet that was restarted while the API server was down can ignore your next change of a manifest. In this case, restart it after every edit.
 
 <Lab title="Drill 1: three faults in 15 minutes">
 
@@ -92,7 +92,7 @@ ssh -t worker1 sudo systemctl enable --now kubelet
 # Component layer: the Pods are Pending without events, and the scheduler log says "unknown flag"
 kubectl get pods -n drill
 kubectl get pods -n kube-system
-kubectl logs -n kube-system kube-scheduler-cp1
+kubectl logs -n kube-system kube-scheduler-cp1 --tail=3
 sudo sed -i 's/--leader-elekt=/--leader-elect=/' /etc/kubernetes/manifests/kube-scheduler.yaml
 kubectl rollout status deployment/web -n drill
 
@@ -106,6 +106,8 @@ kubectl get nodes
 kubectl delete namespace drill
 ```
 
+When you finish this drill in 15 minutes, practice with faults that you do not know: the labs in [Troubleshoot Cluster Components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) and [Troubleshoot Nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes), and tasks 9 to 11 of the [CKA Practice Tasks](/learn/kubernetes/exam-preparation/cka-practice-tasks).
+
 </Solution>
 
 </Lab>
@@ -116,7 +118,7 @@ kubectl delete namespace drill
 | --- | --- | --- | --- |
 | Upgrade one node by one minor version | 10 | Package repository, `kubeadm`, `kubeadm upgrade`, drain, `kubelet`, restart, uncordon | [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) |
 | Save an etcd snapshot | 3 | `etcdctl snapshot save <file>`, with the endpoint and the certificate paths from `etcd.yaml` | [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) |
-| Restore an etcd snapshot | 8 | `etcdutl snapshot restore <file> --data-dir <new-dir>`, then change the `hostPath` of `etcd-data` | [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) |
+| Restore an etcd snapshot | 8 | Move the `kube-*` manifests away, `etcdutl snapshot restore <file> --data-dir <new-dir> --bump-revision 1000000000 --mark-compacted`, change the `hostPath` of `etcd-data`, move the manifests back, restart the kubelet | [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) |
 | Create a cluster and make the node `Ready` | 10 | `kubeadm init --pod-network-cidr=<cidr>`, copy `admin.conf`, install the CNI plugin | [Create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) |
 | Join a worker | 3 | `kubeadm token create --print-join-command` | [Create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) |
 | Join another control plane node | 6 | `kubeadm init phase upload-certs --upload-certs`, then the join command with `--certificate-key` | [High availability](/learn/kubernetes/cluster-setup/high-availability-control-plane) |
@@ -133,6 +135,7 @@ Traps that cost points:
 - **`kubeadm upgrade apply` runs on the wrong node.** Use `apply` only on the first control plane node. All other nodes use `kubeadm upgrade node`.
 - **The etcd `hostPath` has a typo.** The volume type is `DirectoryOrCreate`, so etcd starts with a new empty directory and the cluster has no objects. Copy the path, do not type it.
 - **The restore uses the wrong tool.** `etcdctl` takes the snapshot. `etcdutl` restores it and shows its status.
+- **The restore runs without the two revision flags.** The nodes can then keep old data, and new Pods can stay in `Pending` or `ContainerCreating`. Add `--bump-revision 1000000000 --mark-compacted`. After the restore, CoreDNS needs about two minutes until it knows a new Service, so do not look for a DNS fault too early.
 - **ClusterRole does not mean cluster-wide.** With a RoleBinding, a ClusterRole gives rights in one namespace only. Read in the task where the rights must apply.
 - **`helm upgrade --set` drops the old values.** Pass the complete values file again, or add `--reuse-values`.
 
@@ -366,7 +369,7 @@ Traps that cost points:
 
 - **No class is not the same as an empty class.** Without `storageClassName`, the claim gets the default StorageClass. With `storageClassName: ""`, it binds only to a volume without a class.
 - **`Pending` can be correct.** With `WaitForFirstConsumer`, the claim waits until a Pod uses it.
-- **The access mode of a claim cannot change.** Delete the claim and create it again. For a bound claim you can only raise the size, and only when its class allows expansion.
+- **The access mode and the class of a claim cannot change.** Correct the values in a file and create the claim again with `kubectl replace --force -f <file>`. Do this only while the claim is `Pending`. For a bound claim you can only raise the size, and only when its class allows expansion.
 - **The event `storageclass "manual" not found` misleads.** A volume that you made by hand needs no StorageClass. The event appears because no volume fits. Compare size, access mode, and class.
 - **The claim must be in the namespace of the Pod.** A PersistentVolume has no namespace.
 
