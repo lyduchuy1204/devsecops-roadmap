@@ -1,0 +1,308 @@
+---
+title: Authentication
+description: Cách API server xác định ai gửi request, những phương thức authentication mà nó chấp nhận, và cách tạo user bằng client certificate.
+---
+
+Mọi request gửi tới Kubernetes API đều đi qua ba bước kiểm tra là authentication, authorization và admission control. Authentication trả lời một câu hỏi: ai gửi request này? Bài này trình bày các phương thức mà API server chấp nhận và cách tạo một user bằng client certificate.
+
+## Đường đi của một request
+
+<Figure
+  src="/images/kubernetes/official/access-control-overview.svg"
+  alt="Một người dùng và một Pod có service account gửi request tới API server. Mỗi request đi qua authentication, rồi authorization, rồi admission control, sau đó object mới được lưu."
+  caption="Xử lý request trong API server: authentication, authorization, admission control"
+  source="Kubernetes documentation: Controlling Access to the Kubernetes API"
+  sourceUrl="https://kubernetes.io/docs/concepts/security/controlling-access/"
+/>
+
+Đọc diagram từ trái sang phải:
+
+1. **Authentication** kiểm tra credential trong request để tìm ra username và các group. Nếu không có authenticator nào chấp nhận request, API server trả về HTTP `401`.
+2. **Authorization** kiểm tra user này có được thực hiện hành động này trên resource này hay không. Nếu không, API server trả về HTTP `403`. [RBAC](/learn/kubernetes/security/rbac) là authorizer thường dùng.
+3. **Admission control** có thể sửa hoặc từ chối những request tạo, sửa hoặc xóa object. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
+
+Sau các bước này, API server validate object rồi ghi vào etcd.
+
+Status code cho bạn biết cần kiểm tra ở đâu. `401 Unauthorized` nghĩa là API server không biết bạn là ai. Khi đó hãy kiểm tra certificate hoặc token. `403 Forbidden` nghĩa là API server biết bạn là ai nhưng bạn không có quyền. Khi đó hãy kiểm tra các Role và binding.
+
+## User và ServiceAccount
+
+Kubernetes có hai loại danh tính.
+
+| | User thông thường | ServiceAccount |
+| --- | --- | --- |
+| Ai dùng | Con người và các tool bên ngoài cluster | Pod và các tác vụ tự động |
+| Lưu trong API | Không. Không có object `User` | Có, là object `ServiceAccount` thuộc một namespace |
+| Tạo bằng | Certificate hoặc một identity provider bên ngoài cluster | `kubectl create serviceaccount` |
+| Username | Đọc từ credential, ví dụ `jane` | `system:serviceaccount:<namespace>:<name>` |
+
+Không có lệnh `kubectl create user`. Một user thông thường chỉ tồn tại dưới dạng một cái tên nằm trong credential mà API server tin cậy. Với mỗi request, API server đọc username và các group từ credential, rồi thêm group `system:authenticated`. Group quan trọng vì bạn có thể cấp quyền cho cả group thay vì cấp cho từng user.
+
+Bài [ServiceAccount](/learn/kubernetes/security/service-accounts) nói về loại danh tính thứ hai.
+
+## Các phương thức authentication
+
+API server có thể dùng nhiều phương thức cùng lúc. Authenticator đầu tiên chấp nhận request sẽ quyết định danh tính. Một cluster thường có ServiceAccount token cho Pod và ít nhất một phương thức khác cho con người.
+
+| Phương thức | Credential | Thường dùng cho |
+| --- | --- | --- |
+| X.509 client certificate | Certificate có chữ ký của một CA mà API server tin cậy | Quản trị viên, các component của control plane, kubelet |
+| ServiceAccount token | JWT do API server ký | Pod |
+| OIDC (JWT authenticator) | ID token từ một identity provider bên ngoài | Con người, đăng nhập bằng single sign-on |
+| Bootstrap token | Token lưu dưới dạng Secret trong `kube-system` | Node tham gia cluster bằng `kubeadm join` |
+| Authenticating proxy | Header của request, ví dụ `X-Remote-User` | Một proxy được tin cậy đứng trước API server |
+
+Còn hai phương thức nữa. Một là static token file (`--token-auth-file`). Hai là webhook token authentication, trong đó API server nhờ một service bên ngoài kiểm tra token.
+
+### X.509 client certificate
+
+Flag `--client-ca-file` của `kube-apiserver` chỉ tới một CA certificate. API server chấp nhận mọi client certificate do CA này ký. Nó đọc danh tính từ subject của certificate:
+
+- Common name (`CN`) là username.
+- Mỗi organization (`O`) là một group.
+
+Certificate có subject `CN=jane, O=dev, O=qa` thuộc về user `jane` trong hai group `dev` và `qa`.
+
+kubeadm dùng phương thức này cho các file của chính nó. Certificate trong `/etc/kubernetes/admin.conf` có subject `O=kubeadm:cluster-admins, CN=kubernetes-admin`. Bạn có thể đọc subject của certificate trong kubeconfig của mình:
+
+```bash
+kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d | openssl x509 -noout -subject -enddate
+```
+
+<Callout type="warning" title="Không thu hồi được certificate">
+Kubernetes không hỗ trợ thu hồi certificate. Một client certificate dùng được cho tới khi hết hạn. Hãy yêu cầu thời hạn ngắn. Khi cần cắt quyền truy cập của một user, hãy xóa các RoleBinding của user đó. Đừng đưa user vào group `system:masters`, vì group này có toàn quyền và bỏ qua RBAC.
+</Callout>
+
+### Token
+
+Client gửi token trong header `Authorization: Bearer <token>`. Có ba phương thức dùng token:
+
+- **ServiceAccount token.** API server ký token và tự kiểm tra chữ ký của mình. Username là `system:serviceaccount:<namespace>:<name>`, các group là `system:serviceaccounts` và `system:serviceaccounts:<namespace>`.
+- **Bootstrap token.** `kubeadm join` dùng loại token này. User là `system:bootstrap:<token-id>`, thuộc group `system:bootstrappers`. kubeadm chỉ cấp cho group này những quyền mà một node đang tham gia cluster cần. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+- **OIDC token.** User đăng nhập ở một identity provider và nhận về một ID token. API server kiểm tra chữ ký bằng public key của provider, rồi đọc username và các group từ các claim trong token. `kubectl` thường lấy token từ một credential plugin, tức một chương trình hỗ trợ được khai báo trong mục `users` của kubeconfig.
+
+Bạn cấu hình OIDC bằng các flag `--oidc-*` hoặc bằng một file truyền cho `--authentication-config`. File này được gọi là structured authentication configuration và đã stable từ Kubernetes v1.34. Nó hỗ trợ nhiều provider, và API server tự nạp lại file khi file thay đổi. Bạn không thể dùng file này cùng lúc với các flag `--oidc-*`.
+
+```yaml title="authentication-config.yaml"
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+- issuer:
+    url: https://idp.example.com
+    audiences:
+    - kubernetes
+  claimMappings:
+    username:
+      claim: email
+      prefix: "oidc:"
+```
+
+### Authenticating proxy
+
+Với các flag `--requestheader-*`, API server tin cậy một proxy đã chứng minh danh tính của chính nó bằng client certificate. Proxy thực hiện authentication cho user rồi gửi kết quả trong các header, ví dụ `X-Remote-User` và `X-Remote-Group`. kubeadm đặt các flag này cùng với front-proxy CA.
+
+### Anonymous request
+
+Một request không được authenticator nào chấp nhận và cũng không bị authenticator nào từ chối sẽ trở thành anonymous request. Nó nhận username `system:anonymous` và group `system:unauthenticated`. Anonymous access được bật mặc định khi authorization mode không phải là `AlwaysAllow`. Các rule RBAC mặc định chỉ cho group này quyền đọc một vài endpoint công khai, ví dụ các health check và `/version`.
+
+Một thông báo lỗi có nhắc tới `system:anonymous` nghĩa là client của bạn không gửi credential nào. Bạn có thể tắt anonymous access bằng `--anonymous-auth=false`, hoặc giới hạn nó trong một số path bằng field `anonymous` của file `AuthenticationConfiguration`.
+
+## Tạo user bằng client certificate
+
+CertificateSigningRequest (CSR) API cho phép bạn lấy client certificate mà không cần truy cập private key của CA. User tạo key, quản trị viên duyệt yêu cầu, rồi signer trong `kube-controller-manager` ký certificate bằng CA của cluster.
+
+```mermaid Cấp client certificate bằng CertificateSigningRequest API
+sequenceDiagram
+    actor User as User alex
+    actor Admin as Quản trị viên cluster
+    participant API as kube-apiserver
+    participant KCM as kube-controller-manager
+
+    User->>User: Tạo private key và file CSR
+    User->>Admin: Gửi alex.csr, giữ lại alex.key
+    Admin->>API: Tạo object CertificateSigningRequest
+    Admin->>API: kubectl certificate approve alex
+    KCM->>API: Ký bằng CA của cluster, ghi status.certificate
+    Admin->>User: Gửi alex.crt
+    User->>API: Gửi request kèm client certificate
+```
+
+Các bước dưới đây tạo user `alex` thuộc group `dev`.
+
+<Steps>
+
+### Tạo private key và certificate request
+
+```bash
+openssl genrsa -out alex.key 3072
+openssl req -new -key alex.key -out alex.csr -subj "/CN=alex/O=dev"
+```
+
+User tự giữ private key. File `alex.csr` chứa public key và subject.
+
+### Tạo object CertificateSigningRequest
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: alex
+spec:
+  request: $(base64 < alex.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400  # một ngày
+  usages:
+  - client auth
+EOF
+```
+
+- `request` là nội dung của `alex.csr` ở dạng base64, viết trên một dòng.
+- `signerName: kubernetes.io/kube-apiserver-client` yêu cầu một certificate mà API server chấp nhận từ client. Signer này không bao giờ tự duyệt yêu cầu.
+- `usages` phải có `client auth`.
+- `expirationSeconds` là tùy chọn, giá trị nhỏ nhất là 600. Nếu không có field này, signer dùng giá trị mặc định của chính nó. Với `kube-controller-manager`, giá trị đó là một năm.
+
+### Duyệt yêu cầu
+
+```bash
+kubectl get csr alex
+kubectl certificate approve alex
+```
+
+```text
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+alex   8s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+certificatesigningrequest.certificates.k8s.io/alex approved
+```
+
+`kubectl certificate deny alex` từ chối một yêu cầu.
+
+### Lưu certificate đã ký
+
+```bash
+kubectl get csr alex -o jsonpath='{.status.certificate}' | base64 -d > alex.crt
+openssl x509 -in alex.crt -noout -subject -enddate
+```
+
+### Thêm user và context vào kubeconfig
+
+```bash
+kubectl config set-credentials alex --client-key=alex.key --client-certificate=alex.crt --embed-certs=true
+kubectl config set-context alex --cluster=kubernetes --user=alex --namespace=dev
+```
+
+Thay `kubernetes` bằng tên cluster mà lệnh `kubectl config get-clusters` in ra. Bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) giải thích các lệnh này.
+
+</Steps>
+
+## Kiểm tra danh tính và quyền của bạn
+
+`kubectl auth whoami` hỏi API server xem bạn là ai sau bước authentication:
+
+```bash
+kubectl --context alex auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    alex
+Groups      [dev system:authenticated]
+```
+
+`kubectl auth can-i` hỏi authorizer xem một hành động có được phép hay không. Lệnh in ra `yes` hoặc `no`:
+
+```bash
+kubectl --context alex auth can-i list pods
+kubectl auth can-i list pods --namespace dev --as alex --as-group dev
+```
+
+Lệnh thứ hai chạy với quyền quản trị viên và impersonate user `alex`. Flag `--as` chỉ đặt username, nên hãy thêm `--as-group` khi quyền đến từ một group.
+
+Một user mới có danh tính nhưng chưa có quyền nào:
+
+```text
+Error from server (Forbidden): pods is forbidden: User "alex" cannot list resource "pods" in API group "" in the namespace "dev"
+```
+
+Lỗi `403` này cho thấy authentication đã hoạt động. Bài tiếp theo, [RBAC](/learn/kubernetes/security/rbac), cấp quyền cho user.
+
+<Callout type="exam">
+Với task yêu cầu tạo user mới, hãy mở trang task "Issue a Certificate for a Kubernetes API Client Using A CertificateSigningRequest" trên kubernetes.io và copy manifest. Các lỗi thường gặp là giá trị `request` bị xuống dòng, `signerName` sai và quên chạy `kubectl certificate approve`. Kiểm tra kết quả bằng `kubectl auth whoami` và `kubectl auth can-i`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Tạo user jane bằng client certificate và một context">
+
+Một developer mới cần truy cập cluster. Khi hoàn thành:
+
+- Có private key `jane.key` và certificate đã ký `jane.crt` cho user `jane` thuộc group `developers`.
+- Certificate được cấp từ một object CertificateSigningRequest tên `jane` và có hiệu lực 7 ngày.
+- Kubeconfig có user `jane` và context `jane-dev` dùng namespace `dev`.
+- `jane` đọc được Pod trong namespace `dev` và không đọc được Secret ở đó.
+
+<Solution>
+
+Tạo key, certificate request và object CSR. 7 ngày là 604800 giây:
+
+```bash
+openssl genrsa -out jane.key 3072
+openssl req -new -key jane.key -out jane.csr -subj "/CN=jane/O=developers"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: $(base64 < jane.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 604800
+  usages:
+  - client auth
+EOF
+```
+
+Duyệt yêu cầu và lưu certificate:
+
+```bash
+kubectl certificate approve jane
+kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d > jane.crt
+```
+
+Thêm user và context. Lệnh đầu tiên đọc tên cluster của context hiện tại:
+
+```bash
+CLUSTER=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+kubectl config set-credentials jane --client-key=jane.key --client-certificate=jane.crt --embed-certs=true
+kubectl config set-context jane-dev --cluster="$CLUSTER" --user=jane --namespace=dev
+```
+
+Cấp cho `jane` quyền đọc trong `dev` bằng ClusterRole mặc định `view`. ClusterRole này không bao gồm Secret:
+
+```bash
+kubectl create namespace dev
+kubectl create rolebinding jane-view --clusterrole=view --user=jane --namespace=dev
+```
+
+Kiểm tra kết quả:
+
+```bash
+kubectl --context jane-dev auth whoami
+kubectl --context jane-dev get pods
+kubectl --context jane-dev auth can-i get secrets
+```
+
+`auth whoami` hiển thị username `jane` và group `developers`. `get pods` chạy được và in ra `No resources found in dev namespace.` khi namespace còn trống. Lệnh cuối in ra `no`.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Mỗi API request đi qua authentication, authorization và admission control. `401` là lỗi ở authentication, `403` là lỗi ở authorization.
+- Kubernetes không có object `User`. User là cái tên nằm trong một credential được tin cậy. Trong client certificate, `CN` là username và `O` là group.
+- API server chấp nhận client certificate, ServiceAccount token, OIDC token, bootstrap token và header từ một proxy được tin cậy. Request không có credential trở thành `system:anonymous`.
+- Để tạo user, bạn tạo key và CSR bằng `openssl`, tạo CertificateSigningRequest với signer `kubernetes.io/kube-apiserver-client`, chạy `kubectl certificate approve`, rồi chạy `kubectl config set-credentials` và `set-context`.
+- `kubectl auth whoami` cho biết danh tính của bạn, còn `kubectl auth can-i` cho biết bạn được làm gì.

@@ -1,0 +1,361 @@
+---
+title: Service Accounts
+description: Give Pods their own identity with ServiceAccounts, see how short-lived tokens reach a container, and control which Pods can call the Kubernetes API.
+---
+
+A ServiceAccount is an identity for a workload. People authenticate with certificates or an identity provider. A Pod authenticates with the token of its ServiceAccount. This lesson shows how the token reaches the container, how to use it, and how to turn it off.
+
+## What a ServiceAccount is
+
+A ServiceAccount is a namespaced API object. After [authentication](/learn/kubernetes/security/authentication), the API server sees it as this identity:
+
+- Username: `system:serviceaccount:<namespace>:<name>`
+- Groups: `system:serviceaccounts` and `system:serviceaccounts:<namespace>`
+
+Every namespace has a ServiceAccount named `default`. The control plane creates it with the namespace and creates it again if you delete it. A Pod that does not name a ServiceAccount runs as `default`.
+
+```bash
+kubectl get serviceaccounts -n demo
+kubectl describe serviceaccount default -n demo
+```
+
+The `default` ServiceAccount has no permissions beyond API discovery. A ServiceAccount gets permissions the same way as a user: with a RoleBinding or a ClusterRoleBinding. See [RBAC](/learn/kubernetes/security/rbac).
+
+## How a Pod gets its token
+
+```mermaid From Pod creation to an authorized API call
+sequenceDiagram
+    actor User
+    participant API as kube-apiserver
+    participant KUBELET as kubelet
+    participant APP as Container in Pod
+
+    User->>API: Create Pod with serviceAccountName app
+    Note over API: Admission adds a projected token volume
+    KUBELET->>API: TokenRequest for app, bound to this Pod
+    API-->>KUBELET: Signed JWT, refreshed about every hour
+    KUBELET->>APP: Mount token, ca.crt, namespace
+    APP->>API: GET pods with header Authorization Bearer token
+    Note over API: Check the token, then check RBAC
+    API-->>APP: 200 with data, or 403 Forbidden
+```
+
+<Steps>
+
+### Admission prepares the Pod
+
+The ServiceAccount admission controller sets `spec.serviceAccountName` to `default` if the field is empty. It rejects the Pod if the ServiceAccount does not exist. Then it adds a projected volume named `kube-api-access-<suffix>` and mounts it in every container.
+
+### The kubelet requests a token
+
+The kubelet calls the TokenRequest API for the ServiceAccount. The API server returns a signed JSON Web Token (JWT). The token is **bound** to the Pod: it holds the name and the UID of the Pod, and it stops working soon after the Pod is deleted.
+
+### The container reads the files
+
+The volume is mounted at `/var/run/secrets/kubernetes.io/serviceaccount`. It has three files:
+
+| File | Content |
+| --- | --- |
+| `token` | The bound ServiceAccount token |
+| `ca.crt` | The CA bundle to verify the certificate of the API server |
+| `namespace` | The namespace of the Pod |
+
+### The kubelet rotates the token
+
+The Pod asks for a token with a lifetime of about one hour. The kubelet replaces the file when the token is older than 80% of its lifetime, or older than 24 hours. By default, the API server still accepts such an automatic token for up to one year, so that old clients that never read the file again keep working (flag `--service-account-extend-token-expiration`). Treat a leaked token as valid until its Pod or ServiceAccount is deleted. An application must read the file again from time to time. The official client libraries do this.
+
+</Steps>
+
+You can see the volume in any Pod with `kubectl get pod <name> -o yaml`:
+
+```yaml
+  volumes:
+  - name: kube-api-access-x7k2p
+    projected:
+      defaultMode: 420
+      sources:
+      - serviceAccountToken:
+          expirationSeconds: 3607
+          path: token
+      - configMap:
+          items:
+          - key: ca.crt
+            path: ca.crt
+          name: kube-root-ca.crt
+      - downwardAPI:
+          items:
+          - fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+            path: namespace
+```
+
+A bound token has three limits that the old Secret-based tokens did not have: an **expiry time**, an **audience** (who may accept the token, by default the API server), and a **bound object** (the Pod). The API server checks the signature, the expiry time, the audience, and that the Pod and the ServiceAccount still exist.
+
+## Create and assign a ServiceAccount
+
+```bash
+kubectl create serviceaccount app -n demo
+```
+
+Set `serviceAccountName` in the Pod spec, or in the Pod template of a Deployment:
+
+```yaml title="pod-api-client.yaml" {7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-client
+  namespace: demo
+spec:
+  serviceAccountName: app
+  containers:
+  - name: client
+    image: curlimages/curl:8.10.1
+    command: ["sleep", "3600"]
+```
+
+You cannot change `serviceAccountName` on a running Pod. For a workload, change the Pod template. This starts a rollout:
+
+```bash
+kubectl set serviceaccount deployment web app -n demo
+```
+
+## Call the API from inside a Pod
+
+Open a shell in the container:
+
+```bash
+kubectl exec -it api-client -n demo -- sh
+```
+
+Inside the container, read the three files and call the API server. A Service named `kubernetes` in the namespace `default` points to it, so its DNS name is `kubernetes.default.svc`:
+
+```bash
+SA=/var/run/secrets/kubernetes.io/serviceaccount
+TOKEN=$(cat $SA/token)
+NAMESPACE=$(cat $SA/namespace)
+curl --cacert $SA/ca.crt --header "Authorization: Bearer $TOKEN" https://kubernetes.default.svc/api/v1/namespaces/$NAMESPACE/pods
+```
+
+Without a RoleBinding, the answer is `403`. The message shows the identity that the API server found in the token:
+
+```json
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "pods is forbidden: User \"system:serviceaccount:demo:app\" cannot list resource \"pods\" in API group \"\" in the namespace \"demo\"",
+  "reason": "Forbidden",
+  "details": {
+    "kind": "pods"
+  },
+  "code": 403
+}
+```
+
+Give the ServiceAccount a Role, and the same call returns a list of Pods:
+
+```bash
+kubectl create role pod-reader --verb=get,list,watch --resource=pods -n demo
+kubectl create rolebinding app-pod-reader --role=pod-reader --serviceaccount=demo:app -n demo
+```
+
+Client libraries find the API server through the environment variables `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT_HTTPS` and read the same three files. `kubectl` inside a Pod does the same when it has no kubeconfig.
+
+## Turn off the token mount
+
+Most applications never call the Kubernetes API. A token in their container only helps an attacker. Set `automountServiceAccountToken: false` on the ServiceAccount, on the Pod, or on both:
+
+```yaml title="serviceaccount-web.yaml" {6}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web
+  namespace: demo
+automountServiceAccountToken: false
+```
+
+On a Pod the field is `spec.automountServiceAccountToken`. If both objects set it, the value in the Pod spec wins. With `false`, the Pod has no `kube-api-access` volume, and the directory `/var/run/secrets/kubernetes.io/serviceaccount` does not exist.
+
+<Callout type="tip">
+Create one ServiceAccount for each application that calls the API, and bind only the permissions it needs. Do not bind roles to the `default` ServiceAccount: every Pod in the namespace that names no ServiceAccount gets them too.
+</Callout>
+
+## Tokens outside Pods
+
+### Short-lived tokens with kubectl create token
+
+A CI job or a script outside the cluster can also act as a ServiceAccount. `kubectl create token` calls the TokenRequest API and prints a token:
+
+```bash
+kubectl create token app -n demo
+kubectl create token app -n demo --duration 10m
+kubectl create token app -n demo --audience https://example.com
+kubectl create token app -n demo --bound-object-kind Pod --bound-object-name api-client
+```
+
+Without `--duration`, the server chooses the lifetime. With `--duration`, the server can still return a shorter or longer lifetime than you asked for. A token with a custom audience is for another service, and the API server does not accept it. A token bound to an object stops working when the object is deleted.
+
+A Pod can get a token for another audience too, with its own projected volume:
+
+```yaml title="pod-vault-client.yaml" {19-22}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vault-client
+  namespace: demo
+spec:
+  serviceAccountName: app
+  containers:
+  - name: client
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: vault-token
+      mountPath: /var/run/secrets/tokens
+  volumes:
+  - name: vault-token
+    projected:
+      sources:
+      - serviceAccountToken:
+          path: vault-token
+          audience: vault
+          expirationSeconds: 7200
+```
+
+There is no list of issued tokens, so you cannot revoke one short-lived token. To stop all tokens of a ServiceAccount, delete it and create it again. The new object has a new UID, and the old tokens fail.
+
+### Long-lived token Secrets
+
+Before v1.24, Kubernetes created a Secret with a token that never expires for every ServiceAccount. Current versions do not. If an external system can only store a fixed token, you can still create such a Secret by hand:
+
+```yaml title="app-token-secret.yaml"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-token
+  namespace: demo
+  annotations:
+    kubernetes.io/service-account.name: app
+type: kubernetes.io/service-account-token
+```
+
+The control plane fills in the `token`, `ca.crt`, and `namespace` keys. Read the token with:
+
+```bash
+kubectl get secret app-token -n demo -o jsonpath='{.data.token}' | base64 -d
+```
+
+<Callout type="warning" title="A token that never expires">
+Everyone who can read this Secret can act as the ServiceAccount until someone deletes the Secret. Prefer `kubectl create token` with a duration. If you need a long-lived token, give its ServiceAccount very few permissions and delete the Secret when the need ends.
+</Callout>
+
+Cleanup works like this:
+
+- Delete the Secret to revoke the token.
+- Delete the ServiceAccount, and the control plane removes its token Secrets.
+- Old Secrets that Kubernetes generated automatically are tracked. If such a token is not used for one year (the default), the control plane marks it as invalid and later deletes it. A Secret that you created by hand is not cleaned up this way, as long as you do not add it to the `secrets` field of the ServiceAccount.
+
+## Image pull secrets on a ServiceAccount
+
+A ServiceAccount can carry `imagePullSecrets`. The admission controller copies them into every new Pod that uses the ServiceAccount and has no `imagePullSecrets` of its own. You then do not repeat the registry credential in each Pod spec. [Container images](/learn/kubernetes/workloads/container-images) explains how to create the registry Secret.
+
+```bash
+kubectl patch serviceaccount app -n demo -p '{"imagePullSecrets": [{"name": "regcred"}]}'
+```
+
+The patch replaces the whole list, and it affects only Pods created after the change.
+
+<Callout type="exam">
+Fast commands: `kubectl create sa <name>`, `kubectl create token <name>`, and `kubectl set serviceaccount deployment <deployment> <name>`. In a binding, a ServiceAccount is written `--serviceaccount=<namespace>:<name>`. Verify with `kubectl auth can-i <verb> <resource> --as=system:serviceaccount:<namespace>:<name>`. To change the ServiceAccount of a bare Pod, save its YAML, delete the Pod, and create it again.
+</Callout>
+
+## Practice
+
+<Lab title="A Pod that can list Pods, and a Pod without a token">
+
+Work in the namespace `demo`. At the end:
+
+- A ServiceAccount `pod-lister` exists and may `get` and `list` Pods in `demo`, through a Role `list-pods` and a RoleBinding `pod-lister-binding`.
+- A Pod `lister` (image `curlimages/curl:8.10.1`, command `sleep 3600`) runs with this ServiceAccount.
+- A call from inside `lister` to the API returns the Pods of `demo`. A call for Secrets is refused.
+- A Pod `no-token` (image `busybox:1.36`, command `sleep 3600`) runs without a mounted ServiceAccount token.
+
+<Solution>
+
+Create the namespace, the ServiceAccount, and the RBAC objects:
+
+```bash
+kubectl create namespace demo
+kubectl create serviceaccount pod-lister -n demo
+kubectl create role list-pods --verb=get,list --resource=pods -n demo
+kubectl create rolebinding pod-lister-binding --role=list-pods --serviceaccount=demo:pod-lister -n demo
+```
+
+Create the two Pods:
+
+```yaml title="pods.yaml" {7,19}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lister
+  namespace: demo
+spec:
+  serviceAccountName: pod-lister
+  containers:
+  - name: curl
+    image: curlimages/curl:8.10.1
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: no-token
+  namespace: demo
+spec:
+  automountServiceAccountToken: false
+  containers:
+  - name: busybox
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f pods.yaml
+kubectl wait --for=condition=Ready pod/lister pod/no-token -n demo --timeout=90s
+```
+
+Check the permissions from outside, then from inside the Pod. The `curl` command prints only the HTTP status code:
+
+```bash
+kubectl auth can-i list pods -n demo --as=system:serviceaccount:demo:pod-lister
+
+kubectl exec lister -n demo -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default.svc/api/v1/namespaces/demo/pods'
+
+kubectl exec lister -n demo -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default.svc/api/v1/namespaces/demo/secrets'
+```
+
+The answers are `yes`, `200`, and `403`.
+
+Check that `no-token` has no token:
+
+```bash
+kubectl exec no-token -n demo -- ls /var/run/secrets/kubernetes.io/serviceaccount
+```
+
+```text
+ls: /var/run/secrets/kubernetes.io/serviceaccount: No such file or directory
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A ServiceAccount is a namespaced identity for workloads. Its username is `system:serviceaccount:<namespace>:<name>`, and a Pod without `serviceAccountName` uses `default`.
+- The kubelet gets a short-lived token from the TokenRequest API, bound to the Pod, and mounts it at `/var/run/secrets/kubernetes.io/serviceaccount` with `ca.crt` and `namespace`. It rotates the token before it expires.
+- A ServiceAccount has no permissions until RBAC gives them. Use one ServiceAccount for each application.
+- `automountServiceAccountToken: false` removes the token from Pods that do not call the API.
+- `kubectl create token` gives a short-lived token for use outside a Pod. A Secret of type `kubernetes.io/service-account-token` gives a token that never expires. Use it only when nothing else works.
