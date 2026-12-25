@@ -47,20 +47,36 @@ Scheduler tính theo **request**, không theo mức dùng thực tế. Một nod
 
 ## Pod Pending và event FailedScheduling
 
-Khi không node nào vượt qua bước Filter, Pod vẫn ở trạng thái `Pending` và scheduler ghi một event `FailedScheduling`. Event cho biết bao nhiêu node bị loại và vì sao:
+Khi không node nào vượt qua bước Filter, Pod vẫn ở trạng thái `Pending` và scheduler ghi một event `FailedScheduling`. Event cho biết bao nhiêu node bị loại và vì sao. Pod dưới đây yêu cầu 100 CPU nên không vừa với node nào:
+
+```yaml title="big.yaml" {9-11}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: big
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29
+      resources:
+        requests:
+          cpu: "100"
+```
 
 ```bash
-kubectl describe pod web
+kubectl apply -f big.yaml
+kubectl describe pod big
 kubectl get events --field-selector reason=FailedScheduling
+kubectl delete pod big
 ```
 
 Message có dạng như sau:
 
 ```text
-Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu.
+Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
 ```
 
-Message này đếm số node theo từng lý do: một node có taint mà Pod không tolerate, và hai node không còn đủ CPU chưa bị request. Một node có thể được đếm nhiều lần, ví dụ khi thiếu cả CPU lẫn memory. Message không nêu tên taint. Hãy tìm taint đó bằng `kubectl describe node`.
+Message này đếm số node theo từng lý do: một node có taint mà Pod không tolerate, và hai node không còn đủ CPU chưa bị request. Một node có thể được đếm nhiều lần, ví dụ khi thiếu cả CPU lẫn memory. Message không nêu tên taint. Hãy tìm taint đó bằng `kubectl describe node`. Phần sau `preemption:` cho biết việc gỡ các Pod có priority thấp hơn có giúp được gì không. Ở đây thì không.
 
 | Đoạn text trong message | Cách xử lý thường gặp |
 | --- | --- |
@@ -110,7 +126,7 @@ Với mỗi static Pod, kubelet tạo một **mirror Pod** trên API server. Nh�
 
 ### Tìm thư mục manifest
 
-Thư mục này được khai báo ở field `staticPodPath` trong file cấu hình của kubelet. Trên cluster dựng bằng kubeadm, file đó là `/var/lib/kubelet/config.yaml` và thư mục là `/etc/kubernetes/manifests`:
+Thư mục này được khai báo ở field `staticPodPath` trong file cấu hình của kubelet. Trên cluster dựng bằng kubeadm, file đó là `/var/lib/kubelet/config.yaml` và thư mục là `/etc/kubernetes/manifests`. Hãy chạy các lệnh này trên node:
 
 ```bash
 ps -ef | grep kubelet
@@ -156,10 +172,24 @@ spec:
       image: nginx:1.29
 ```
 
-`kubectl get pod gated` hiển thị status `SchedulingGated`. Scheduler bắt đầu xử lý Pod khi mọi gate đã được gỡ:
+Tạo Pod rồi xem status của nó:
+
+```bash
+kubectl apply -f gated.yaml
+kubectl get pod gated
+```
+
+```text
+NAME    READY   STATUS            RESTARTS   AGE
+gated   0/1     SchedulingGated   0          2s
+```
+
+Scheduler bắt đầu xử lý Pod khi mọi gate đã được gỡ:
 
 ```bash
 kubectl patch pod gated --type=json -p='[{"op":"remove","path":"/spec/schedulingGates"}]'
+kubectl get pod gated
+kubectl delete pod gated
 ```
 
 ## Thực hành
@@ -223,6 +253,7 @@ Thêm dòng `nodeName: worker2` ngay dưới `spec:` trong `manual.yaml`, sau đ
 
 ```bash
 kubectl apply -f manual.yaml
+kubectl wait --for=condition=Ready pod/manual --timeout=120s
 kubectl get pod manual -o wide
 kubectl describe pod manual
 ```
@@ -236,7 +267,7 @@ ssh -t worker1 sudo rm /etc/kubernetes/manifests/static-web.yaml
 kubectl get pods
 ```
 
-Sau vài giây, `static-web-worker1` biến mất.
+Sau vài giây, `static-web-worker1` biến mất. Sau đó xóa Pod còn lại bằng `kubectl delete pod manual`.
 
 </Solution>
 

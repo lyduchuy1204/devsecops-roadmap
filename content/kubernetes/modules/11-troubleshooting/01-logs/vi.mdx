@@ -50,8 +50,38 @@ Ba quy tắc quyết định một dòng log tồn tại bao lâu:
 
 Đường đi này giải thích hai kiểu lỗi. Nếu API server không chạy, `kubectl logs` hoàn toàn không dùng được. Nếu không kết nối được tới kubelet của một node, `kubectl logs` chỉ lỗi với các Pod trên node đó.
 
+Hãy tạo vài object để thử các lệnh. Container `app` được viết để crash sau 30 giây:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  initContainers:
+  - name: init-db
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO database is ready"]
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO app started; sleep 30; echo FATAL lost the database; exit 1"]
+  - name: sidecar
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do echo INFO shipping logs; sleep 5; done"]
+```
+
 ```bash
-# Một Pod có một container
+kubectl apply -f web.yaml
+kubectl create deployment web --image=nginx:1.29
+kubectl create job backup --image=busybox:1.36 -- echo backup done
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+```
+
+```bash
+# Một Pod. kubectl dùng container mặc định và in ra tên của nó
 kubectl logs web
 
 # Một container trong Pod có nhiều container
@@ -60,8 +90,8 @@ kubectl logs web -c sidecar
 # Mọi container của Pod, mỗi dòng có ghi nguồn
 kubectl logs web --all-containers --prefix
 
-# Theo dõi các dòng mới, giống tail -f
-kubectl logs web -f
+# Theo dõi các dòng mới, giống tail -f. Dừng bằng Ctrl+C
+kubectl logs web -c sidecar -f
 
 # Chỉ lấy các dòng gần đây
 kubectl logs web --tail=20
@@ -175,6 +205,12 @@ kubectl get events --sort-by=.metadata.creationTimestamp
 
 `kubectl describe pod web` in các event của Pod ở cuối output. Mặc định API server giữ event trong một giờ (flag `--event-ttl`), vì vậy hãy xem event càng sớm càng tốt sau khi sự cố xảy ra.
 
+Xóa các object của phần ví dụ:
+
+```bash
+kubectl delete pod/web deployment/web job/backup
+```
+
 ## Logging ở mức cluster
 
 Log trên node biến mất khi Pod bị xóa hoặc khi node hỏng. Kubernetes không có sẵn nơi lưu trữ log. Với cluster production, bạn thêm một logging backend và gửi log về đó. Thiết kế phổ biến nhất là chạy một logging agent trên mỗi node:
@@ -259,6 +295,7 @@ spec:
 
 ```bash
 kubectl apply -f shop.yaml
+kubectl wait --for=condition=Ready pod/shop -n demo --timeout=60s
 ```
 
 Các task:
@@ -305,7 +342,7 @@ INFO worker started
 FATAL queue config not found
 ```
 
-Trước lần restart đầu tiên, `--previous` trả về lỗi vì chưa có container nào trước đó.
+Trước lần restart đầu tiên, `--previous` trả về lỗi vì chưa có container nào trước đó. Nếu file chỉ có dòng `unable to retrieve container logs`, container vừa mới crash và cột `STATUS` đang là `Error`. Hãy chờ vài giây cho container chạy lại rồi lặp lại lệnh.
 
 Ghi các warning event của Pod vào file:
 

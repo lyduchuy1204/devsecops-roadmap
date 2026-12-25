@@ -45,7 +45,7 @@ df -h
 free -m
 ```
 
-`systemctl status` shows `active (running)`, `inactive (dead)`, or `activating (auto-restart)`. The last one means that the service crashes in a loop. `journalctl -u kubelet -e` opens the end of the kubelet log. `crictl info` prints the runtime conditions `RuntimeReady` and `NetworkReady`.
+`systemctl status` shows `active (running)`, `inactive (dead)`, or `activating (auto-restart)`. The last one means that the service crashes in a loop. `journalctl -u kubelet -e` opens the end of the kubelet log in a pager. Press `q` to leave it before you type the next command. `crictl info` prints the runtime conditions `RuntimeReady` and `NetworkReady`.
 
 ## Causes and fixes
 
@@ -54,10 +54,10 @@ free -m
 | Kubelet stopped or disabled | `systemctl status kubelet` shows `inactive (dead)`. | `systemctl enable --now kubelet` |
 | Wrong path in the systemd drop-in | Status is `activating (auto-restart)`. The log says that the config file does not exist. `status=203/EXEC` means that the path of the `kubelet` binary is wrong. | Fix the drop-in, then `systemctl daemon-reload` and `systemctl restart kubelet`. |
 | Wrong field in `config.yaml` or wrong flag in `kubeadm-flags.env` | The log says that the config file failed to load, or `unknown flag`. | Fix the line, restart the kubelet. |
-| Wrong API server address in `/etc/kubernetes/kubelet.conf` | The kubelet runs, and the log repeats `connection refused` or a timeout. | Fix the `server:` line, restart the kubelet. |
+| Wrong API server address in `/etc/kubernetes/kubelet.conf` | The kubelet runs, and the log repeats `connection refused` or a timeout between many lines that say `node "worker1" not found`. | Fix the `server:` line, restart the kubelet. |
 | Expired kubelet client certificate | The log says `x509: certificate has expired or is not yet valid`. | See [Cluster certificates](/learn/kubernetes/security/cluster-certificates). |
 | Container runtime down | `systemctl status containerd` is not active, and `crictl info` fails. | `systemctl enable --now containerd` |
-| CNI plugin missing | `Ready` is `False` with `cni plugin not initialized`. `/etc/cni/net.d` is empty. | Install or repair the CNI plugin and check its Pod on this node. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
+| CNI plugin missing | `Ready` is `False` with `cni plugin not initialized`. `/etc/cni/net.d` is empty. | Install or repair the CNI plugin and check its Pod on this node. If you put the files back yourself, run `systemctl restart containerd`. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
 | Swap is on, often after a reboot | The kubelet does not start, and the log names swap. | `swapoff -a`, and remove the swap line from `/etc/fstab`. |
 | No network path to the API server | `curl -k https://<api-server>:6443/livez` gets no answer from the node. | Fix the firewall or the route for TCP port 6443. |
 
@@ -91,7 +91,7 @@ A node under pressure stays `Ready`, but it loses Pods. The kubelet watches memo
 
 When a threshold is crossed, the kubelet sets the condition, and the control plane adds a `NoSchedule` taint such as `node.kubernetes.io/disk-pressure`. For disk pressure, the kubelet first removes dead containers and unused images. If that is not enough, or if the node is low on memory, it evicts Pods. It starts with Pods that use more than their requests. A hard eviction does not wait for the grace period and does not respect a PodDisruptionBudget.
 
-An evicted Pod has the phase `Failed` and the status `Evicted`. Find them and the reason:
+An evicted Pod has the phase `Failed` and the status `Evicted`. Find them and the reason with `kubectl`. Run the last two commands as root on the node:
 
 ```bash
 kubectl get pods -A --field-selector=status.phase=Failed
@@ -145,7 +145,7 @@ kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
 
 ### Reset the node
 
-Run this as root on `worker2`. It removes the state that kubeadm installed, but not the CNI configuration. Clean `/etc/cni/net.d` yourself if the CNI plugin was the problem:
+Run this as root on `worker2`. It removes the state that kubeadm installed, but not the CNI configuration. If the CNI plugin was the problem, delete `/etc/cni/net.d` yourself after the reset and restart containerd:
 
 ```bash
 kubeadm reset
@@ -164,6 +164,8 @@ Create a new join command on `cp1`, then run the printed command as root on `wor
 ```bash
 kubeadm token create --print-join-command
 ```
+
+The Node object is new. Add your own labels again, for example the `worker` role.
 
 </Steps>
 
@@ -184,7 +186,7 @@ sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/sy
 systemctl daemon-reload
 ```
 
-Create a bare Pod on `worker2` from `cp1`:
+The node controller needs about a minute until `kubectl get nodes` shows `worker1` as `NotReady`. Create a bare Pod on `worker2` from `cp1`:
 
 ```bash
 kubectl run bare --image=nginx:1.29 --overrides='{"apiVersion":"v1","spec":{"nodeName":"worker2"}}'
@@ -210,6 +212,7 @@ The service is `inactive (dead)` and `disabled`. Start and enable it, then check
 
 ```bash
 systemctl enable --now kubelet
+sleep 5
 systemctl status kubelet
 journalctl -u kubelet -n 20 --no-pager
 ```

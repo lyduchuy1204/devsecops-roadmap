@@ -46,7 +46,8 @@ The new kubeadm binary comes first, because it knows how to configure the new ve
 - Check that every node is `Ready` with `kubectl get nodes`. `kubeadm upgrade` checks this too, together with the health of the control plane.
 - Save an etcd snapshot. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
 - Check the container runtime on every node with `kubectl get nodes -o wide`. containerd 1.x cannot report its cgroup driver to the kubelet. The kubelet v1.38 still has a fallback for this case, but the project plans to remove it in v1.39. Move to containerd 2.x in time.
-- `kubeadm upgrade` does not touch your workloads. Your Pods move to other nodes because you drain each node. The official upgrade page also says that all containers restart, because the hash of the container spec changes. This is not true for current versions: the kubelet calculates the hash only from the name and the image of a container, so a new kubelet version does not restart running containers.
+- `kubeadm upgrade` does not touch your workloads. Your Pods move to other nodes because you drain each node. The official upgrade page also says that all containers restart, because the hash of the container spec changes. This is not true for normal Pods in current versions: the kubelet calculates the hash only from the name and the image of a container, so a new kubelet version does not restart them.
+- The static Pods of the control plane are different. The UID of a static Pod is a hash of the whole Pod object. In a new minor version this object has new fields, so the hash changes, and the new kubelet on a control plane node creates `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` again. The API server of this node is down during this time.
 
 <Callout type="warning" title="cgroup v2 is required by default">
 Since v1.35 the kubelet configuration option `failCgroupV1` is `true` by default, so the kubelet does not start on a Linux node with cgroup v1. This matters when you come from an older release. Run `stat -fc %T /sys/fs/cgroup/` on each node before the upgrade. The output must be `cgroup2fs`.
@@ -151,12 +152,14 @@ The command checks that the cluster can be upgraded and prints the versions you 
 sudo kubeadm upgrade apply v1.38.0
 ```
 
-kubeadm asks for confirmation. Then it pulls the new images and replaces the static Pod manifests of `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and `etcd` one after the other. If a component does not come up, kubeadm rolls it back. It also renews the certificates that it manages on this node and upgrades the CoreDNS and kube-proxy addons. The API server restarts, so `kubectl` can fail for a few seconds.
+kubeadm asks for confirmation. Then it pulls the new images and replaces the static Pod manifests of `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` one after the other. If a component does not come up, kubeadm rolls it back. It also renews the certificates that it manages on this node and upgrades the CoreDNS and kube-proxy addons. The API server restarts, so `kubectl` can fail for a few seconds.
 
-The command ends with this line:
+The command ends with these lines:
 
 ```text
-[upgrade/successful] SUCCESS! Your cluster was upgraded to "v1.38.0". Enjoy!
+[upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.38.0".
+
+[upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
 ```
 
 After this step, check the documentation of your CNI plugin. Some plugins need their own upgrade for a new Kubernetes version.
@@ -198,6 +201,8 @@ sudo systemctl restart kubelet
 ```
 
 ### Uncordon the node
+
+The new kubelet creates the static Pods of the control plane again. Until the API server is back, `kubectl` fails with `connection refused` or `Forbidden`. Wait some seconds and repeat the commands until both work:
 
 ```bash
 kubectl uncordon cp1
@@ -396,7 +401,7 @@ systemctl daemon-reload
 systemctl restart kubelet
 ```
 
-Make the node schedulable again and check:
+The new kubelet also creates the API server Pod again, so `kubectl` fails for some seconds. Make the node schedulable again and check. Repeat the commands until they work:
 
 ```bash
 kubectl uncordon cp1

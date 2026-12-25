@@ -45,7 +45,7 @@ df -h
 free -m
 ```
 
-`systemctl status` hiển thị `active (running)`, `inactive (dead)` hoặc `activating (auto-restart)`. Trạng thái cuối nghĩa là service crash liên tục. `journalctl -u kubelet -e` mở phần cuối log của kubelet. `crictl info` in ra hai condition của runtime là `RuntimeReady` và `NetworkReady`.
+`systemctl status` hiển thị `active (running)`, `inactive (dead)` hoặc `activating (auto-restart)`. Trạng thái cuối nghĩa là service crash liên tục. `journalctl -u kubelet -e` mở phần cuối log của kubelet trong một pager. Nhấn `q` để thoát trước khi gõ lệnh tiếp theo. `crictl info` in ra hai condition của runtime là `RuntimeReady` và `NetworkReady`.
 
 ## Nguyên nhân và cách sửa
 
@@ -54,10 +54,10 @@ free -m
 | Kubelet bị stop hoặc disable | `systemctl status kubelet` hiển thị `inactive (dead)`. | `systemctl enable --now kubelet` |
 | Sai đường dẫn trong systemd drop-in | Status là `activating (auto-restart)`. Log báo file config không tồn tại. `status=203/EXEC` nghĩa là sai đường dẫn tới binary `kubelet`. | Sửa drop-in, rồi chạy `systemctl daemon-reload` và `systemctl restart kubelet`. |
 | Sai field trong `config.yaml` hoặc sai flag trong `kubeadm-flags.env` | Log báo không load được file config, hoặc `unknown flag`. | Sửa dòng bị sai, restart kubelet. |
-| Sai địa chỉ API server trong `/etc/kubernetes/kubelet.conf` | Kubelet vẫn chạy, log lặp lại `connection refused` hoặc timeout. | Sửa dòng `server:`, restart kubelet. |
+| Sai địa chỉ API server trong `/etc/kubernetes/kubelet.conf` | Kubelet vẫn chạy, log lặp lại `connection refused` hoặc timeout, xen giữa nhiều dòng `node "worker1" not found`. | Sửa dòng `server:`, restart kubelet. |
 | Client certificate của kubelet hết hạn | Log báo `x509: certificate has expired or is not yet valid`. | Xem bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates). |
 | Container runtime bị down | `systemctl status containerd` không active, và `crictl info` báo lỗi. | `systemctl enable --now containerd` |
-| Thiếu CNI plugin | `Ready` là `False` kèm `cni plugin not initialized`. `/etc/cni/net.d` trống. | Cài hoặc sửa CNI plugin và kiểm tra Pod của nó trên node này. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
+| Thiếu CNI plugin | `Ready` là `False` kèm `cni plugin not initialized`. `/etc/cni/net.d` trống. | Cài hoặc sửa CNI plugin và kiểm tra Pod của nó trên node này. Nếu bạn tự đặt lại các file, hãy chạy `systemctl restart containerd`. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
 | Swap đang bật, thường là sau khi reboot | Kubelet không start, và log nhắc tới swap. | `swapoff -a`, và xóa dòng swap trong `/etc/fstab`. |
 | Không có đường mạng tới API server | `curl -k https://<api-server>:6443/livez` chạy từ node không nhận được trả lời. | Sửa firewall hoặc route cho TCP port 6443. |
 
@@ -91,7 +91,7 @@ Một node bị pressure vẫn `Ready` nhưng bị mất Pod. Kubelet theo dõi 
 
 Khi một ngưỡng bị vượt, kubelet đặt condition tương ứng, và control plane thêm một taint `NoSchedule`, ví dụ `node.kubernetes.io/disk-pressure`. Với disk pressure, trước tiên kubelet xóa các container đã chết và các image không dùng. Nếu vẫn chưa đủ, hoặc nếu node thiếu memory, nó evict Pod, bắt đầu từ những Pod dùng nhiều hơn request của mình. Hard eviction không chờ grace period và không tôn trọng PodDisruptionBudget.
 
-Pod bị evict có phase `Failed` và status `Evicted`. Tìm các Pod đó và lý do chúng bị evict:
+Pod bị evict có phase `Failed` và status `Evicted`. Dùng `kubectl` để tìm các Pod đó và lý do chúng bị evict. Chạy hai lệnh cuối bằng quyền root trên node:
 
 ```bash
 kubectl get pods -A --field-selector=status.phase=Failed
@@ -145,7 +145,7 @@ kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
 
 ### Reset node
 
-Chạy lệnh này bằng quyền root trên `worker2`. Lệnh này xóa state mà kubeadm đã tạo, nhưng không xóa cấu hình CNI. Nếu lỗi nằm ở CNI plugin, bạn phải tự dọn `/etc/cni/net.d`:
+Chạy lệnh này bằng quyền root trên `worker2`. Lệnh này xóa state mà kubeadm đã tạo, nhưng không xóa cấu hình CNI. Nếu lỗi nằm ở CNI plugin, bạn phải tự xóa `/etc/cni/net.d` sau khi reset rồi restart containerd:
 
 ```bash
 kubeadm reset
@@ -164,6 +164,8 @@ Tạo lệnh join mới trên `cp1`, rồi chạy lệnh được in ra bằng q
 ```bash
 kubeadm token create --print-join-command
 ```
+
+Node object vừa được tạo mới, nên bạn cần gắn lại các label của mình, ví dụ role `worker`.
 
 </Steps>
 
@@ -184,7 +186,7 @@ sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/sy
 systemctl daemon-reload
 ```
 
-Từ `cp1`, tạo một bare Pod trên `worker2`:
+Node controller cần khoảng một phút thì `kubectl get nodes` mới hiển thị `worker1` là `NotReady`. Từ `cp1`, tạo một bare Pod trên `worker2`:
 
 ```bash
 kubectl run bare --image=nginx:1.29 --overrides='{"apiVersion":"v1","spec":{"nodeName":"worker2"}}'
@@ -210,6 +212,7 @@ Service đang `inactive (dead)` và `disabled`. Hãy start và enable nó, rồi
 
 ```bash
 systemctl enable --now kubelet
+sleep 5
 systemctl status kubelet
 journalctl -u kubelet -n 20 --no-pager
 ```

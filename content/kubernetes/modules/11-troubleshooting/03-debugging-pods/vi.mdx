@@ -9,6 +9,29 @@ Một Pod không hoạt động luôn để lại dấu vết: một status, m�
 
 Đi từ lệnh ít tốn công nhất tới lệnh tốn công nhất. Dừng lại khi bạn đã biết nguyên nhân.
 
+Các ví dụ trong bài dùng một Pod `web` có một container tên `app`. Hãy tạo Pod này để tự chạy các lệnh. Lệnh cuối dừng process chính, nên container restart và có một lần chạy trước đó:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+  - name: app
+    image: nginx:1.27
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+kubectl exec web -- sh -c 'kill 1'
+```
+
+Bây giờ hãy đi qua năm bước:
+
 ```bash
 # 1. Trạng thái là gì? Xem STATUS, READY và RESTARTS
 kubectl get pod web -o wide
@@ -24,7 +47,7 @@ kubectl logs web --previous
 kubectl exec -it web -- sh
 
 # 5. Image không có shell, hoặc container cứ crash liên tục?
-kubectl debug -it web --image=busybox:1.36 --target=web
+kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
 Status ở bước 1 cho biết bước nào trong các bước sau sẽ có ích:
@@ -112,7 +135,7 @@ Code 126 và 127 do shell bên trong container trả về. Khi chính entrypoint
 ```bash
 # Một command
 kubectl exec web -- env
-kubectl exec web -c app -- cat /etc/app/config.yaml
+kubectl exec web -c app -- cat /etc/nginx/nginx.conf
 
 # Một shell tương tác
 kubectl exec -it web -c app -- sh
@@ -133,7 +156,7 @@ kubectl debug -it web --image=busybox:1.36 --target=app
 ```
 
 - `--image` là image của debug container.
-- Debug container dùng chung network với Pod, nên `wget -qO- http://localhost:8080` tới được ứng dụng.
+- Debug container dùng chung network với Pod, nên `wget -qO- http://localhost:80` tới được ứng dụng.
 - `--target=app` đặt debug container vào process namespace của container `app`. Khi đó `ps` hiển thị các process của ứng dụng. Container runtime phải hỗ trợ tùy chọn này.
 
 Ephemeral container không bao giờ được restart, và bạn không thể sửa hay xóa nó. Nó tồn tại cho tới khi Pod bị xóa. Nó không có port, không có probe và không có resource requests. Static Pod không hỗ trợ ephemeral container. Muốn thêm ephemeral container, bạn cần quyền trên subresource `pods/ephemeralcontainers`. Quyền này không nằm trong các role mặc định `edit` và `admin`.
@@ -152,7 +175,7 @@ Ephemeral container không bao giờ được restart, và bạn không thể s�
 kubectl debug -it web --image=busybox:1.36 --target=app --profile=restricted
 ```
 
-Profile `restricted` đặt `runAsNonRoot: true`. Image `busybox` mặc định chạy bằng root, nên lệnh này chỉ có tác dụng khi Pod đặt `runAsUser` trong `securityContext`. Nếu không, debug container không start được. Hãy dùng một image có user không phải root, hoặc đặt `runAsUser` bằng `--custom`. Flag này nhận một file chứa một phần container spec (JSON hoặc YAML) để điều chỉnh profile. Bài [Admission Control](/learn/kubernetes/security/admission-control) giải thích các Pod Security Standard.
+Profile `restricted` đặt `runAsNonRoot: true`. Image `busybox` mặc định chạy bằng root, nên lệnh này chỉ có tác dụng khi Pod đặt `runAsUser` trong `securityContext`. Nếu không, debug container không start được và `kubectl` cứ chờ cho tới khi bạn nhấn Ctrl+C. Hãy dùng một image có user không phải root, hoặc đặt `runAsUser` bằng `--custom`. Flag này nhận một file chứa một phần container spec (JSON hoặc YAML) để điều chỉnh profile. Bài [Admission Control](/learn/kubernetes/security/admission-control) giải thích các Pod Security Standard.
 
 ### Debug một bản sao của Pod
 
@@ -163,16 +186,16 @@ Khi container crash ngay lúc start, không có gì để attach vào. Hãy tạ
 kubectl debug web -it --image=busybox:1.36 --copy-to=web-debug --share-processes
 
 # Bản sao trong đó container app start một shell thay cho command bình thường
-kubectl debug web -it --copy-to=web-debug --container=app -- sh
+kubectl debug web -it --copy-to=web-shell --container=app -- sh
 
 # Bản sao trong đó container app chạy một image khác
-kubectl debug web --copy-to=web-debug --set-image=app=nginx:1.27-alpine
+kubectl debug web --copy-to=web-image --set-image=app=nginx:1.27-alpine
 ```
 
-Pod gốc không bị động tới. Mặc định bản sao không giữ label và probe của Pod gốc, nên không Service nào gửi traffic tới nó và không probe nào restart nó. Các flag như `--keep-labels` và `--keep-liveness` thay đổi hành vi này. Xóa bản sao khi bạn xong việc:
+Pod gốc không bị động tới. Mặc định bản sao không giữ label và probe của Pod gốc, nên không Service nào gửi traffic tới nó và không probe nào restart nó. Các flag như `--keep-labels` và `--keep-liveness` thay đổi hành vi này. Xóa các bản sao khi bạn xong việc:
 
 ```bash
-kubectl delete pod web-debug
+kubectl delete pod web-debug web-shell web-image
 ```
 
 ### Debug một node
@@ -217,6 +240,12 @@ Khi một Deployment không tạo ra Pod nào, sẽ không có Pod để describ
 
 ```bash
 kubectl describe pods -l app=web --show-events=true
+```
+
+Xóa Pod của phần ví dụ:
+
+```bash
+kubectl delete pod web
 ```
 
 <Callout type="exam">
@@ -296,7 +325,7 @@ Task: cả ba Pod trong namespace `debug-lab` phải ở trạng thái `Running`
 
 <Solution>
 
-Bắt đầu bằng cái nhìn tổng quan. Output có dạng như sau:
+Chờ khoảng một phút sau khi tạo các Pod, rồi bắt đầu bằng cái nhìn tổng quan. Output có dạng như sau:
 
 ```bash
 kubectl get pods -n debug-lab
@@ -337,6 +366,7 @@ Pod yêu cầu key `APP_MOD`, nhưng ConfigMap lại có `APP_MODE`. Field `env`
 kubectl get pod broken-config -n debug-lab -o yaml \
   | sed 's/key: APP_MOD$/key: APP_MODE/' \
   | kubectl replace --force -f -
+kubectl wait --for=condition=Ready pod/broken-config -n debug-lab --timeout=60s
 kubectl logs broken-config -n debug-lab
 ```
 

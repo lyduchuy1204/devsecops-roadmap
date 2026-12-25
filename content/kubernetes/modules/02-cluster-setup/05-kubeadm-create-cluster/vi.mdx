@@ -141,7 +141,7 @@ kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1
 watch kubectl get tigerastatus
 ```
 
-File `custom-resources.yaml` tạo một IP pool với `cidr: 192.168.0.0/16`. Giá trị này phải khớp với `podSubnet` (hoặc `--pod-network-cidr`). Nếu bạn chọn dải Pod khác, hãy tải file về, sửa `cidr` rồi tạo từ bản sao của bạn. Sau vài phút, mọi dòng của `tigerastatus` hiện `True` ở cột `AVAILABLE`, và `cp1` chuyển sang `Ready`.
+File `custom-resources.yaml` tạo một IP pool với `cidr: 192.168.0.0/16`. Giá trị này phải khớp với `podSubnet` (hoặc `--pod-network-cidr`). Nếu bạn chọn dải Pod khác, hãy tải file về, sửa `cidr` rồi tạo từ bản sao của bạn. Sau vài phút, mọi dòng của `tigerastatus` hiện `True` ở cột `AVAILABLE`, và `cp1` chuyển sang `Ready`. Trước đó, một số dòng có thể báo lỗi về một webhook từ chối kết nối. Lỗi này tự hết khi mọi Pod Calico đã chạy. Dừng `watch` bằng Ctrl+C.
 
 <Callout type="warning" title="Kiểm tra các version đã được test">
 Calico v3.33 ghi Kubernetes 1.35, 1.36 và 1.37 là các version đã được test. Trước khi dựng cluster v1.38 cho công việc thật, hãy xem [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) để tìm bản Calico mới hơn. Pod CIDR cũng không được chồng lên mạng của node hay dải Service.
@@ -166,6 +166,8 @@ sudo kubeadm token list
 ```
 
 ### Kiểm tra và gắn label cho các node
+
+Worker mới ở trạng thái `NotReady` cho tới khi Pod Calico của nó chạy. Việc này mất khoảng một phút. Hãy lặp lại các lệnh sau cho tới khi mọi node đều `Ready`:
 
 ```bash
 kubectl get nodes -o wide
@@ -224,9 +226,11 @@ sudo kubeadm reset
 kubectl delete node worker2
 ```
 
-Chạy lệnh đầu và lệnh cuối trên máy dùng được kubectl, còn `kubeadm reset` chạy trên `worker2`. Trên control plane node, `kubeadm reset` còn gỡ etcd member cục bộ. Lệnh này không dọn hết mọi thứ:
+Chạy lệnh đầu và lệnh cuối trên máy dùng được kubectl, còn `kubeadm reset` chạy trên `worker2`. Trên control plane node, `kubeadm reset` còn gỡ etcd member cục bộ. Ở đó lệnh có thể in ra các lỗi `StopPodSandbox` và cảnh báo `Failed to remove containers`, vì Calico không còn kết nối được tới API server. Quá trình reset vẫn tiếp tục, và bạn có thể chạy lại `kubeadm init` hoặc `kubeadm join` trên máy đó.
 
-- Nó không xóa `/etc/cni/net.d`. Hãy xóa bằng `sudo rm -rf /etc/cni/net.d` trước khi máy join vào cluster dùng plugin khác.
+Lệnh này không dọn hết mọi thứ:
+
+- Nó không xóa `/etc/cni/net.d`. Trước khi máy join vào cluster dùng plugin khác, hãy chạy `sudo rm -rf /etc/cni/net.d` rồi `sudo systemctl restart containerd`. containerd theo dõi thư mục này và dừng khi bạn xóa nó. Nếu không restart, `kubeadm join` có thể lỗi vì không tìm thấy container runtime.
 - Nó không gỡ các rule iptables, nftables hay IPVS do kube-proxy tạo.
 - Nó không xóa `$HOME/.kube/config`. Hãy xóa file này, vì credential admin vẫn có hiệu lực chừng nào cluster còn tồn tại.
 
@@ -237,6 +241,8 @@ Trong kỳ thi CKA, bạn có thể phải join một node hoặc sửa lỗi kh
 ## Thực hành
 
 <Lab title="Dựng cluster 3 node và sửa node NotReady">
+
+Nếu bạn đã dựng cluster trong bài này, hãy dọn các máy trước. Trên cả ba máy, chạy `sudo kubeadm reset`, xóa `/etc/cni/net.d` và restart containerd. Trên `cp1`, xóa thêm `$HOME/.kube/config`.
 
 1. Trên `cp1`, tạo cluster với `kubernetes-version` là `v1.38.0`, control plane endpoint là `k8s-api:6443` và Pod network là `192.168.0.0/16`. Chưa cài network plugin.
 2. Join `worker1` và `worker2`.
@@ -258,17 +264,17 @@ kubectl get pods -n kube-system -l k8s-app=kube-dns
 Condition `Ready` có giá trị `False`. Message của nó cho biết network của container runtime chưa sẵn sàng vì CNI plugin chưa được khởi tạo. Các Pod CoreDNS đang `Pending`. Trên worker, thư mục `/etc/cni/net.d` trống:
 
 ```bash
-ls /etc/cni/net.d
+sudo ls /etc/cni/net.d
 ```
 
-Cài network plugin và chờ:
+Cài network plugin và chờ tới khi các node và mọi phần của Calico sẵn sàng:
 
 ```bash
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml
 kubectl wait --for=condition=Ready node --all --timeout=10m
-kubectl get tigerastatus
+kubectl wait --for=condition=Available tigerastatus --all --timeout=10m
 ```
 
 Gắn label cho worker và kiểm tra CoreDNS:

@@ -103,6 +103,8 @@ eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
 
 ## Gateway
 
+Các manifest và lệnh từ đây đến bài lab là ví dụ. Chúng dùng các namespace `infra`, `shop` và `payments` với những Service và Secret mà bạn chưa có. Trong bài lab ở cuối bài, bạn sẽ dựng một hệ thống hoàn chỉnh rồi kiểm thử nó.
+
 Một Gateway có một hoặc nhiều listener. Mỗi listener có tên, port, protocol, và có thể có thêm host name cùng thiết lập TLS:
 
 ```yaml title="gateway.yaml"
@@ -353,7 +355,7 @@ Gateway API không có kind Ingress, vì vậy bạn chuyển đổi mỗi Ingre
 | `defaultBackend` | Một rule không có `matches` (prefix `/`) |
 | Annotation của controller cho redirect, rewrite, header match, canary | Filter, header match và `weight` trong HTTPRoute |
 
-Tool [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) của Kubernetes SIG Network đọc Ingress object từ cluster hoặc từ file rồi in ra các object Gateway API. Nó còn chuyển đổi annotation của một số provider. Hãy kiểm thử mọi kết quả trước khi dùng:
+Tool [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) của Kubernetes SIG Network đọc Ingress object từ cluster hoặc từ file rồi in ra các object Gateway API. Nó còn chuyển đổi annotation của một số provider. Hãy cài tool từ [trang releases](https://github.com/kubernetes-sigs/ingress2gateway/releases) trước, và kiểm thử mọi kết quả trước khi dùng:
 
 ```bash
 ingress2gateway print --providers=ingress-nginx
@@ -374,6 +376,7 @@ for v in v1 v2; do
     -- /agnhost serve-hostname --http=true --port=8080
   kubectl expose deployment web-$v -n shop --port=80 --target-port=8080
 done
+kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
 kubectl apply -f - <<'EOF'
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -442,14 +445,31 @@ Accepted=True Accepted
 ResolvedRefs=True ResolvedRefs
 ```
 
-Gửi 100 request rồi đếm câu trả lời. Nếu Gateway không có external address, hãy dùng `kubectl port-forward` tới Service mà implementation tạo cho Gateway, theo hướng dẫn trong tài liệu của implementation đó:
+Nếu lệnh thứ hai không in ra gì, controller chưa ghi status. Hãy chạy lại lệnh đó.
+
+Chờ tới khi Gateway có address, sau đó gửi 100 request rồi đếm câu trả lời:
 
 ```bash
+kubectl wait -n infra --for=condition=Programmed gateway/web-gw --timeout=120s
 GW=$(kubectl get gateway web-gw -n infra -o jsonpath='{.status.addresses[0].value}')
 for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
 ```
 
-Khoảng 80 câu trả lời đến từ các Pod `web-v1` và khoảng 20 câu từ các Pod `web-v2`.
+Khoảng 80 câu trả lời đến từ các Pod `web-v1` và khoảng 20 câu từ các Pod `web-v2`. Nếu output chỉ có số `100` mà không có tên nào thì chưa có gì trả lời. Load balancer mới tạo có thể cần thêm vài giây, vì vậy hãy chạy lại lệnh cuối.
+
+Trên cluster không có load balancer implementation nào, Gateway không nhận được address. Lệnh wait kết thúc vì timeout, và condition `Programmed` có reason `AddressNotAssigned`. Khi đó hãy forward một port local tới Service mà implementation đã tạo cho Gateway. Với Envoy Gateway, chạy lệnh sau trong terminal thứ hai:
+
+```bash
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Sau đó gửi request tới port local:
+
+```bash
+GW=127.0.0.1:8888
+for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
+```
 
 Dọn dẹp bằng `kubectl delete namespace shop infra`.
 

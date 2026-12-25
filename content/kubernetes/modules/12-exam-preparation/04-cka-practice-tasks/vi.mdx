@@ -214,7 +214,7 @@ Kiểm tra:
 kubectl get nodes
 ```
 
-`cp1` phải hiện `Ready` và version v1.38. Các worker vẫn hiện v1.37, và version skew policy cho phép mức chênh lệch này. Với node join vào làm control plane node bổ sung, trước hết hãy upload certificate bằng `kubeadm init phase upload-certs --upload-certs`, rồi truyền key in ra cho `kubeadm token create --print-join-command --certificate-key`. Certificate đã upload sẽ bị xóa sau hai giờ. Quy trình đầy đủ nằm trong bài [Upgrade cluster dựng bằng kubeadm](/learn/kubernetes/cluster-setup/cluster-upgrade) và [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+`cp1` phải hiện `Ready` và version v1.38. Nếu nó hiện `Ready,SchedulingDisabled`, API server chưa chạy lại vào lúc bạn chạy `kubectl uncordon`. Hãy chạy lại lệnh đó. Các worker vẫn hiện v1.37, và version skew policy cho phép mức chênh lệch này. Với node join vào làm control plane node bổ sung, trước hết hãy upload certificate bằng `kubeadm init phase upload-certs --upload-certs`, rồi truyền key in ra cho `kubeadm token create --print-join-command --certificate-key`. Certificate đã upload sẽ bị xóa sau hai giờ. Quy trình đầy đủ nằm trong bài [Upgrade cluster dựng bằng kubeadm](/learn/kubernetes/cluster-setup/cluster-upgrade) và [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
 
 </Solution>
 
@@ -257,8 +257,11 @@ Dừng API server trước khi restore, đúng như tài liệu Kubernetes khuy�
 ```bash
 mv /etc/kubernetes/manifests/kube-{apiserver,controller-manager,scheduler}.yaml /root/
 crictl ps --name kube-apiserver
-etcdutl snapshot restore /opt/backup/etcd-golden.db --data-dir /var/lib/etcd-restore
+etcdutl snapshot restore /opt/backup/etcd-golden.db --data-dir /var/lib/etcd-restore \
+  --bump-revision 1000000000 --mark-compacted
 ```
+
+Hai flag cuối làm cho mọi kubelet, controller và thành phần network nạp lại state vừa restore. Thiếu chúng, một node có thể giữ dữ liệu cũ, và Pod mới kẹt ở `ContainerCreating`.
 
 Sửa `/etc/kubernetes/manifests/etcd.yaml`. Chỉ đổi `hostPath` của volume tên `etcd-data`. Đường dẫn bên trong container vẫn là `/var/lib/etcd`:
 
@@ -526,7 +529,7 @@ kubectl -n default run t-other --rm -it --restart=Never --image=busybox:1.36 --l
   -- wget -qO- -T 2 http://ledger.payments:8080
 ```
 
-Lần thử đầu in ra response của ledger. Lần thử thứ hai và thứ ba kết thúc bằng timeout. Xem bài [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
+Lần thử đầu in ra response của ledger. Lần thử thứ hai và thứ ba kết thúc bằng timeout. Khi container kết thúc trước lúc `kubectl` kịp attach, `kubectl` in một warning rồi hiển thị log của Pod. Kết quả vẫn như nhau. Xem bài [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
 
 </Solution>
 
@@ -704,6 +707,7 @@ spec:
 
 ```bash
 kubectl apply -f storage.yaml
+kubectl -n shop wait --for=condition=Ready pod/data-writer --timeout=60s
 kubectl -n shop get pvc data-pvc
 kubectl -n shop get pod data-writer -o wide
 ssh worker1 cat /srv/data/out.txt
@@ -733,7 +737,7 @@ systemctl start kubelet
 journalctl -u kubelet -n 50 --no-pager
 ```
 
-Trong tình huống này, `systemctl status` cho thấy kubelet đã bị stop và disable. Sau khi start, kubelet lỗi ngay, và journal báo rằng nó không load được file config tại `/var/lib/kubelet/config.yml`. File thật là `/var/lib/kubelet/config.yaml`. Hãy tìm xem đường dẫn sai đến từ đâu:
+Trong tình huống này, `systemctl status` cho thấy kubelet đã bị stop và disable. Sau khi start, kubelet lỗi ngay, và journal báo rằng nó không load được file config tại `/var/lib/kubelet/config.yml`. Nếu các dòng cuối chưa có lỗi này, hãy chờ vài giây rồi chạy lại `journalctl`. File thật là `/var/lib/kubelet/config.yaml`. Hãy tìm xem đường dẫn sai đến từ đâu:
 
 ```bash
 systemctl cat kubelet
@@ -773,7 +777,7 @@ systemctl disable --now kubelet
 
 <Lab title="Task 10: Sửa kube-apiserver">
 
-Host: `cp1`. Sau một lần thay đổi control plane, mọi lệnh `kubectl` đều lỗi với thông báo kết nối tới `192.168.56.10:6443` bị từ chối. Hãy sửa cluster.
+Host: `cp1`. Sau một lần thay đổi control plane, mọi lệnh `kubectl` đều lỗi, phần lớn với thông báo kết nối tới `192.168.56.10:6443` bị từ chối. Hãy sửa cluster.
 
 <Solution>
 
@@ -841,7 +845,7 @@ kubectl -n kube-system get pods -l k8s-app=kube-dns
 kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20
 ```
 
-Các Pod CoreDNS vẫn chạy, nhưng lookup trả về `NXDOMAIN`, kể cả với Service `kubernetes`. Điều đó chỉ ra lỗi nằm ở cấu hình CoreDNS:
+Các Pod CoreDNS vẫn chạy, nhưng lookup thất bại, kể cả với Service `kubernetes`. Bạn thấy `NXDOMAIN` hoặc timeout, tùy upstream DNS server. Điều đó chỉ ra lỗi nằm ở cấu hình CoreDNS:
 
 ```bash
 kubectl -n kube-system get configmap coredns -o yaml
@@ -877,7 +881,7 @@ Xem bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns
 Làm hỏng để luyện tập. Chạy đoạn sau từ base host:
 
 ```bash
-kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl apply -f -
+kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl replace -f -
 kubectl -n kube-system rollout restart deployment coredns
 kubectl -n shop patch service api -p '{"spec":{"selector":{"app":"apl"}}}'
 ```
@@ -938,6 +942,23 @@ Nếu container đã restart và task hỏi về lần chạy bị crash, hãy t
 <Callout type="exam">
 Hãy lấy điểm dễ trước. Nếu sau khoảng 8 phút một task vẫn không tiến triển, hãy ghi lại số thứ tự, chuyển sang task tiếp theo và quay lại vào cuối giờ. Nếu task có nhiều phần, hãy hoàn thành những phần bạn làm được.
 </Callout>
+
+## Đưa lab về trạng thái ban đầu
+
+Chạy các lệnh này trên base host trước khi bạn làm lại các task. Sau đó tạo lại trạng thái ban đầu:
+
+```bash
+kubectl delete namespace ops shop ml payments infra --ignore-not-found
+kubectl delete deployment golden-check -n default --ignore-not-found
+kubectl delete pv data-pv --ignore-not-found
+kubectl delete storageclass local-slow --ignore-not-found
+kubectl taint node worker2 dedicated=gpu:NoSchedule-
+kubectl label node worker2 accelerator-
+helm uninstall metrics-server -n kube-system
+ssh -t worker1 sudo rm -f /etc/kubernetes/manifests/node-probe.yaml /srv/data/out.txt
+```
+
+Task 2 cần một cluster v1.37 mới. Với Task 3, hãy chọn một data directory khác, vì `etcdutl` không restore vào thư mục đã có dữ liệu.
 
 ## Tóm tắt
 

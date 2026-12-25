@@ -103,6 +103,8 @@ eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
 
 ## Gateway
 
+The manifests and commands from here to the lab are examples. They use the namespaces `infra`, `shop`, and `payments` with Services and a Secret that you do not have yet. In the lab at the end, you build a complete setup and test it.
+
 A Gateway has one or more listeners. Each listener has a name, a port, a protocol, and optionally a host name and TLS settings:
 
 ```yaml title="gateway.yaml"
@@ -353,7 +355,7 @@ Gateway API has no Ingress kind, so you convert each Ingress once:
 | `defaultBackend` | A rule with no `matches` (prefix `/`) |
 | Controller annotations for redirect, rewrite, header match, canary | Filters, header matches, and `weight` in the HTTPRoute |
 
-The [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) tool from Kubernetes SIG Network reads Ingress objects from the cluster or from files and prints Gateway API objects. It also translates annotations of some providers. Test every result before you use it:
+The [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) tool from Kubernetes SIG Network reads Ingress objects from the cluster or from files and prints Gateway API objects. It also translates annotations of some providers. Install it from its [releases page](https://github.com/kubernetes-sigs/ingress2gateway/releases) first, and test every result before you use it:
 
 ```bash
 ingress2gateway print --providers=ingress-nginx
@@ -374,6 +376,7 @@ for v in v1 v2; do
     -- /agnhost serve-hostname --http=true --port=8080
   kubectl expose deployment web-$v -n shop --port=80 --target-port=8080
 done
+kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
 kubectl apply -f - <<'EOF'
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -442,14 +445,31 @@ Accepted=True Accepted
 ResolvedRefs=True ResolvedRefs
 ```
 
-Send 100 requests and count the answers. If the Gateway has no external address, use `kubectl port-forward` to the Service that your implementation created for the Gateway, as its documentation shows:
+If the second command prints nothing, the controller has not written the status yet. Run it again.
+
+Wait until the Gateway has an address, then send 100 requests and count the answers:
 
 ```bash
+kubectl wait -n infra --for=condition=Programmed gateway/web-gw --timeout=120s
 GW=$(kubectl get gateway web-gw -n infra -o jsonpath='{.status.addresses[0].value}')
 for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
 ```
 
-About 80 answers come from `web-v1` Pods and about 20 from `web-v2` Pods.
+About 80 answers come from `web-v1` Pods and about 20 from `web-v2` Pods. If the output is only the number `100` without a name, nothing answered. A new load balancer can need some more seconds, so run the last command again.
+
+On a cluster with no load balancer implementation, the Gateway gets no address. The wait ends with a timeout, and the condition `Programmed` has the reason `AddressNotAssigned`. Then forward a local port to the Service that your implementation created for the Gateway. For Envoy Gateway, run this in a second terminal:
+
+```bash
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Then send the requests to the local port:
+
+```bash
+GW=127.0.0.1:8888
+for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
+```
 
 Clean up with `kubectl delete namespace shop infra`.
 

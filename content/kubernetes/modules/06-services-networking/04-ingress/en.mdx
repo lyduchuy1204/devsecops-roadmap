@@ -51,13 +51,14 @@ helm install traefik traefik/traefik --namespace traefik --create-namespace
 Check the controller Pod, its Service, and the IngressClass that the chart created:
 
 ```bash
+kubectl rollout status deployment traefik -n traefik
 kubectl get pods,svc -n traefik
 kubectl get ingressclass
 ```
 
 ```text
-NAME      CONTROLLER                      PARAMETERS   AGE
-traefik   traefik.io/ingress-controller   <none>       1m
+NAME                CONTROLLER                      PARAMETERS   AGE
+traefik (default)   traefik.io/ingress-controller   <none>       1m
 ```
 
 The chart creates a Service `traefik` of type LoadBalancer with ports 80 and 443. On a cluster with no load balancer implementation, its external IP stays `<pending>`. You can then reach the controller with `kubectl port-forward` or through a NodePort. On [kind](/learn/kubernetes/cluster-setup/kind), the `cloud-provider-kind` tool provides load balancer IPs and, from v0.9.0, its own Ingress support.
@@ -77,6 +78,7 @@ spec:
   controller: traefik.io/ingress-controller
 ```
 
+- The Traefik chart already created this class and marked it as the default, so you do not apply this file.
 - IngressClass is a cluster-scoped resource. `spec.controller` is the name of the controller that handles this class.
 - The annotation `ingressclass.kubernetes.io/is-default-class: "true"` marks the default class. A new Ingress without `ingressClassName` gets this class.
 - If two classes are marked as default, a new Ingress without `ingressClassName` gets the class that was created last. The documentation still says that the API server rejects such an Ingress, so do not depend on either behavior. Keep only one default class.
@@ -85,6 +87,8 @@ spec:
 The annotation `kubernetes.io/ingress.class` on an Ingress is the old way to select a controller. It is deprecated. Use `ingressClassName`.
 
 ## Ingress rules
+
+The manifests and commands from here to the lab are examples. They use the namespace `demo` with Services and certificate files that you do not have yet. In the lab at the end, you build a complete setup and test it.
 
 <Figure
   src="/images/kubernetes/official/ingress-fan-out.svg"
@@ -291,6 +295,7 @@ for app in web api docs; do
     -- /agnhost serve-hostname --http=true --port=8080
   kubectl expose deployment $app -n shop --port=80 --target-port=8080
 done
+kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
 ```
 
 Task:
@@ -376,16 +381,16 @@ kubectl get ingress shop -n shop
 kubectl describe ingress shop -n shop
 ```
 
-If the Ingress has an address, send requests to it. `--resolve` makes `curl` use that IP address for the host name, and `-k` accepts the self-signed certificate:
+If the Ingress has an address, send requests to it. `--resolve` makes `curl` use that IP address for the host name, `-k` accepts the self-signed certificate, and `-w '\n'` adds a line break after each answer:
 
 ```bash
 IP=$(kubectl get ingress shop -n shop -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-curl -k --resolve shop.example.com:443:$IP https://shop.example.com/
-curl -k --resolve shop.example.com:443:$IP https://shop.example.com/api/orders
-curl --resolve docs.example.com:80:$IP http://docs.example.com/
+curl -k -w '\n' --resolve shop.example.com:443:$IP https://shop.example.com/
+curl -k -w '\n' --resolve shop.example.com:443:$IP https://shop.example.com/api/orders
+curl -w '\n' --resolve docs.example.com:80:$IP http://docs.example.com/
 ```
 
-The three answers are Pod names that start with `web-`, `api-`, and `docs-`.
+The three answers are Pod names that start with `web-`, `api-`, and `docs-`. If you see `404 page not found`, the controller has not loaded the new Ingress yet. Wait a few seconds and try again.
 
 If the address is empty because the cluster has no load balancer, forward local ports to the Service of the controller in a second terminal:
 
@@ -396,8 +401,8 @@ kubectl port-forward -n traefik service/traefik 8080:80 8443:443
 Then test through the local ports:
 
 ```bash
-curl -k --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/api/orders
-curl --resolve docs.example.com:8080:127.0.0.1 http://docs.example.com:8080/
+curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/api/orders
+curl -w '\n' --resolve docs.example.com:8080:127.0.0.1 http://docs.example.com:8080/
 ```
 
 Clean up with `kubectl delete namespace shop`, and delete the local files `tls.key` and `tls.crt`.

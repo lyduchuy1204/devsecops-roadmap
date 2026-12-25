@@ -108,14 +108,22 @@ Tạo cho green một Service riêng để kiểm tra. `kubectl expose` chép se
 
 ```bash
 kubectl expose deployment web-green --name=web-green-test --port=80
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
+kubectl get endpointslices -l kubernetes.io/service-name=web-green-test
+```
+
+Sau đó gửi một request từ một Pod tạm. Option `-T 5` dừng `wget` sau 5 giây không có phản hồi:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -T 5 -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
 ```
 
 ```text
 nginx/1.30
 ```
 
-Lệnh này đọc header `Server` của response, trong đó có phiên bản nginx.
+Lệnh này đọc header `Server` của response, trong đó có phiên bản nginx. Nếu lệnh không in phiên bản nào, `kube-proxy` trên node chưa biết Service mới. Hãy chạy lại lệnh.
+
+`kubectl run -it` còn in ra các thông báo về phiên terminal: phiên này được ghi vào log của container, và bạn có thể nhấn Enter để thấy prompt. Khi container kết thúc rất nhanh, bạn thấy `couldn't attach to pod/tmp`, và kubectl in output lấy từ log. Ở đây bạn có thể bỏ qua các thông báo này.
 
 ### Chuyển Service
 
@@ -146,9 +154,10 @@ Dòng `Selector` hiện `app=web,version=green`, và các địa chỉ endpoint 
 kubectl patch service web -p '{"spec":{"selector":{"version":"blue"}}}'
 ```
 
-Khi green đã chạy ổn một thời gian, xóa blue và Service dùng để kiểm tra:
+Nếu không có vấn đề gì, hãy giữ green. Trỏ Service về green lần nữa, và khi green đã chạy ổn một thời gian, xóa blue cùng Service dùng để kiểm tra:
 
 ```bash
+kubectl patch service web -p '{"spec":{"selector":{"version":"green"}}}'
 kubectl delete deployment web-blue
 kubectl delete service web-green-test
 ```
@@ -239,6 +248,8 @@ spec:
 ```bash
 kubectl apply -f shop-stable.yaml
 kubectl apply -f shop-canary.yaml
+kubectl rollout status deployment/shop-stable
+kubectl rollout status deployment/shop-canary
 kubectl get pods -l app=shop -L track
 ```
 
@@ -247,7 +258,7 @@ Mỗi Deployment phải có label `track` trong selector của chính nó. Nếu
 Gửi 20 request và đếm số lần mỗi phiên bản trả lời:
 
 ```bash
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
 ```
 
 Output tương tự như sau. Các con số thay đổi giữa các lần chạy, vì Pod cho mỗi kết nối mới thường được chọn ngẫu nhiên:
@@ -257,22 +268,23 @@ Output tương tự như sau. Các con số thay đổi giữa các lần chạy
       5 nginx/1.30
 ```
 
-Từ đây bạn có ba hướng đi:
+Từ đây bạn có ba hướng đi. Tăng traffic cho canary, ở đây là 2 trên 4 Pod = 50%:
 
 ```bash
-# Tăng traffic cho canary: 2 trên 4 Pod = 50%
 kubectl scale deployment shop-canary --replicas=2
 kubectl scale deployment shop-stable --replicas=2
+```
 
-# Promote: cập nhật stable lên phiên bản mới, rồi xóa canary
+Promote phiên bản mới: cập nhật stable, rồi xóa canary:
+
+```bash
 kubectl set image deployment/shop-stable nginx=nginx:1.30
 kubectl scale deployment shop-stable --replicas=3
 kubectl rollout status deployment/shop-stable
 kubectl delete deployment shop-canary
-
-# Hủy: xóa canary, stable nhận lại toàn bộ traffic
-kubectl delete deployment shop-canary
 ```
+
+Hoặc hủy: không promote, và xóa canary bằng `kubectl delete deployment shop-canary`. Stable nhận lại toàn bộ traffic.
 
 Trong lúc canary chạy, hãy theo dõi nó: `kubectl logs -l app=shop,track=canary --prefix`, số lần restart của các Pod canary và tỷ lệ lỗi trong hệ thống monitoring của bạn.
 
@@ -416,10 +428,10 @@ Kiểm tra traffic và các Pod đứng sau Service:
 
 ```bash
 kubectl get pods -n demo -l app=shop -L track
-kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
 ```
 
-Bạn thấy 4 Pod có `track=stable` và 1 Pod có `track=canary`. Khoảng 4 trên 20 request được `nginx/1.30` trả lời.
+Bạn thấy 4 Pod có `track=stable` và 1 Pod có `track=canary`. Có thể còn một Pod stable thứ năm đang dừng. Khoảng 4 trên 20 request được `nginx/1.30` trả lời.
 
 Dọn dẹp. Hai lệnh cuối xóa các ví dụ của bài này trong namespace `default`. Các bài sau dùng lại tên `web`:
 

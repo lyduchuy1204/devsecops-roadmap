@@ -124,9 +124,11 @@ The keys of `spec.hard` belong to three groups:
 | Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | The sum of the storage requests of all claims, the number of claims, and the same for one StorageClass |
 | Object count | `count/<resource>.<group>`, for example `count/deployments.apps`, `count/jobs.batch`, `count/secrets` | The number of objects of that kind. Short forms exist for some kinds: `pods`, `services`, `configmaps`, `secrets`, `services.nodeports`, `services.loadbalancers` |
 
-`kubectl create quota` creates a ResourceQuota without a manifest:
+`kubectl create quota` creates a ResourceQuota without a manifest. The first two commands create a Deployment, so that there is something to count. Its Pods get the defaults of the LimitRange:
 
 ```bash
+kubectl create deployment web -n team-a --image=nginx:1.28 --replicas=2
+kubectl rollout status deployment web -n team-a
 kubectl create quota team-quota -n team-a --hard=requests.cpu=2,requests.memory=2Gi,limits.cpu=4,limits.memory=4Gi,pods=10
 kubectl describe quota team-quota -n team-a
 ```
@@ -165,15 +167,16 @@ kubectl create quota best-effort -n team-a --hard=pods=5 --scopes=BestEffort
 
 ### Quota and Deployments
 
-A Deployment does not create Pods itself. Its ReplicaSet does. When the quota is full, `kubectl apply` and `kubectl scale` still succeed, because the Deployment object is valid. The ReplicaSet then fails to create Pods and tries again later. You see fewer Pods than replicas and no Pod with an error.
+A Deployment does not create Pods itself. Its ReplicaSet does. When the quota is full, `kubectl apply` and `kubectl scale` still succeed, because the Deployment object is valid. The ReplicaSet then fails to create Pods and tries again later. You see fewer Pods than replicas and no Pod with an error. Scale the Deployment `web` above the quota:
 
 ```bash
+kubectl scale deployment web -n team-a --replicas=12
 kubectl get deployment web -n team-a
 kubectl describe replicaset -n team-a -l app=web --show-events=true
 ```
 
 ```text
-Warning  FailedCreate  8s  replicaset-controller  Error creating: pods "web-5c8d6fb9d7-k2n8x" is forbidden: exceeded quota: team-quota, requested: requests.cpu=500m, used: requests.cpu=2, limited: requests.cpu=2
+Warning  FailedCreate  8s  replicaset-controller  Error creating: pods "web-5c8d6fb9d7-k2n8x" is forbidden: exceeded quota: team-quota, requested: limits.cpu=500m, used: limits.cpu=4, limited: limits.cpu=4
 ```
 
 `kubectl describe deployment` shows the condition `ReplicaFailure` with reason `FailedCreate`. A rolling update needs room too: the extra Pods from `maxSurge` count against the quota.
@@ -253,10 +256,15 @@ requests.memory  384Mi  1Gi
 
 Without the LimitRange, the Pods would be rejected with `must specify`, because the quota tracks CPU and memory.
 
-Scale the Deployment and look at the result:
+Scale the Deployment:
 
 ```bash
 kubectl scale deployment web -n team-b --replicas=8
+```
+
+Wait a few seconds and look at the result:
+
+```bash
 kubectl get deployment web -n team-b
 kubectl describe replicaset -n team-b -l app=web --show-events=true
 ```

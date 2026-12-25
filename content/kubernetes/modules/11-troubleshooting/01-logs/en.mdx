@@ -50,8 +50,38 @@ Three rules decide how long a log line lives:
 
 The path explains two failures. If the API server is down, `kubectl logs` does not work at all. If the kubelet of a node cannot be reached, `kubectl logs` fails for the Pods of that node only.
 
+Create a few objects to try the commands. The container `app` crashes after 30 seconds on purpose:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  initContainers:
+  - name: init-db
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO database is ready"]
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO app started; sleep 30; echo FATAL lost the database; exit 1"]
+  - name: sidecar
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do echo INFO shipping logs; sleep 5; done"]
+```
+
 ```bash
-# One Pod with one container
+kubectl apply -f web.yaml
+kubectl create deployment web --image=nginx:1.29
+kubectl create job backup --image=busybox:1.36 -- echo backup done
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+```
+
+```bash
+# One Pod. kubectl uses the default container and prints its name
 kubectl logs web
 
 # One container of a Pod with several containers
@@ -60,8 +90,8 @@ kubectl logs web -c sidecar
 # All containers of the Pod, each line marked with its source
 kubectl logs web --all-containers --prefix
 
-# Follow new lines, like tail -f
-kubectl logs web -f
+# Follow new lines, like tail -f. Stop with Ctrl+C
+kubectl logs web -c sidecar -f
 
 # Only recent lines
 kubectl logs web --tail=20
@@ -175,6 +205,12 @@ kubectl get events --sort-by=.metadata.creationTimestamp
 
 `kubectl describe pod web` prints the events of the Pod at the end of its output. The API server keeps events for one hour by default (flag `--event-ttl`), so look at them soon after the problem.
 
+Delete the objects of the examples:
+
+```bash
+kubectl delete pod/web deployment/web job/backup
+```
+
 ## Cluster level logging
 
 Logs on a node disappear when the Pod is deleted or when the node dies. Kubernetes has no built-in storage for logs. For a production cluster you add a logging backend and send the logs to it. The most common design is one logging agent on every node:
@@ -259,6 +295,7 @@ spec:
 
 ```bash
 kubectl apply -f shop.yaml
+kubectl wait --for=condition=Ready pod/shop -n demo --timeout=60s
 ```
 
 Tasks:
@@ -305,7 +342,7 @@ INFO worker started
 FATAL queue config not found
 ```
 
-Before the first restart, `--previous` returns an error, because no previous container exists yet.
+Before the first restart, `--previous` returns an error, because no previous container exists yet. If the file contains only `unable to retrieve container logs`, the container crashed a moment ago and the `STATUS` column shows `Error`. Wait a few seconds until the container runs again, then repeat the command.
 
 Write the warning events of the Pod to the file:
 
