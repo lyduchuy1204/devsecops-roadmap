@@ -1,4 +1,4 @@
-import GithubSlugger from "github-slugger"
+import GithubSlugger, { slug } from "github-slugger"
 
 export type TocItem = {
   id: string
@@ -12,8 +12,16 @@ export type Section = {
   text: string
 }
 
-const FENCE = /^(```|~~~)/
-const HEADING = /^(#{2,3})\s+(.+?)\s*$/
+export type SourceLine = {
+  kind: "text" | "code" | "fence"
+  content: string
+  heading: { id: string; text: string; level: number } | null
+}
+
+const FENCE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/
+const HEADING = /^\s*(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/
+const LAB = /^\s*<Lab\s[^>]*?\btitle="([^"]+)"/
+const LAB_LEVEL = 3
 
 function plainText(markdown: string): string {
   return markdown
@@ -22,6 +30,7 @@ function plainText(markdown: string): string {
       part.startsWith("`")
         ? part.slice(1, -1)
         : part
+            .replace(/<[^>]+>/g, " ")
             .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
             .replace(/[*~]/g, "")
             .replace(/(^|\W)_([^_]+)_(?=\W|$)/g, "$1$2"),
@@ -30,53 +39,63 @@ function plainText(markdown: string): string {
     .trim()
 }
 
-export function extractToc(source: string): TocItem[] {
+function closesFence(line: string, fence: string): boolean {
+  const marker = line.trim()
+  return marker.startsWith(fence) && marker === fence[0].repeat(marker.length)
+}
+
+export function labId(title: string): string {
+  return `lab-${slug(title)}`
+}
+
+export function scanLines(source: string): SourceLine[] {
   const slugger = new GithubSlugger()
-  const items: TocItem[] = []
-  let inFence = false
+  let openFence: string | null = null
 
-  for (const line of source.split(/\r?\n/)) {
-    if (FENCE.test(line.trim())) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence) continue
+  function findHeading(line: string): SourceLine["heading"] {
+    const lab = LAB.exec(line)
+    if (lab) return { id: labId(lab[1]), text: lab[1], level: LAB_LEVEL }
 
-    const match = HEADING.exec(line)
-    if (!match) continue
-
-    const text = plainText(match[2])
-    items.push({ id: slugger.slug(text), text, level: match[1].length === 2 ? 2 : 3 })
+    const heading = HEADING.exec(line)
+    if (!heading) return null
+    const text = plainText(heading[2])
+    return { id: slugger.slug(text), text, level: heading[1].length }
   }
-  return items
+
+  return source.split(/\r?\n/).map((content) => {
+    if (openFence !== null) {
+      if (!closesFence(content, openFence)) return { kind: "code", content, heading: null }
+      openFence = null
+      return { kind: "fence", content, heading: null }
+    }
+    openFence = FENCE.exec(content)?.[1] ?? null
+    if (openFence !== null) return { kind: "fence", content, heading: null }
+    return { kind: "text", content, heading: findHeading(content) }
+  })
+}
+
+export function extractToc(source: string): TocItem[] {
+  return scanLines(source).flatMap(({ heading }) => {
+    if (heading?.level !== 2 && heading?.level !== 3) return []
+    return [{ id: heading.id, text: heading.text, level: heading.level }]
+  })
+}
+
+function searchableText({ kind, content, heading }: SourceLine): string {
+  if (kind === "fence") return ""
+  if (kind === "code") return content
+  return heading?.text ?? plainText(content.replace(/^[#>|\-\s]+/, ""))
 }
 
 export function extractSections(source: string): Section[] {
-  const slugger = new GithubSlugger()
   const sections: Section[] = [{ id: "", heading: "", text: "" }]
-  let inFence = false
 
-  for (const line of source.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (FENCE.test(trimmed)) {
-      inFence = !inFence
+  for (const line of scanLines(source)) {
+    if (line.heading?.level === 2) {
+      sections.push({ id: line.heading.id, heading: line.heading.text, text: "" })
       continue
     }
-
-    const match = inFence ? null : HEADING.exec(line)
-    if (match) {
-      const text = plainText(match[2])
-      const id = slugger.slug(text)
-      if (match[1].length === 2) {
-        sections.push({ id, heading: text, text: "" })
-        continue
-      }
-      sections[sections.length - 1].text += ` ${text}`
-      continue
-    }
-
-    const cleaned = inFence ? trimmed : plainText(trimmed.replace(/<[^>]+>/g, " ").replace(/^[#>|\-\s]+/, ""))
-    if (cleaned) sections[sections.length - 1].text += ` ${cleaned}`
+    sections[sections.length - 1].text += ` ${searchableText(line)}`
   }
 
   return sections
