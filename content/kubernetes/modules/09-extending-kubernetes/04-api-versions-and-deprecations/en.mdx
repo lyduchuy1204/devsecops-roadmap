@@ -1,0 +1,292 @@
+---
+title: API Versions and Deprecations
+description: Read API groups and versions, know how long alpha, beta, and stable APIs live, find deprecated APIs in a cluster, and migrate manifests before an upgrade.
+---
+
+The Kubernetes API changes with every release. New versions of an API appear, old versions are deprecated and later removed. A manifest that worked last year can fail after an upgrade with `no matches for kind`. This lesson shows how API versions work, which rules protect you, and how to find and fix old API versions.
+
+## Groups and versions
+
+Every object has an `apiVersion` field with the form `<group>/<version>`:
+
+| `apiVersion` | Group | Version | REST path |
+| --- | --- | --- | --- |
+| `v1` | core (no name) | `v1` | `/api/v1` |
+| `apps/v1` | `apps` | `v1` | `/apis/apps/v1` |
+| `networking.k8s.io/v1` | `networking.k8s.io` | `v1` | `/apis/networking.k8s.io/v1` |
+| `resource.k8s.io/v1` | `resource.k8s.io` | `v1` | `/apis/resource.k8s.io/v1` |
+
+The core group is the old group from the first releases. It has no name in `apiVersion`, so Pods, Services, and ConfigMaps use `apiVersion: v1`. All other resources live in named groups.
+
+Kubernetes versions the API at the group level, not per field. One group can serve several versions at the same time, for example `v1beta1` and `v1`. They are views of the same stored data. If you create an object with `v1beta1`, you can read and update it with `v1`. The API server converts between the versions.
+
+## Stability levels
+
+The version name tells you how stable an API is:
+
+| Level | Example | Enabled by default | Promise |
+| --- | --- | --- | --- |
+| Alpha | `v1alpha1` | No | Can change or disappear in any release without notice. Use only in short-lived test clusters. |
+| Beta | `v1beta1` | No, for beta APIs added since v1.22 | Well tested. The schema can still change in a later version. A beta version is deprecated at most 9 months or 3 minor releases after it appears, and it stops being served 9 months or 3 minor releases after the deprecation (whichever is longer). |
+| Stable (GA) | `v1`, `v2` | Yes | Stays available for all future releases of Kubernetes v1. |
+
+Beta APIs that existed before v1.22 were enabled by default. That is why so many clusters used beta versions such as `extensions/v1beta1` in production and broke when they were removed. Today a new beta API must be turned on with the `--runtime-config` flag of `kube-apiserver`, for example `--runtime-config=storage.k8s.io/v1beta1=true`.
+
+```mermaid Life of an API version
+stateDiagram-v2
+    state "Alpha (v1alpha1)<br/>disabled by default" as alpha
+    state "Beta (v1beta1)" as beta
+    state "Beta deprecated<br/>still served, warnings" as deprecated
+    state "Removed<br/>no longer served" as removed
+    state "Stable (v1)<br/>never removed in v1.x" as ga
+    [*] --> alpha
+    alpha --> beta
+    beta --> ga
+    beta --> deprecated
+    deprecated --> removed
+    removed --> [*]
+```
+
+## The deprecation policy
+
+The [deprecation policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/) gives fixed rules for built-in APIs. The ones that matter in daily work:
+
+- An API element can only be removed by a new version of the API group. A field never disappears from `apps/v1`.
+- Objects must round-trip between the versions of one release without data loss.
+- A version can only be replaced by a version that is at least as stable. A beta API can replace an alpha API, never a GA API.
+- GA versions can be marked as deprecated, but they are not removed within Kubernetes v1.
+- Beta versions follow the 9 months or 3 releases rule above. Alpha versions can be removed in any release.
+- The preferred version and the storage version of a group move to the new version only after a release that supports both the old and the new version. This lets you roll back one release.
+
+Deprecated is not the same as removed. A deprecated version still works, and the API server sends a warning with each request. A removed version is no longer served at all.
+
+## Find the versions of a cluster
+
+These commands show what your cluster serves:
+
+```bash
+kubectl api-versions
+kubectl api-resources
+kubectl api-resources --api-group=networking.k8s.io
+kubectl explain ingress
+kubectl explain cronjob --api-version=batch/v1
+```
+
+- `kubectl api-versions` lists every served `group/version`.
+- `kubectl api-resources` lists each resource with its short names, its preferred `APIVERSION`, whether it is namespaced, and its kind.
+- `kubectl explain` shows the version it uses in the `VERSION` line at the top of the output. `--api-version` selects another served version.
+
+When a group serves several versions, one of them is the **preferred version**. `kubectl` uses it when you do not name a version, for example in `kubectl get ingress`. Discovery shows it:
+
+```bash
+kubectl get --raw /apis/autoscaling | grep -o '"preferredVersion":{[^}]*}'
+```
+
+```text
+"preferredVersion":{"groupVersion":"autoscaling/v2","version":"v2"}
+```
+
+The **storage version** is the version in which the API server writes objects to `etcd`. For custom resources, `status.storedVersions` of the CRD lists every version that was ever used for storage. See [Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+## How deprecations show up
+
+**Warnings.** When you use a deprecated version, the API server adds a warning to the response, and `kubectl` prints it. The text names the old version, the release that removes it, and the replacement:
+
+```text
+Warning: batch/v1beta1 CronJob is deprecated in v1.21+, unavailable in v1.25+; use batch/v1 CronJob
+```
+
+Use `kubectl apply --warnings-as-errors` in a CI pipeline to fail a build on such warnings.
+
+**Errors after an upgrade.** After the removal release, the API server does not know the version. `kubectl apply` fails before it sends the object, with an error similar to this:
+
+```text
+error: resource mapping not found for name: "web" namespace: "demo" from "ingress.yaml": no matches for kind "Ingress" in version "extensions/v1beta1"
+ensure CRDs are installed first
+```
+
+The objects in the cluster are not lost. They were stored and are still served through the new version. Only your manifests, Helm charts, and programs that use the old version break.
+
+## Find deprecated API use in a cluster
+
+Before an upgrade, find out who still uses an old version:
+
+- **Metric.** `kube-apiserver` exposes the stable metric `apiserver_requested_deprecated_apis`. It has one series for each deprecated version that clients requested, with the labels `group`, `version`, `resource`, and `removed_release`.
+
+```bash
+kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis
+```
+
+- **Audit log.** If auditing is on, requests to deprecated versions get the annotations `k8s.io/deprecated: "true"` and `k8s.io/removed-release`. The audit event also names the user, so you find the tool that sends the request.
+- **Your sources.** Search manifests, Helm charts, and Kustomize files in Git for `apiVersion` values that the [Deprecated API Migration Guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/) lists.
+
+You can also test an upgrade in a staging cluster with a version turned off: `--runtime-config=<group>/<version>=false` on `kube-apiserver`.
+
+## Migrate manifests
+
+Change `apiVersion` to the replacement and then check the notes in the migration guide, because some versions changed fields too. The `kubectl convert` plugin can do the first step for you. It is not part of `kubectl`. Install it on Linux like this:
+
+```bash
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl-convert"
+sudo install -o root -g root -m 0755 kubectl-convert /usr/local/bin/kubectl-convert
+kubectl convert --help
+```
+
+Then convert a file and write the result to a new file:
+
+```bash
+kubectl convert -f old-ingress.yaml --output-version networking.k8s.io/v1 > ingress.yaml
+```
+
+Read the output before you apply it. The conversion can add default values that you do not want in your source files.
+
+### Examples from history
+
+| Removed in | Old version | Replacement | What else changed |
+| --- | --- | --- | --- |
+| v1.16 | `extensions/v1beta1`, `apps/v1beta1`, `apps/v1beta2` Deployment, DaemonSet, ReplicaSet | `apps/v1` | `spec.selector` is required and cannot be changed later. |
+| v1.22 | `extensions/v1beta1`, `networking.k8s.io/v1beta1` Ingress | `networking.k8s.io/v1` | `serviceName` and `servicePort` became `service.name` and `service.port.number`. `pathType` is required. `spec.backend` became `spec.defaultBackend`. |
+| v1.22 | `apiextensions.k8s.io/v1beta1` CustomResourceDefinition | `apiextensions.k8s.io/v1` | A structural schema is required. |
+| v1.25 | `batch/v1beta1` CronJob | `batch/v1` | No field changes. |
+| v1.25 | `policy/v1beta1` PodDisruptionBudget | `policy/v1` | An empty selector now selects all Pods in the namespace. |
+| v1.25 | `policy/v1beta1` PodSecurityPolicy | none | The whole feature was removed. Use [Pod Security Admission](/learn/kubernetes/security/admission-control). |
+| v1.26 | `autoscaling/v2beta2` HorizontalPodAutoscaler | `autoscaling/v2` | `targetAverageUtilization` became `target.type: Utilization` with `target.averageUtilization`. |
+| v1.32 | `flowcontrol.apiserver.k8s.io/v1beta3` FlowSchema, PriorityLevelConfiguration | `flowcontrol.apiserver.k8s.io/v1` | Small defaulting change. |
+
+### The current state
+
+The migration guide lists v1.32 as the latest release that stopped serving built-in API versions. It lists no removals for v1.33 to v1.38. Deprecations still happen: the core `v1` Endpoints API is deprecated since v1.33 in favor of EndpointSlice. Endpoints is a GA API, so it is not removed, but new tools should read EndpointSlices. Check the guide before each upgrade, because new entries appear there first.
+
+## Feature gates are not API versions
+
+API versions and feature gates are two separate switches:
+
+- An **API version** decides which objects and fields you can send to the API server, and in which form. You choose it with `apiVersion` in a manifest. The administrator turns versions on or off with `--runtime-config`.
+- A **feature gate** turns a feature of a component on or off, for example a new scheduler behavior or a new field. You set gates with `--feature-gates` on each component.
+
+Feature gates have their own life cycle. An alpha gate is off by default, a beta gate is on by default, and a GA gate is deprecated and later removed. A beta feature gate stays usable for at least 6 months or 2 releases after the feature goes GA. A beta API version is disabled by default, but a beta feature gate is enabled by default. A new beta field inside a GA API, such as a field in `apps/v1`, is controlled by its feature gate, not by an API version.
+
+<Callout type="exam">
+In the CKAD exam, a task can give you a manifest with an old `apiVersion` and ask you to deploy it. Run `kubectl api-resources | grep -i <kind>` to see the current version, `kubectl explain <kind> --recursive` to see the fields, and fix the field names too. `kubectl convert` is usually not installed in the exam, so know the Ingress and CronJob changes by heart.
+</Callout>
+
+## Practice
+
+<Lab title="Fix a manifest that uses removed API versions">
+
+A colleague gives you this file. `kubectl apply -f legacy.yaml` fails on a v1.38 cluster. Fix it so that both objects are created in the namespace `demo`. The Ingress must send all paths below `/` on host `web.example.com` to the Service `web` on port 80.
+
+```yaml title="legacy.yaml"
+apiVersion: batch/v1beta1
+kind: CronJob
+metadata:
+  name: report
+  namespace: demo
+spec:
+  schedule: "0 6 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: busybox:1.37
+              command: ["sh", "-c", "date; echo report done"]
+---
+apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+  name: web
+  namespace: demo
+spec:
+  rules:
+    - host: web.example.com
+      http:
+        paths:
+          - path: /
+            backend:
+              serviceName: web
+              servicePort: 80
+```
+
+<Solution>
+
+Find the current versions of both kinds:
+
+```bash
+kubectl api-resources | grep -E -i "^cronjobs|^ingresses"
+```
+
+```text
+cronjobs       cj     batch/v1               true   CronJob
+ingresses      ing    networking.k8s.io/v1   true   Ingress
+```
+
+The CronJob only needs a new `apiVersion`. The Ingress also needs the new backend fields and a `pathType`. Check the fields with `kubectl explain`:
+
+```bash
+kubectl explain ingress.spec.rules.http.paths --recursive
+```
+
+The fixed file:
+
+```yaml title="legacy.yaml"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+  namespace: demo
+spec:
+  schedule: "0 6 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: busybox:1.37
+              command: ["sh", "-c", "date; echo report done"]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  namespace: demo
+spec:
+  rules:
+    - host: web.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+```
+
+Check with a server-side dry run, then apply:
+
+```bash
+kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f legacy.yaml --dry-run=server
+kubectl apply -f legacy.yaml
+kubectl get cronjob,ingress -n demo
+```
+
+The Ingress is created even if the Service `web` does not exist yet. It gets an address when an Ingress controller handles it. See [Ingress](/learn/kubernetes/services-networking/ingress).
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- `apiVersion` is `<group>/<version>`. The core group has no name, so its objects use `v1`.
+- Alpha APIs can vanish at any time. A beta version is deprecated at most 9 months or 3 releases after it appears, and it stops being served 9 months or 3 releases after that. GA APIs stay for all of Kubernetes v1.
+- `kubectl api-versions`, `kubectl api-resources`, and `kubectl explain` show what the cluster serves. Warnings, the `apiserver_requested_deprecated_apis` metric, and audit annotations show who uses deprecated versions.
+- After a removal, stored objects survive, but manifests with the old version fail. Update `apiVersion` and the changed fields, by hand or with `kubectl convert`.
+- Feature gates switch component features. They are separate from API versions and follow their own life cycle.

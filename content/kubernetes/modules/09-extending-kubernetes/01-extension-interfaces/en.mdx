@@ -1,0 +1,286 @@
+---
+title: Extension Interfaces
+description: See where Kubernetes can be extended, and how CRI, CNI, and CSI connect the kubelet to container runtimes, Pod networks, and storage systems.
+---
+
+Kubernetes does not contain code for every container runtime, network, or storage system. It defines interfaces, and other projects write plugins for them. This lesson shows the extension points of a cluster and the three plugin interfaces that every node uses: CRI, CNI, and CSI.
+
+## Where Kubernetes can be extended
+
+<Figure
+  src="/images/kubernetes/official/extension-points.png"
+  alt="A Kubernetes cluster with seven numbered extension points: kubectl on the client, the API server, the resource types it serves, the scheduler, the controllers, and the network and device or storage plugins used by the kubelet on a node."
+  caption="Kubernetes extension points"
+  source="Kubernetes documentation: Extending Kubernetes"
+  sourceUrl="https://kubernetes.io/docs/concepts/extend-kubernetes/"
+/>
+
+Read the numbers in the figure like this:
+
+1. **Client**: `kubectl` plugins change what the command line can do on your machine.
+2. **API access**: webhooks for authentication, authorization, and admission decide which requests the API server accepts. See [Admission control](/learn/kubernetes/security/admission-control).
+3. **API resources**: custom resources and the aggregation layer add new resource types.
+4. **Scheduler**: scheduler plugins change how a node is chosen for a Pod.
+5. **Controllers**: your own controllers act on built-in or custom resources. See [Operators](/learn/kubernetes/extending-kubernetes/operators).
+6. **Network**: network plugins give each Pod an IP address and connect the Pods.
+7. **Devices and storage**: device plugins and storage plugins make hardware and volumes available to Pods.
+
+Points 6 and 7 are on the node. The kubelet reaches them through the interfaces in the next diagram.
+
+```mermaid Plugin interfaces on a node
+flowchart LR
+    kubelet["kubelet"]
+    runtime["Container runtime<br/>(containerd, CRI-O)"]
+    cni["CNI plugin<br/>(Calico, Cilium, Flannel)"]
+    csinode["CSI node plugin"]
+    device["Device plugin<br/>or DRA driver"]
+    pod["Pod sandbox<br/>and containers"]
+    kubelet -->|"CRI (gRPC)"| runtime
+    runtime -->|"CNI (runs a binary)"| cni
+    runtime --> pod
+    kubelet -->|"CSI (gRPC)"| csinode
+    kubelet -->|"gRPC"| device
+```
+
+## CRI: container runtimes
+
+The Container Runtime Interface (CRI) is a gRPC API between the kubelet and the container runtime. The kubelet is the client. The runtime is the server and listens on a Unix socket. The kubelet uses the CRI to create Pod sandboxes, pull images, and start and stop containers.
+
+| Runtime | Default CRI socket |
+| --- | --- |
+| containerd | `/run/containerd/containerd.sock` |
+| CRI-O | `/var/run/crio/crio.sock` |
+| Docker Engine with cri-dockerd | `/run/cri-dockerd.sock` |
+
+The kubelet reads the socket from the `containerRuntimeEndpoint` field of its configuration, or from the `--container-runtime-endpoint` flag. On a kubeadm cluster, kubeadm detects the socket and writes it to `/var/lib/kubelet/instance-config.yaml`. The runtime must support the `v1` CRI API, or the kubelet does not register the node. Kubernetes has no built-in Docker support since v1.24. [Node components](/learn/kubernetes/core-concepts/node-components) explains this change.
+
+`crictl` is a command line client for the CRI. It talks to the same socket as the kubelet, so it works even when the API server is down. Set the socket in `/etc/crictl.yaml`:
+
+```yaml title="/etc/crictl.yaml"
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+```
+
+```bash
+sudo crictl info       # runtime status and configuration
+sudo crictl pods       # Pod sandboxes on this node
+sudo crictl ps -a      # containers, also stopped ones
+sudo crictl images     # images on this node
+```
+
+### RuntimeClass
+
+A node can offer more than one runtime configuration, for example the default `runc` and a sandboxed runtime such as gVisor. Each configuration has a **handler** name in the runtime's config file. A RuntimeClass object maps a name to a handler, and a Pod selects it with `runtimeClassName`:
+
+```yaml title="runtimeclass.yaml"
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: sandboxed
+handler: runsc
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-sandboxed
+spec:
+  runtimeClassName: sandboxed
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+RuntimeClass is a cluster-scoped resource. If the runtime on the node has no handler with this name, the Pod fails. Read the Pod events to see the reason.
+
+## CNI: Pod networking
+
+The Container Network Interface (CNI) is a specification for network plugins. A CNI plugin is an executable file, not a server. The container runtime runs it when it creates or deletes a Pod sandbox. The kubelet does not call CNI plugins itself.
+
+Two directories on each node matter:
+
+- `/etc/cni/net.d` holds the network configuration. The runtime uses the first file in alphabetical order.
+- `/opt/cni/bin` holds the plugin binaries.
+
+A configuration file with the `.conflist` extension holds a list of plugins. The runtime runs them one after another for the same Pod. This is called **chaining**. Here is a shortened version of the example in the official documentation. It chains the main plugin with `portmap`, which implements `hostPort`:
+
+```json title="/etc/cni/net.d/10-calico.conflist"
+{
+  "name": "k8s-pod-network",
+  "cniVersion": "0.4.0",
+  "plugins": [
+    {
+      "type": "calico",
+      "ipam": { "type": "host-local", "subnet": "usePodCidr" },
+      "kubernetes": { "kubeconfig": "/etc/cni/net.d/calico-kubeconfig" }
+    },
+    {
+      "type": "portmap",
+      "capabilities": { "portMappings": true }
+    }
+  ]
+}
+```
+
+Most network plugins install these files with a DaemonSet. The DaemonSet Pod copies the binary and the configuration to each node, and it often also runs an agent that programs routes and network policy rules.
+
+This is what happens on the node when a Pod starts:
+
+```mermaid Interfaces used when a Pod starts
+sequenceDiagram
+    participant K as kubelet
+    participant CSI as CSI node plugin
+    participant R as container runtime
+    participant CNI as CNI plugin
+
+    K->>CSI: Mount the volumes of the Pod
+    K->>R: CRI: RunPodSandbox
+    R->>CNI: ADD (network namespace of the Pod)
+    CNI-->>R: Interface and Pod IP
+    R-->>K: Sandbox is ready
+    K->>R: CRI: PullImage, CreateContainer, StartContainer
+```
+
+Until a CNI plugin is installed, the nodes stay `NotReady` and Pods that need the Pod network do not start. [Networking model](/learn/kubernetes/services-networking/networking-model) explains what the plugin must provide.
+
+## CSI: storage
+
+The Container Storage Interface (CSI) is a gRPC API between Kubernetes and a storage driver. A CSI driver has two parts:
+
+| Part | Runs as | Job |
+| --- | --- | --- |
+| Controller plugin | Deployment or StatefulSet | Calls the API of the storage system: create, delete, attach, expand, and snapshot volumes. |
+| Node plugin | DaemonSet on every node | Formats and mounts the volume on the node when the kubelet asks for it. |
+
+Kubernetes components do not call the controller plugin directly. The Kubernetes CSI project provides **sidecar containers** that watch the API and translate objects into CSI calls:
+
+| Sidecar | Watches | CSI action |
+| --- | --- | --- |
+| `external-provisioner` | PersistentVolumeClaim | Create and delete volumes |
+| `external-attacher` | VolumeAttachment | Attach a volume to a node and detach it |
+| `external-resizer` | PersistentVolumeClaim size changes | Expand a volume |
+| `external-snapshotter` | VolumeSnapshotContent | Create and delete snapshots |
+| `node-driver-registrar` | (runs next to the node plugin) | Register the node plugin with the kubelet |
+
+Two API objects describe the drivers of a cluster:
+
+- **CSIDriver**: one object for each installed driver. Its name is the value that a StorageClass uses in the `provisioner` field.
+- **CSINode**: one object for each node. It lists the drivers whose node plugin is registered on that node.
+
+Older releases had storage drivers compiled into Kubernetes ("in-tree" plugins). The migration to CSI is finished: the `CSIMigration` feature is stable since v1.25, and the in-tree drivers for cloud disks such as `awsElasticBlockStore` and `azureDisk` are removed. Kubernetes redirects operations on these old volume types to the matching CSI driver, which you must install. FlexVolume, an older plugin interface, is deprecated since v1.23.
+
+[Storage classes and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) shows the full flow from a PVC to a mounted volume.
+
+## Other extension points
+
+**Device plugins** (stable since v1.26) make hardware such as GPUs available to Pods. A device plugin usually runs as a DaemonSet. It registers with the kubelet over gRPC, using a socket in `/var/lib/kubelet/device-plugins/`. The node then reports an extended resource such as `nvidia.com/gpu`, and a container requests it in `resources.limits`. Devices are whole numbers, and containers cannot share one device.
+
+**Dynamic Resource Allocation (DRA)** is the newer way to request devices. It is stable since v1.34 and uses the `resource.k8s.io/v1` API. A DRA driver publishes the devices of each node as ResourceSlice objects. An administrator groups devices with a DeviceClass. A Pod asks for a device with a ResourceClaim or a ResourceClaimTemplate, and the scheduler allocates it. The model is similar to PersistentVolumeClaims and StorageClasses. DRA allows filtering by device attributes and sharing one device between Pods.
+
+**Scheduler plugins** run at the extension points of the scheduling framework, such as filter and score. You enable or disable plugins in the `kube-scheduler` configuration file, run a second scheduler, or call a remote "scheduler extender" webhook. [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) covers the scheduling cycle.
+
+**API aggregation** adds a whole API group that another server implements. You create an APIService object that claims a path such as `/apis/metrics.k8s.io/v1beta1`, and `kube-apiserver` proxies requests for that path to the extension API server. metrics-server works this way. Most new APIs do not need this and use a CustomResourceDefinition, which is the topic of [the next lesson](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+**The cloud provider interface** connects a cluster to a cloud platform. Each cloud provider ships its own `cloud-controller-manager`. Its controllers add cloud data to Node objects, set up routes, and create load balancers for Services of type `LoadBalancer`.
+
+## Compare the interfaces
+
+| Interface | Who calls it | What it sets up | How to inspect |
+| --- | --- | --- | --- |
+| CRI | kubelet calls the runtime (gRPC on a Unix socket) | Pod sandboxes, containers, images | `kubectl get nodes -o wide`, `crictl info`, `/var/lib/kubelet/instance-config.yaml` |
+| CNI | Container runtime runs the plugin binary | Pod network interface, IP address, routes | `/etc/cni/net.d`, `/opt/cni/bin`, plugin Pods in `kube-system` |
+| CSI | Sidecars call the controller plugin, kubelet calls the node plugin (gRPC) | Volumes: provision, attach, mount | `kubectl get csidrivers`, `kubectl get csinodes`, `kubectl get storageclass` |
+| Device plugin, DRA | kubelet calls the plugin (gRPC) | GPUs and other devices | `kubectl describe node`, `kubectl get deviceclasses`, `kubectl get resourceslices` |
+| API aggregation | `kube-apiserver` proxies to an extension API server | Extra API groups | `kubectl get apiservices` |
+
+<Callout type="exam">
+A CKA task can ask which runtime, network plugin, or storage driver a cluster uses, or give you a node where one of them is missing. Remember three places: the CRI socket in the kubelet configuration, the CNI files in `/etc/cni/net.d`, and `kubectl get csidrivers`. If a node has more than one CRI socket, pass `--cri-socket` to `kubeadm init` or `kubeadm join`.
+</Callout>
+
+## Practice
+
+<Lab title="Identify the runtime, network plugin, and storage drivers of a cluster">
+
+You work on a kubeadm cluster with the control plane node `cp1`. Find the following facts and write them to `/tmp/extensions.txt`:
+
+1. The container runtime and its version on each node.
+2. The CRI socket that the kubelet on `cp1` uses.
+3. The CNI plugin of the cluster and the name of its configuration file on `cp1`.
+4. The CSI drivers of the cluster, and the nodes where each driver is registered.
+
+On a kind cluster, a node is a container. Open a shell in it with `docker exec -it <node-name> bash` and skip `ssh` and `sudo`.
+
+<Solution>
+
+**1. Container runtime.** The Node object reports it:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,RUNTIME:.status.nodeInfo.containerRuntimeVersion
+```
+
+```text
+NAME      RUNTIME
+cp1       containerd://2.4.0
+worker1   containerd://2.4.0
+worker2   containerd://2.4.0
+```
+
+**2. CRI socket.** Ask the running kubelet for its configuration through the API server:
+
+```bash
+kubectl get --raw "/api/v1/nodes/cp1/proxy/configz" | grep -o '"containerRuntimeEndpoint":"[^"]*"'
+```
+
+```text
+"containerRuntimeEndpoint":"unix:///run/containerd/containerd.sock"
+```
+
+You can also read the files on the node:
+
+```bash
+ssh cp1
+sudo cat /var/lib/kubelet/instance-config.yaml
+sudo cat /etc/crictl.yaml
+```
+
+**3. CNI plugin.** Look at the configuration directory on the node, then find the Pods of the plugin:
+
+```bash
+sudo ls /etc/cni/net.d/
+sudo ls /opt/cni/bin/
+kubectl get daemonsets -A
+```
+
+The file name and the `type` field of the first plugin in the file name the CNI plugin, for example `10-calico.conflist` with `"type": "calico"`. The DaemonSet of the plugin runs in `kube-system` or in a namespace of the plugin.
+
+**4. CSI drivers.**
+
+```bash
+kubectl get csidrivers
+kubectl get csinodes
+kubectl get storageclass
+```
+
+`kubectl get csinodes` shows the number of drivers on each node. Run `kubectl get csinode worker1 -o yaml` and read `spec.drivers` for the names. An empty list of CSIDrivers is a valid answer: the default provisioners of kind and minikube are not CSI drivers.
+
+Write the four answers to the file, for example:
+
+```bash
+cat <<'EOF' > /tmp/extensions.txt
+runtime: containerd 2.4.0 on all nodes
+cri socket: unix:///run/containerd/containerd.sock
+cni: calico, /etc/cni/net.d/10-calico.conflist
+csi drivers: none
+EOF
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Kubernetes is extended at defined points: client, API access, API resources, scheduler, controllers, network, devices, and storage.
+- CRI connects the kubelet to the container runtime over gRPC on a Unix socket. `crictl` uses the same socket.
+- CNI plugins are binaries in `/opt/cni/bin` with configuration in `/etc/cni/net.d`. The container runtime runs them for each Pod sandbox.
+- A CSI driver has a controller plugin with sidecars and a node plugin on every node. CSIDriver and CSINode objects show what is installed.
+- Device plugins and DRA add hardware, scheduler plugins change placement, and the aggregation layer adds API groups served by another server.

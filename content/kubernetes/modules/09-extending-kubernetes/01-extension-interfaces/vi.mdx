@@ -1,0 +1,286 @@
+---
+title: "Extension Interface: CRI, CNI, CSI"
+description: Biết Kubernetes mở rộng được ở đâu, và CRI, CNI, CSI nối kubelet với container runtime, Pod network và hệ thống storage như thế nào.
+---
+
+Kubernetes không chứa code cho mọi container runtime, mọi loại network hay mọi hệ thống storage. Nó định nghĩa các interface, còn những project khác viết plugin cho các interface đó. Bài này chỉ ra các extension point của một cluster và ba plugin interface mà node nào cũng dùng: CRI, CNI và CSI.
+
+## Kubernetes mở rộng được ở đâu
+
+<Figure
+  src="/images/kubernetes/official/extension-points.png"
+  alt="Một Kubernetes cluster với bảy extension point được đánh số: kubectl ở phía client, API server, các resource type mà API server phục vụ, scheduler, các controller, cùng network plugin và device hoặc storage plugin mà kubelet dùng trên node."
+  caption="Kubernetes extension points"
+  source="Kubernetes documentation: Extending Kubernetes"
+  sourceUrl="https://kubernetes.io/docs/concepts/extend-kubernetes/"
+/>
+
+Các số trong hình có nghĩa như sau:
+
+1. **Client**: plugin của `kubectl` thay đổi những gì command line làm được trên máy của bạn.
+2. **API access**: các webhook cho authentication, authorization và admission quyết định API server nhận request nào. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
+3. **API resource**: custom resource và aggregation layer bổ sung resource type mới.
+4. **Scheduler**: scheduler plugin thay đổi cách chọn node cho Pod.
+5. **Controller**: controller do bạn viết xử lý resource có sẵn hoặc custom resource. Xem bài [Operator](/learn/kubernetes/extending-kubernetes/operators).
+6. **Network**: network plugin cấp IP address cho từng Pod và nối các Pod với nhau.
+7. **Device và storage**: device plugin và storage plugin giúp Pod dùng được phần cứng và volume.
+
+Điểm 6 và 7 nằm trên node. Kubelet làm việc với chúng qua các interface trong diagram dưới đây.
+
+```mermaid Các plugin interface trên một node
+flowchart LR
+    kubelet["kubelet"]
+    runtime["Container runtime<br/>(containerd, CRI-O)"]
+    cni["CNI plugin<br/>(Calico, Cilium, Flannel)"]
+    csinode["CSI node plugin"]
+    device["Device plugin<br/>hoặc DRA driver"]
+    pod["Pod sandbox<br/>và các container"]
+    kubelet -->|"CRI (gRPC)"| runtime
+    runtime -->|"CNI (chạy một binary)"| cni
+    runtime --> pod
+    kubelet -->|"CSI (gRPC)"| csinode
+    kubelet -->|"gRPC"| device
+```
+
+## CRI: container runtime
+
+Container Runtime Interface (CRI) là một gRPC API giữa kubelet và container runtime. Kubelet là client. Runtime là server và lắng nghe trên một Unix socket. Kubelet dùng CRI để tạo Pod sandbox, pull image, start và stop container.
+
+| Runtime | CRI socket mặc định |
+| --- | --- |
+| containerd | `/run/containerd/containerd.sock` |
+| CRI-O | `/var/run/crio/crio.sock` |
+| Docker Engine kèm cri-dockerd | `/run/cri-dockerd.sock` |
+
+Kubelet đọc socket từ field `containerRuntimeEndpoint` trong file cấu hình của nó, hoặc từ flag `--container-runtime-endpoint`. Trên cluster dựng bằng kubeadm, kubeadm tự phát hiện socket rồi ghi vào `/var/lib/kubelet/instance-config.yaml`. Runtime phải hỗ trợ CRI API `v1`, nếu không kubelet sẽ không đăng ký node. Từ v1.24, Kubernetes không còn hỗ trợ Docker ở dạng tích hợp sẵn. Bài [Các component của node](/learn/kubernetes/core-concepts/node-components) giải thích thay đổi này.
+
+`crictl` là command line client cho CRI. Nó kết nối tới cùng socket mà kubelet dùng, nên vẫn chạy được khi API server không hoạt động. Khai báo socket trong `/etc/crictl.yaml`:
+
+```yaml title="/etc/crictl.yaml"
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+```
+
+```bash
+sudo crictl info       # trạng thái và cấu hình của runtime
+sudo crictl pods       # các Pod sandbox trên node này
+sudo crictl ps -a      # các container, kể cả container đã dừng
+sudo crictl images     # các image trên node này
+```
+
+### RuntimeClass
+
+Một node có thể cung cấp nhiều cấu hình runtime, ví dụ `runc` mặc định và một runtime dạng sandbox như gVisor. Mỗi cấu hình có một tên **handler** trong file cấu hình của runtime. Object RuntimeClass gắn một tên với một handler, còn Pod chọn nó bằng `runtimeClassName`:
+
+```yaml title="runtimeclass.yaml"
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: sandboxed
+handler: runsc
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-sandboxed
+spec:
+  runtimeClassName: sandboxed
+  containers:
+    - name: web
+      image: nginx:1.29
+```
+
+RuntimeClass là resource thuộc phạm vi cluster. Nếu runtime trên node không có handler mang tên này, Pod sẽ bị lỗi. Hãy đọc event của Pod để biết lý do.
+
+## CNI: Pod networking
+
+Container Network Interface (CNI) là một specification cho network plugin. CNI plugin là một file thực thi chứ không phải server. Container runtime chạy file này mỗi khi tạo hoặc xóa một Pod sandbox. Kubelet không tự gọi CNI plugin.
+
+Trên mỗi node có hai thư mục quan trọng:
+
+- `/etc/cni/net.d` chứa cấu hình network. Runtime dùng file đứng đầu theo thứ tự bảng chữ cái.
+- `/opt/cni/bin` chứa các binary của plugin.
+
+File cấu hình có đuôi `.conflist` chứa một danh sách plugin. Runtime chạy lần lượt từng plugin cho cùng một Pod. Cách làm này gọi là **chaining**. Dưới đây là bản rút gọn của ví dụ trong tài liệu chính thức. Nó nối plugin chính với `portmap`, plugin hiện thực `hostPort`:
+
+```json title="/etc/cni/net.d/10-calico.conflist"
+{
+  "name": "k8s-pod-network",
+  "cniVersion": "0.4.0",
+  "plugins": [
+    {
+      "type": "calico",
+      "ipam": { "type": "host-local", "subnet": "usePodCidr" },
+      "kubernetes": { "kubeconfig": "/etc/cni/net.d/calico-kubeconfig" }
+    },
+    {
+      "type": "portmap",
+      "capabilities": { "portMappings": true }
+    }
+  ]
+}
+```
+
+Phần lớn network plugin cài các file này bằng một DaemonSet. Pod của DaemonSet copy binary và cấu hình vào từng node, và thường chạy thêm một agent để thiết lập route cùng các rule của network policy.
+
+Đây là những gì diễn ra trên node khi một Pod khởi động:
+
+```mermaid Các interface được dùng khi một Pod khởi động
+sequenceDiagram
+    participant K as kubelet
+    participant CSI as CSI node plugin
+    participant R as container runtime
+    participant CNI as CNI plugin
+
+    K->>CSI: Mount các volume của Pod
+    K->>R: CRI: RunPodSandbox
+    R->>CNI: ADD (network namespace của Pod)
+    CNI-->>R: Interface và Pod IP
+    R-->>K: Sandbox đã sẵn sàng
+    K->>R: CRI: PullImage, CreateContainer, StartContainer
+```
+
+Khi chưa cài CNI plugin, các node ở trạng thái `NotReady` và những Pod cần Pod network không khởi động được. Bài [Networking model](/learn/kubernetes/services-networking/networking-model) giải thích plugin phải cung cấp những gì.
+
+## CSI: storage
+
+Container Storage Interface (CSI) là một gRPC API giữa Kubernetes và storage driver. Một CSI driver gồm hai phần:
+
+| Phần | Chạy dưới dạng | Nhiệm vụ |
+| --- | --- | --- |
+| Controller plugin | Deployment hoặc StatefulSet | Gọi API của hệ thống storage: tạo, xóa, attach, mở rộng và snapshot volume. |
+| Node plugin | DaemonSet trên mọi node | Format và mount volume trên node khi kubelet yêu cầu. |
+
+Các component của Kubernetes không gọi trực tiếp controller plugin. Project Kubernetes CSI cung cấp các **sidecar container** để watch API và chuyển object thành lời gọi CSI:
+
+| Sidecar | Watch | Thao tác CSI |
+| --- | --- | --- |
+| `external-provisioner` | PersistentVolumeClaim | Tạo và xóa volume |
+| `external-attacher` | VolumeAttachment | Attach volume vào node và detach volume khỏi node |
+| `external-resizer` | Thay đổi dung lượng của PersistentVolumeClaim | Mở rộng volume |
+| `external-snapshotter` | VolumeSnapshotContent | Tạo và xóa snapshot |
+| `node-driver-registrar` | (chạy cạnh node plugin) | Đăng ký node plugin với kubelet |
+
+Có hai API object mô tả các driver trong cluster:
+
+- **CSIDriver**: mỗi driver đã cài có một object. Tên của object là giá trị mà StorageClass ghi trong field `provisioner`.
+- **CSINode**: mỗi node có một object. Nó liệt kê những driver có node plugin đã đăng ký trên node đó.
+
+Các bản phát hành cũ có storage driver được biên dịch sẵn trong Kubernetes (plugin "in-tree"). Việc chuyển sang CSI đã hoàn tất: tính năng `CSIMigration` ở mức stable từ v1.25, và các in-tree driver cho cloud disk như `awsElasticBlockStore` và `azureDisk` đã bị gỡ bỏ. Kubernetes chuyển các thao tác trên những volume type cũ này sang CSI driver tương ứng, và bạn phải tự cài driver đó. FlexVolume, một plugin interface cũ hơn, đã bị deprecated từ v1.23.
+
+Bài [StorageClass và Dynamic Provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) trình bày toàn bộ flow từ PVC tới volume đã mount.
+
+## Các extension point khác
+
+**Device plugin** (stable từ v1.26) giúp Pod dùng được phần cứng như GPU. Device plugin thường chạy dưới dạng DaemonSet. Nó đăng ký với kubelet qua gRPC, dùng một socket trong `/var/lib/kubelet/device-plugins/`. Sau đó node báo cáo một extended resource như `nvidia.com/gpu`, và container yêu cầu resource này trong `resources.limits`. Số lượng device luôn là số nguyên, và các container không dùng chung được một device.
+
+**Dynamic Resource Allocation (DRA)** là cách mới hơn để yêu cầu device. DRA ở mức stable từ v1.34 và dùng API `resource.k8s.io/v1`. DRA driver công bố các device của từng node dưới dạng object ResourceSlice. Administrator gom nhóm device bằng DeviceClass. Pod xin device bằng ResourceClaim hoặc ResourceClaimTemplate, rồi scheduler cấp phát device. Mô hình này tương tự PersistentVolumeClaim và StorageClass. DRA cho phép lọc theo thuộc tính của device và cho nhiều Pod dùng chung một device.
+
+**Scheduler plugin** chạy tại các extension point của scheduling framework, ví dụ filter và score. Bạn bật hoặc tắt plugin trong file cấu hình của `kube-scheduler`, chạy một scheduler thứ hai, hoặc gọi một webhook "scheduler extender" từ xa. Bài [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works) trình bày scheduling cycle.
+
+**API aggregation** bổ sung cả một API group do một server khác hiện thực. Bạn tạo một object APIService để đăng ký một path như `/apis/metrics.k8s.io/v1beta1`, và `kube-apiserver` proxy các request tới path đó sang extension API server. metrics-server hoạt động theo cách này. Phần lớn API mới không cần tới cơ chế này mà dùng CustomResourceDefinition, chủ đề của [bài tiếp theo](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+**Cloud provider interface** nối cluster với một nền tảng cloud. Mỗi cloud provider phát hành `cloud-controller-manager` của riêng mình. Các controller trong đó bổ sung thông tin cloud vào object Node, thiết lập route và tạo load balancer cho Service có type `LoadBalancer`.
+
+## So sánh các interface
+
+| Interface | Ai gọi | Thiết lập gì | Cách kiểm tra |
+| --- | --- | --- | --- |
+| CRI | kubelet gọi runtime (gRPC qua Unix socket) | Pod sandbox, container, image | `kubectl get nodes -o wide`, `crictl info`, `/var/lib/kubelet/instance-config.yaml` |
+| CNI | Container runtime chạy binary của plugin | Network interface, IP address và route của Pod | `/etc/cni/net.d`, `/opt/cni/bin`, các Pod của plugin trong `kube-system` |
+| CSI | Sidecar gọi controller plugin, kubelet gọi node plugin (gRPC) | Volume: provision, attach, mount | `kubectl get csidrivers`, `kubectl get csinodes`, `kubectl get storageclass` |
+| Device plugin, DRA | kubelet gọi plugin (gRPC) | GPU và các device khác | `kubectl describe node`, `kubectl get deviceclasses`, `kubectl get resourceslices` |
+| API aggregation | `kube-apiserver` proxy sang extension API server | API group bổ sung | `kubectl get apiservices` |
+
+<Callout type="exam">
+Một task CKA có thể hỏi cluster đang dùng runtime, network plugin hay storage driver nào, hoặc giao cho bạn một node đang thiếu một trong số đó. Hãy nhớ ba chỗ: CRI socket trong cấu hình của kubelet, các file CNI trong `/etc/cni/net.d`, và lệnh `kubectl get csidrivers`. Nếu node có nhiều hơn một CRI socket, hãy truyền `--cri-socket` cho `kubeadm init` hoặc `kubeadm join`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Xác định runtime, network plugin và storage driver của một cluster">
+
+Bạn làm việc trên một cluster dựng bằng kubeadm có control plane node tên `cp1`. Hãy tìm các thông tin sau và ghi vào `/tmp/extensions.txt`:
+
+1. Container runtime và version của nó trên từng node.
+2. CRI socket mà kubelet trên `cp1` đang dùng.
+3. CNI plugin của cluster và tên file cấu hình của nó trên `cp1`.
+4. Các CSI driver của cluster, và từng driver đã được đăng ký trên những node nào.
+
+Trên cluster kind, mỗi node là một container. Mở shell trong node bằng `docker exec -it <node-name> bash`, khi đó bạn không cần `ssh` và `sudo`.
+
+<Solution>
+
+**1. Container runtime.** Object Node có ghi thông tin này:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,RUNTIME:.status.nodeInfo.containerRuntimeVersion
+```
+
+```text
+NAME      RUNTIME
+cp1       containerd://2.4.0
+worker1   containerd://2.4.0
+worker2   containerd://2.4.0
+```
+
+**2. CRI socket.** Lấy cấu hình của kubelet đang chạy thông qua API server:
+
+```bash
+kubectl get --raw "/api/v1/nodes/cp1/proxy/configz" | grep -o '"containerRuntimeEndpoint":"[^"]*"'
+```
+
+```text
+"containerRuntimeEndpoint":"unix:///run/containerd/containerd.sock"
+```
+
+Bạn cũng có thể đọc các file trên node:
+
+```bash
+ssh cp1
+sudo cat /var/lib/kubelet/instance-config.yaml
+sudo cat /etc/crictl.yaml
+```
+
+**3. CNI plugin.** Xem thư mục cấu hình trên node, rồi tìm các Pod của plugin:
+
+```bash
+sudo ls /etc/cni/net.d/
+sudo ls /opt/cni/bin/
+kubectl get daemonsets -A
+```
+
+Tên file và field `type` của plugin đầu tiên trong file cho biết tên CNI plugin, ví dụ `10-calico.conflist` với `"type": "calico"`. DaemonSet của plugin chạy trong `kube-system` hoặc trong namespace riêng của plugin.
+
+**4. CSI driver.**
+
+```bash
+kubectl get csidrivers
+kubectl get csinodes
+kubectl get storageclass
+```
+
+`kubectl get csinodes` cho biết số driver trên từng node. Chạy `kubectl get csinode worker1 -o yaml` rồi đọc `spec.drivers` để lấy tên driver. Danh sách CSIDriver rỗng vẫn là một đáp án hợp lệ: provisioner mặc định của kind và minikube không phải CSI driver.
+
+Ghi bốn đáp án vào file, ví dụ:
+
+```bash
+cat <<'EOF' > /tmp/extensions.txt
+runtime: containerd 2.4.0 on all nodes
+cri socket: unix:///run/containerd/containerd.sock
+cni: calico, /etc/cni/net.d/10-calico.conflist
+csi drivers: none
+EOF
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Kubernetes được mở rộng tại những điểm xác định: client, API access, API resource, scheduler, controller, network, device và storage.
+- CRI nối kubelet với container runtime bằng gRPC qua một Unix socket. `crictl` dùng cùng socket đó.
+- CNI plugin là các binary trong `/opt/cni/bin`, cấu hình nằm trong `/etc/cni/net.d`. Container runtime chạy chúng cho từng Pod sandbox.
+- Một CSI driver gồm controller plugin kèm các sidecar và node plugin trên mọi node. Object CSIDriver và CSINode cho biết những gì đã được cài.
+- Device plugin và DRA bổ sung phần cứng, scheduler plugin thay đổi cách đặt Pod, còn aggregation layer bổ sung API group do một server khác phục vụ.

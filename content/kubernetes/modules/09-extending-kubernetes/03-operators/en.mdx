@@ -1,0 +1,346 @@
+---
+title: Operators
+description: Learn the operator pattern, install cert-manager as an example operator, use its custom resources, and find out why a custom resource is not Ready.
+---
+
+An **operator** is a controller that manages an application through custom resources. It contains the knowledge of a person who operates that application: how to install it, upgrade it, back it up, and repair it. You describe what you want in a custom resource, and the operator does the work.
+
+## The operator pattern
+
+[Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) showed that a CRD only stores data. The operator pattern adds the missing part:
+
+- A **CRD** defines the API, for example the kind `Certificate`.
+- A **controller** watches objects of that kind and makes the real state match the object.
+
+The controller runs a **reconcile loop**. This is the same loop that the built-in controllers use for Deployments or Jobs.
+
+```mermaid The reconcile loop of an operator
+flowchart LR
+    user["You<br/>kubectl apply"]
+    cr["Custom resource<br/>(wanted state in .spec)"]
+    ctrl["Operator controller<br/>(Pod in the cluster)"]
+    owned["Managed objects<br/>Deployment, Service, Secret"]
+    status["Custom resource<br/>(.status and conditions)"]
+    user -->|"1. Create or change"| cr
+    cr -->|"2. Watch event"| ctrl
+    ctrl -->|"3. Compare and fix"| owned
+    owned -->|"4. Real state"| ctrl
+    ctrl -->|"5. Report"| status
+```
+
+The loop runs for every change of the custom resource and of the objects that the operator manages. If you delete a managed object, the operator creates it again. If the work fails, the operator writes the reason to `.status.conditions` and to events, and tries again later.
+
+Some operators that you meet often:
+
+| Operator | Custom resources (examples) | What it automates |
+| --- | --- | --- |
+| cert-manager | Issuer, ClusterIssuer, Certificate | Requests TLS certificates, stores them in Secrets, and renews them. |
+| Prometheus Operator | Prometheus, Alertmanager, ServiceMonitor, PrometheusRule | Runs Prometheus and Alertmanager and builds their configuration from objects. |
+| CloudNativePG | Cluster, Backup, ScheduledBackup | Runs PostgreSQL clusters with replicas, failover, and backups. |
+
+## How operators are installed
+
+An operator is a normal workload plus API extensions. There are three common ways to install one:
+
+- **Plain manifests**: one YAML file with everything, applied with `kubectl apply -f`.
+- **Helm chart**: the same objects as a chart, with values for customization. See [Helm install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+- **Operator Lifecycle Manager (OLM)**: a tool that runs in the cluster and installs and upgrades operators from a catalog. OpenShift uses it by default.
+
+Whatever the method, the same kinds of objects arrive in the cluster:
+
+| Object | Purpose |
+| --- | --- |
+| CustomResourceDefinitions | The new resource types. They are cluster-scoped. |
+| Deployment | The controller Pods, usually in a namespace of the operator. |
+| ServiceAccount, ClusterRoles, Roles, and bindings | The permissions that the controller needs to watch its custom resources and to manage other objects. |
+| Webhook configurations and a Service | Optional. Admission webhooks validate or default the custom resources, and conversion webhooks convert between CRD versions. |
+
+<Callout type="warning" title="An operator has wide permissions">
+An operator often gets cluster-wide rights, for example to read and write Secrets in every namespace. Install operators only from sources that you trust, and read the RBAC rules in the manifest before you apply it.
+</Callout>
+
+## Install cert-manager
+
+cert-manager is a good first operator because it is small and you see the result in seconds. This lesson uses release v1.22.0. Check the [cert-manager installation page](https://cert-manager.io/docs/installation/) for the current release.
+
+<Tabs labels={["kubectl apply", "Helm"]}>
+<Tab>
+
+The release manifest contains the CRDs and all components:
+
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
+```
+
+</Tab>
+<Tab>
+
+The chart is published in an OCI registry. The value `crds.enabled=true` tells the chart to install the CRDs too:
+
+```bash
+helm install \
+  cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.22.0 \
+  --namespace cert-manager \
+  --create-namespace \
+  --set crds.enabled=true
+```
+
+</Tab>
+</Tabs>
+
+Wait until the three Deployments are available, then look at what was installed:
+
+```bash
+kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=180s
+kubectl get pods -n cert-manager
+kubectl get crd | grep cert-manager.io
+kubectl api-resources --api-group=cert-manager.io
+```
+
+```text
+NAME                                       READY   STATUS    RESTARTS   AGE
+cert-manager-5c6866597-zw7kh               1/1     Running   0          2m
+cert-manager-cainjector-577f6d9fd7-tr77l   1/1     Running   0          2m
+cert-manager-webhook-787858fcdb-nlzsq      1/1     Running   0          2m
+```
+
+The `cert-manager` Pod is the controller. The `webhook` Pod validates the custom resources. The `cainjector` Pod puts CA certificates into webhook configurations. The webhook can need some more seconds after the Pods are `Running` before it accepts requests.
+
+## Use the operator
+
+You use an operator by creating its custom resources. cert-manager needs two objects for a certificate:
+
+- An **Issuer** (namespaced) or a **ClusterIssuer** (cluster-scoped) describes who signs certificates. The `selfSigned` type needs no other setup.
+- A **Certificate** describes the certificate that you want and the name of the Secret to store it in.
+
+```yaml title="web-tls.yaml"
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned
+  namespace: demo
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: web-tls
+  namespace: demo
+spec:
+  secretName: web-tls
+  dnsNames:
+    - web.demo.svc.cluster.local
+  issuerRef:
+    name: selfsigned
+    kind: Issuer
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f web-tls.yaml
+kubectl wait --for=condition=Ready certificate/web-tls -n demo --timeout=60s
+kubectl get issuer,certificate -n demo
+```
+
+The operator now does the work that you would do by hand with `openssl`:
+
+```mermaid From a Certificate to a Secret
+flowchart LR
+    cert["Certificate<br/>web-tls"] -->|"cert-manager creates"| req["CertificateRequest"]
+    issuer["Issuer<br/>selfsigned"] -->|"signs"| req
+    req -->|"signed certificate"| secret["Secret web-tls<br/>type kubernetes.io/tls"]
+    secret --> pod["Pod, Ingress, or Gateway<br/>uses the Secret"]
+```
+
+Look at the result:
+
+```bash
+kubectl get secret web-tls -n demo -o jsonpath='{.type}{"\n"}'
+kubectl get secret web-tls -n demo -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -ext subjectAltName -dates
+```
+
+The Secret has the type `kubernetes.io/tls` with the keys `tls.crt` and `tls.key`. You can mount it in a Pod or use it in an Ingress like any other TLS Secret (see [Secrets](/learn/kubernetes/configuration/secrets)).
+
+Now watch the reconcile loop. Delete the Secret and list it again after a few seconds:
+
+```bash
+kubectl delete secret web-tls -n demo
+kubectl get secret web-tls -n demo
+```
+
+cert-manager sees that the Secret of the Certificate is missing and issues a new certificate. It also renews the certificate before it expires. No person has to remember the date.
+
+## Inspect and troubleshoot
+
+When a custom resource does not work, start at the resource and go towards the controller.
+
+<Steps>
+
+### Read the status of the custom resource
+
+Most operators add a `READY` column and write conditions and events:
+
+```bash
+kubectl get certificate -n demo
+kubectl describe certificate web-tls -n demo
+```
+
+Read `Status.Conditions` (type, status, reason, message) and the `Events` at the end.
+
+### Follow the objects that the operator creates
+
+The events name the next object in the chain. For cert-manager that is a CertificateRequest, and its status often has the real error:
+
+```bash
+kubectl get certificaterequest -n demo
+kubectl describe certificaterequest -n demo
+kubectl get events -n demo --sort-by=.lastTimestamp
+```
+
+### Check the operator itself
+
+If the status is empty or does not change, the controller may not be running:
+
+```bash
+kubectl get pods -n cert-manager
+kubectl logs -n cert-manager deployment/cert-manager --tail=50
+```
+
+</Steps>
+
+| Symptom | Likely cause | Check |
+| --- | --- | --- |
+| `no matches for kind "Certificate" in version "cert-manager.io/v1"` | The CRDs are not installed, or the manifest uses a version that the CRD does not serve. | `kubectl get crd`, `kubectl api-resources --api-group=cert-manager.io` |
+| `failed calling webhook` when you create a custom resource | The webhook Pod of the operator is not ready or not reachable. | `kubectl get pods,endpointslices -n cert-manager` |
+| The object is created, but the status stays empty | The controller is not running or crashes. | `kubectl get pods`, `kubectl logs` in the namespace of the operator |
+| The controller log shows `is forbidden` | The ServiceAccount of the operator lacks an RBAC rule. | `kubectl auth can-i list secrets -A --as=system:serviceaccount:cert-manager:cert-manager` |
+| A custom resource stays in `Terminating` | A finalizer waits for a controller that is gone. | `kubectl get <kind> <name> -o jsonpath='{.metadata.finalizers}'` |
+
+## Upgrade and remove an operator
+
+CRDs are shared by the whole cluster, so treat them with care:
+
+- **One operator per CRD group.** Two installations of the same operator that watch the same objects work against each other.
+- **Read the upgrade notes.** A new release can stop serving an old version of its custom resources. Migrate your manifests first.
+- **Helm and CRDs.** Helm installs CRDs from the `crds/` directory of a chart, but it does not upgrade or delete them. Charts such as cert-manager therefore ship CRDs as templates behind a value like `crds.enabled`. [Helm advanced](/learn/kubernetes/helm-and-kustomize/helm-advanced) covers this.
+- **Remove in the reverse order.** Delete your custom resources while the controller still runs, so it can finish its cleanup. Then remove the operator. Delete the CRDs last, and only if you no longer need the objects, because this deletes every custom resource of those types.
+
+For cert-manager, `kubectl delete -f` with the release manifest also deletes the CRDs and with them all Certificates and Issuers. `helm uninstall` keeps the CRDs.
+
+## Build your own operator
+
+You write an operator when no existing one fits your application. Any program that can talk to the Kubernetes API can be a controller. Most operators are written in Go with **Kubebuilder** or the **Operator SDK**. Both generate the project layout, the CRD manifests from Go types, the RBAC rules, and the reconcile function that you fill in. Libraries for other languages exist too, for example Kopf for Python and the Java Operator SDK. The page [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) in the Kubernetes documentation lists them.
+
+<Callout type="exam">
+In the exams you install and use operators, you do not write them. Typical steps are: apply a manifest or install a Helm chart, list the new types with `kubectl get crd` and `kubectl api-resources`, read the fields with `kubectl explain`, create a custom resource, and read `kubectl describe` to see why it is not Ready. A new CRD is not served at once. If `kubectl apply` says `no matches for kind`, wait a few seconds and apply again.
+</Callout>
+
+## Practice
+
+<Lab title="Install an operator and repair a custom resource that is not Ready">
+
+1. Install cert-manager v1.22.0 from its release manifest and wait until all its Deployments are available.
+2. Create the namespace `lab` and apply this manifest:
+
+```yaml title="lab-cert.yaml"
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: lab-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api-tls
+  namespace: lab
+spec:
+  secretName: api-tls
+  dnsNames:
+    - api.lab.svc.cluster.local
+  issuerRef:
+    name: lab-selfsigned
+```
+
+3. The Certificate `api-tls` does not become Ready. Find the reason, repair the manifest, and make sure the Secret `api-tls` exists in the namespace `lab`.
+
+<Solution>
+
+Install the operator and wait for it:
+
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
+kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=180s
+```
+
+Apply the manifest and look at the Certificate:
+
+```bash
+kubectl create namespace lab
+kubectl apply -f lab-cert.yaml
+kubectl get certificate -n lab
+```
+
+```text
+NAME      READY   SECRET    AGE
+api-tls   False   api-tls   30s
+```
+
+The events of the Certificate say that cert-manager created a CertificateRequest. Follow the chain:
+
+```bash
+kubectl describe certificate api-tls -n lab
+kubectl describe certificaterequest -n lab
+```
+
+The CertificateRequest shows the reason. The output is similar to this:
+
+```text
+Status:
+  Conditions:
+    Message:  Referenced "Issuer" not found: issuer.cert-manager.io "lab-selfsigned" not found
+    Reason:   Pending
+    Status:   False
+    Type:     Ready
+```
+
+cert-manager looks for an **Issuer** named `lab-selfsigned` in the namespace `lab`, but the manifest created a **ClusterIssuer**. Check both:
+
+```bash
+kubectl get issuer -n lab
+kubectl get clusterissuer
+kubectl explain certificate.spec.issuerRef
+```
+
+`issuerRef.kind` has the default value `Issuer`. Add the kind to the Certificate:
+
+```yaml
+  issuerRef:
+    name: lab-selfsigned
+    kind: ClusterIssuer
+```
+
+Apply the file again and verify:
+
+```bash
+kubectl apply -f lab-cert.yaml
+kubectl wait --for=condition=Ready certificate/api-tls -n lab --timeout=60s
+kubectl get secret api-tls -n lab
+```
+
+The Certificate is now `Ready`, and the Secret `api-tls` has the type `kubernetes.io/tls`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- An operator is a CRD plus a controller that reconciles the custom resources. It automates the work of a person who operates the application.
+- An installation brings CRDs, a controller Deployment, RBAC objects, and often webhooks. You install it with plain manifests, a Helm chart, or OLM.
+- You use an operator through its custom resources. `kubectl api-resources` and `kubectl explain` show what you can create.
+- To troubleshoot, read the conditions and events of the custom resource, follow the objects that the operator creates, then check the Pods and logs of the controller.
+- Deleting a CRD deletes all its custom resources. Remove custom resources first, then the operator, and the CRDs last.
