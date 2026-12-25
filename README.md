@@ -74,7 +74,7 @@ The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CK
 ## Features
 
 - **Two languages.** One button switches the page between English and Vietnamese.
-- **Diagrams.** Official diagrams from kubernetes.io and Mermaid diagrams, with a full screen view.
+- **Diagrams.** Official diagrams from kubernetes.io and our own drawings in one clear style, with a full screen view.
 - **Labs.** Exam style tasks with a solution you open when you are ready.
 - **Practice.** A quiz in each lesson and a practice page with filters by exam and module.
 - **Exam map.** Each CKA and CKAD competency links to the lessons that cover it.
@@ -87,7 +87,7 @@ The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CK
 - [Next.js](https://nextjs.org/) and [React](https://react.dev/)
 - [TypeScript](https://www.typescriptlang.org/)
 - [Tailwind CSS](https://tailwindcss.com/)
-- [MDX](https://mdxjs.com/), [Shiki](https://shiki.style/), and [Mermaid](https://mermaid.js.org/)
+- [MDX](https://mdxjs.com/) and [Shiki](https://shiki.style/)
 - [MiniSearch](https://lucaong.github.io/minisearch/)
 - [Zod](https://zod.dev/)
 
@@ -121,6 +121,7 @@ Open <http://localhost:3000>.
 | `npm run format` | Format the code with Prettier |
 | `npm run validate` | Check lessons: structure, writing rules, quiz format, MDX syntax, language parity |
 | `npm run validate:strict` | Same checks, and fail on broken links between lessons and exam files |
+| `npm run diagrams:preview` | Draw diagrams of a lesson folder into an HTML page |
 | `npm run images:fetch` | Download the official diagrams listed in `official-images.json` |
 
 ## Project structure

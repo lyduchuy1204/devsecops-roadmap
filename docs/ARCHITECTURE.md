@@ -41,13 +41,25 @@ Every page is under `src/app/[locale]/`. The locale is `en` or `vi`.
 | Plugin | Job |
 | --- | --- |
 | `remark-gfm` | Tables and other GitHub Markdown features |
-| `remarkMermaid` (`src/lib/remark-mermaid.ts`) | Turns `mermaid` code blocks into the `Mermaid` component |
 | `rehype-slug` | Adds an id to each heading |
 | `rehype-pretty-code` | Syntax highlighting with Shiki, light and dark theme |
 
-`src/components/mdx/index.tsx` lists the components a lesson can use (`Callout`, `Figure`, `Steps`, `Tabs`, `Lab`, `Solution`). To add a component, add it there, add it to `ALLOWED_COMPONENTS` in `scripts/validate-content.mjs`, and document it in the content guide.
+`src/components/mdx/index.tsx` lists the components a lesson can use (`Callout`, `Figure`, `Diagram`, `Steps`, `Tabs`, `Lab`, `Solution`). To add a component, add it there, add it to `ALLOWED_COMPONENTS` in `scripts/validate-content.mjs`, and document it in the content guide.
 
 Lesson files are compiled to JavaScript during the build. Review MDX changes in pull requests like code.
+
+### Diagrams are data
+
+A diagram is a JSON file in the `diagrams/` folder of a lesson. `src/lib/diagram/` turns it into shapes, and the `Diagram` component writes them as an SVG on the server. The browser gets no diagram library.
+
+| File | Job |
+| --- | --- |
+| `schema.ts` | Shape of the JSON file |
+| `text.ts` | Width of text and line breaks, measured with the real font |
+| `geometry.ts` | Right angle lines, round corners, bridges, arrow heads |
+| `flow.ts`, `sequence.ts` | Layout, drawing, and checks of the two diagram types |
+
+Colors are CSS variables in `src/app/diagram.css`, so one SVG works in light and dark theme. `scripts/validate-diagrams.mjs` checks the layout in both languages. See the [diagram guide](DIAGRAM_GUIDE.md).
 
 ### Server components first
 
@@ -58,7 +70,6 @@ Pages and most components run on the server. A component has `"use client"` only
 | `SearchButton`, `SearchDialog` | Keyboard shortcut, search index in memory |
 | `LocaleSwitch`, `NavLinks`, `MobileMenu` | Current path, menu state |
 | `ThemeToggle` | Theme saved in `localStorage` |
-| `Mermaid` | Draws diagrams in the browser and follows the theme |
 | `Pre` (code block) | Copy button |
 | `ZoomDialog` | Full screen view of figures and diagrams |
 | `Tabs`, `Toc` | Selected tab, section in view |
