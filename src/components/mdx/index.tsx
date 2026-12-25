@@ -4,9 +4,11 @@ import type { ComponentProps, ReactNode } from "react"
 
 import { Callout, type CalloutType } from "@/components/mdx/Callout"
 import { Pre } from "@/components/mdx/CodeBlock"
+import { Diagram } from "@/components/mdx/Diagram"
 import { Figure } from "@/components/mdx/Figure"
 import { Mermaid } from "@/components/mdx/Mermaid"
 import { Tab, Tabs } from "@/components/mdx/Tabs"
+import type { LessonDiagrams } from "@/lib/diagram/load"
 import { getDictionary } from "@/lib/dictionary"
 import type { Locale } from "@/lib/i18n"
 
@@ -19,6 +21,10 @@ type CalloutProps = {
 }
 
 type FigureProps = Omit<ComponentProps<typeof Figure>, "sourceLabel" | "zoomLabels">
+
+type DiagramProps = {
+  name: string
+}
 
 type MermaidProps = Pick<ComponentProps<typeof Mermaid>, "chart" | "caption">
 
@@ -37,7 +43,7 @@ function linkedHeading(Tag: "h2" | "h3") {
   }
 }
 
-export function getMdxComponents(locale: Locale) {
+export function getMdxComponents(locale: Locale, diagrams: LessonDiagrams) {
   const labels = getDictionary(locale).lesson
   const zoomLabels = { open: labels.zoom, close: labels.close, zoomIn: labels.zoomIn, zoomOut: labels.zoomOut }
   const calloutTitles: Record<CalloutType, string> = {
@@ -110,6 +116,10 @@ export function getMdxComponents(locale: Locale) {
 
     Figure(props: FigureProps) {
       return <Figure {...props} sourceLabel={labels.source} zoomLabels={zoomLabels} />
+    },
+
+    Diagram({ name }: DiagramProps) {
+      return <Diagram diagram={diagrams[name]} locale={locale} zoomLabels={zoomLabels} />
     },
 
     Mermaid(props: MermaidProps) {

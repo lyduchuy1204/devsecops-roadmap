@@ -15,6 +15,8 @@ type Props = {
   title: string
   labels: ZoomLabels
   canvas?: "surface" | "white"
+  trigger?: "corner" | "inline"
+  contentWidth?: number
   cover?: boolean
   children: ReactNode
 }
@@ -24,7 +26,15 @@ const ZOOM_LEVELS = [1, 1.5, 2, 3]
 const toolbarButton =
   "grid size-9 place-items-center rounded-lg border border-border bg-surface text-fg transition-colors hover:border-primary disabled:opacity-40"
 
-export function ZoomDialog({ title, labels, canvas = "surface", cover = false, children }: Props) {
+export function ZoomDialog({
+  title,
+  labels,
+  canvas = "surface",
+  trigger = "corner",
+  contentWidth = 0,
+  cover = false,
+  children,
+}: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
   const [level, setLevel] = useState(0)
@@ -43,14 +53,24 @@ export function ZoomDialog({ title, labels, canvas = "surface", cover = false, c
   return (
     <>
       {cover ? (
-        <button type="button" onClick={show} aria-label={labels.open} className="absolute inset-0 cursor-zoom-in" />
+        <button
+          type="button"
+          onClick={show}
+          aria-label={labels.open}
+          tabIndex={-1}
+          aria-hidden="true"
+          className="absolute inset-0 cursor-zoom-in"
+        />
       ) : null}
       <button
         type="button"
         onClick={show}
         aria-label={labels.open}
         title={labels.open}
-        className="absolute top-2 right-2 grid size-8 place-items-center rounded-lg border border-border bg-surface/90 text-muted shadow-sm backdrop-blur transition-colors hover:border-primary hover:text-fg"
+        className={clsx(
+          "grid size-8 shrink-0 place-items-center rounded-lg border border-border text-muted transition-colors hover:border-primary hover:text-fg",
+          trigger === "corner" ? "absolute top-2 right-2 bg-surface/90 shadow-sm backdrop-blur" : "bg-surface",
+        )}
       >
         <Maximize2 className="size-4" />
       </button>
@@ -103,7 +123,10 @@ export function ZoomDialog({ title, labels, canvas = "surface", cover = false, c
                 canvas === "white" ? "bg-white" : "bg-surface",
               )}
             >
-              <div className="flex min-h-full items-center" style={{ width: `${zoom * 100}%` }}>
+              <div
+                className="flex min-h-full items-center"
+                style={{ width: `${zoom * 100}%`, minWidth: contentWidth * zoom }}
+              >
                 <div className="zoom-canvas w-full p-4 sm:p-6" data-fit={level === 0}>
                   {children}
                 </div>

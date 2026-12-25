@@ -6,7 +6,7 @@ import matter from "gray-matter"
 import remarkGfm from "remark-gfm"
 
 const LOCALES = ["en", "vi"]
-const ALLOWED_COMPONENTS = new Set(["Callout", "Figure", "Steps", "Tabs", "Tab", "Lab", "Solution"])
+const ALLOWED_COMPONENTS = new Set(["Callout", "Diagram", "Figure", "Steps", "Tabs", "Tab", "Lab", "Solution"])
 const CALLOUT_TYPES = new Set(["note", "tip", "warning", "exam"])
 const MIN_QUESTIONS = 3
 const MAX_DESCRIPTION_LENGTH = 180

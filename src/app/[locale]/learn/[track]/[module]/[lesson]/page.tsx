@@ -19,6 +19,7 @@ import {
   lessonPath,
   type Lesson,
 } from "@/lib/content"
+import { loadDiagrams } from "@/lib/diagram/load"
 import { format, getDictionary } from "@/lib/dictionary"
 import { isLocale, type Locale } from "@/lib/i18n"
 import { renderMdx } from "@/lib/mdx"
@@ -85,7 +86,7 @@ export default async function LessonPage({ params }: Props) {
 
   const dict = getDictionary(locale)
   const source = getLessonSource(lesson, locale)
-  const content = await renderMdx(source, locale)
+  const content = await renderMdx(source, locale, loadDiagrams(lesson.dir))
   const toc = extractToc(source)
   const { previous, next } = getNeighbors(track, lesson)
   const courseModule = track.modules.find((item) => item.slug === lesson.moduleSlug)

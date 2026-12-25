@@ -7,6 +7,7 @@ import rehypeSlug from "rehype-slug"
 import remarkGfm from "remark-gfm"
 
 import { getMdxComponents } from "@/components/mdx"
+import type { LessonDiagrams } from "@/lib/diagram/load"
 import type { Locale } from "@/lib/i18n"
 import { remarkMermaid } from "@/lib/remark-mermaid"
 
@@ -16,7 +17,7 @@ const prettyCodeOptions: PrettyCodeOptions = {
   defaultLang: "plaintext",
 }
 
-export async function renderMdx(source: string, locale: Locale) {
+export async function renderMdx(source: string, locale: Locale, diagrams: LessonDiagrams) {
   "use cache"
 
   const { default: Content } = await evaluate(source, {
@@ -25,5 +26,5 @@ export async function renderMdx(source: string, locale: Locale) {
     rehypePlugins: [rehypeSlug, [rehypePrettyCode, prettyCodeOptions]],
   })
 
-  return <Content components={getMdxComponents(locale)} />
+  return <Content components={getMdxComponents(locale, diagrams)} />
 }
