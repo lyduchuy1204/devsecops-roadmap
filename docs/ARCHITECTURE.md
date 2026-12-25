@@ -1,0 +1,110 @@
+# Architecture
+
+This document explains how the site is built, so you can find the right file to change.
+
+## Overview
+
+The site is a [Next.js](https://nextjs.org/) application (App Router). All content is in files in the `content/` folder. There is no database. During the build, Next.js reads the content and creates a static page for every lesson in every language.
+
+```mermaid
+flowchart LR
+    content["content/<br/>MDX and JSON files"] --> loader["src/lib/content.ts<br/>read and check files"]
+    loader --> pages["src/app/[locale]/<br/>pages"]
+    mdx["src/lib/mdx.tsx<br/>compile MDX"] --> pages
+    dict["src/i18n/<br/>interface text"] --> pages
+    pages --> html["Static HTML<br/>/en/... and /vi/..."]
+    html --> host["Vercel"]
+```
+
+## Main ideas
+
+### Content is data
+
+A track is a folder. A module is a folder. A lesson is a folder with four files. The folder names set the order and the URL. Adding a lesson does not need a code change.
+
+`src/lib/content-schema.ts` defines the shape of every content file with [Zod](https://zod.dev/). `src/lib/content.ts` reads the files, checks them against the schema, and returns typed objects (`Track`, `Module`, `Lesson`, `Question`, `Exam`).
+
+### Two languages in the URL
+
+Every page is under `src/app/[locale]/`. The locale is `en` or `vi`.
+
+- `src/proxy.ts` sends a visitor from `/` to `/en` or `/vi`. It uses the saved choice (cookie) or the browser language.
+- `src/lib/i18n.ts` lists the locales. To add a language, add it there, add a dictionary file, and add a `<locale>.mdx` file to each lesson.
+- `src/i18n/en.json` and `vi.json` hold the interface text. `getDictionary(locale)` returns one of them.
+- The language button (`LocaleSwitch`) keeps the current page and changes only the locale part of the path.
+- Lesson text is in `en.mdx` and `vi.mdx`. Text in JSON files uses `{ "en": "...", "vi": "..." }`.
+
+### Lessons are MDX
+
+`src/lib/mdx.tsx` compiles a lesson with these plugins:
+
+| Plugin | Job |
+| --- | --- |
+| `remark-gfm` | Tables and other GitHub Markdown features |
+| `remarkMermaid` (`src/lib/remark-mermaid.ts`) | Turns `mermaid` code blocks into the `Mermaid` component |
+| `rehype-slug` | Adds an id to each heading |
+| `rehype-pretty-code` | Syntax highlighting with Shiki, light and dark theme |
+
+`src/components/mdx/index.tsx` lists the components a lesson can use (`Callout`, `Figure`, `Steps`, `Tabs`, `Lab`, `Solution`). To add a component, add it there, add it to `ALLOWED_COMPONENTS` in `scripts/validate-content.mjs`, and document it in the content guide.
+
+Lesson files are compiled to JavaScript during the build. Review MDX changes in pull requests like code.
+
+### Server components first
+
+Pages and most components run on the server. A component has `"use client"` only when it needs the browser:
+
+| Client component | Why |
+| --- | --- |
+| `SearchButton`, `SearchDialog` | Keyboard shortcut, search index in memory |
+| `LocaleSwitch`, `NavLinks`, `MobileMenu` | Current path, menu state |
+| `ThemeToggle` | Theme saved in `localStorage` |
+| `Mermaid` | Draws diagrams in the browser and follows the theme |
+| `Pre` (code block) | Copy button |
+| `ZoomDialog` | Full screen view of figures and diagrams |
+| `Tabs`, `Toc` | Selected tab, section in view |
+| `QuestionCard`, `PracticeRunner` | Answers and score |
+| `LessonCheck`, `CompleteButton`, `CourseProgress` | Progress saved in `localStorage` |
+
+### Search
+
+`src/app/[locale]/search.json/route.ts` builds one JSON file for each language during the build. It has one entry for each lesson section. The browser downloads it when the visitor opens search for the first time and searches it with [MiniSearch](https://lucaong.github.io/minisearch/). Search ignores Vietnamese accents.
+
+### Practice and exams
+
+- `quiz.json` files are the single source of questions. The lesson page shows the questions of that lesson. The practice page loads all questions and filters them by exam and module.
+- `content/<track>/exams/<exam>.json` lists the domains and competencies of an exam and the lessons that cover each one. The exam page shows this map. `npm run validate:strict` fails when a competency has no lesson.
+
+To grow the practice area (timed mock exams, saved results, accounts), start from `src/components/practice/` and `src/lib/quiz.ts`.
+
+### Progress
+
+Completed lessons are saved in the browser in `localStorage` (`src/lib/progress.ts`). No data is sent to a server.
+
+## Routes
+
+| Path | File | Content |
+| --- | --- | --- |
+| `/[locale]` | `src/app/[locale]/page.tsx` | Home |
+| `/[locale]/roadmap` | `roadmap/page.tsx` | All stages and tracks |
+| `/[locale]/learn/[track]` | `learn/[track]/page.tsx` | Course overview |
+| `/[locale]/learn/[track]/[module]/[lesson]` | `learn/[track]/[module]/[lesson]/page.tsx` | Lesson |
+| `/[locale]/exams` | `exams/page.tsx` | Exam list |
+| `/[locale]/exams/[exam]` | `exams/[exam]/page.tsx` | Exam domains mapped to lessons |
+| `/[locale]/practice` | `practice/page.tsx` | Practice questions |
+| `/[locale]/contribute` | `contribute/page.tsx` | How to contribute |
+| `/[locale]/search.json` | `search.json/route.ts` | Search index |
+| `/sitemap.xml`, `/robots.txt` | `src/app/sitemap.ts`, `robots.ts` | For search engines |
+
+## Design
+
+Colors and fonts are CSS variables in `src/app/globals.css`. The brand colors are navy `#2a2b86` and gold `#fcaf16`. The text font is Montserrat and the code font is JetBrains Mono. Dark mode changes the variables through `data-theme="dark"` on the `<html>` element. `src/lib/theme.ts` reads and saves the choice.
+
+## Add a new track
+
+1. Add the track to `content/roadmap.json` with `"status": "planned"`.
+2. Create `content/<track>/track.json` and the `modules/` folder. Use the Kubernetes track as a model.
+3. Write lessons. Follow the [content guide](CONTENT_GUIDE.md).
+4. If the track has official diagrams, add `official-images.json` and run `npm run images:fetch <track>`.
+5. Change the status in `roadmap.json` to `"available"`.
+
+The home page, roadmap, search, practice page, and sitemap pick up the new track from the content folder.
