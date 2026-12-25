@@ -1,0 +1,101 @@
+---
+title: Chuyển một Ingress sang Gateway API
+---
+
+Ingress `shop` trong namespace `heron` đưa hai Service ra ngoài qua TLS. Team đang chuyển sang dùng Gateway API, và GatewayClass `heron` đã có sẵn. Lab này không chạy Gateway controller hay Ingress controller nào, vì vậy không có traffic đi qua và Gateway không bao giờ đạt trạng thái `Programmed`. Task này chỉ chấm nội dung của các object.
+
+1. Tạo Gateway `shop-gateway` trong namespace `heron` với GatewayClass `heron`. Gateway có một listener `https` dùng protocol `HTTPS` trên port `443`. Listener phục vụ đúng host name của Ingress và kết thúc TLS bằng chính certificate mà Ingress đang dùng.
+2. Tạo HTTPRoute `shop` trong cùng namespace và gắn vào Gateway này. HTTPRoute có cùng host name và gửi hai path tới đúng các Service và port như trong Ingress. Mỗi path giữ nguyên kiểu so khớp.
+3. Xóa Ingress `shop`.
+
+<Solution>
+
+Hãy đọc Ingress trước và lưu lại, vì ở bước cuối bạn sẽ xóa nó. Danh sách Service cho biết các số port.
+
+```bash
+kubectl -n heron get ingress shop -o yaml > ingress.yaml
+cat ingress.yaml
+kubectl -n heron get services
+```
+
+Mỗi phần của Ingress đều có chỗ tương ứng trong Gateway API:
+
+| Ingress | Gateway API |
+| --- | --- |
+| `spec.tls[].secretName` | `tls.certificateRefs` của listener |
+| `spec.rules[].host` | `hostname` của listener và `hostnames` của HTTPRoute |
+| `pathType: Prefix` | `type: PathPrefix` |
+| `pathType: Exact` | `type: Exact` |
+| `backend.service` | `backendRefs` |
+
+Ingress gọi port của Service `payment` bằng tên `api`. Trong `backendRefs` bạn chỉ ghi được số, vì vậy hãy dùng số port của Service là `9000`.
+
+Không có lệnh `kubectl create` cho các kind này. Hãy copy một ví dụ trong tài liệu Gateway API rồi chỉnh sửa.
+
+```yaml title="gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gateway
+  namespace: heron
+spec:
+  gatewayClassName: heron
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: shop.heron.example
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: shop-tls
+```
+
+```yaml title="route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: heron
+spec:
+  parentRefs:
+    - name: shop-gateway
+      sectionName: https
+  hostnames:
+    - shop.heron.example
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /pay
+      backendRefs:
+        - name: payment
+          port: 9000
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: storefront
+          port: 80
+```
+
+Apply cả hai file. API server kiểm tra tên field và giá trị, nên lỗi ở bước này cho thấy bạn đã gõ sai.
+
+```bash
+kubectl apply -f gateway.yaml -f route.yaml
+kubectl -n heron describe gateway shop-gateway
+kubectl -n heron describe httproute shop
+```
+
+So sánh các object với `ingress.yaml` thêm một lần nữa, rồi xóa Ingress.
+
+```bash
+kubectl -n heron delete ingress shop
+kubectl -n heron get gateway,httproute,ingress
+```
+
+Trên cluster có controller, hãy chờ Gateway báo `Programmed=True` và HTTPRoute báo `Accepted=True` rồi mới xóa Ingress. Một lỗi thường gặp là ghi `targetPort` của Service vào `backendRefs`. Field này cần `port` của Service.
+
+</Solution>

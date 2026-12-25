@@ -1,0 +1,53 @@
+---
+title: Renew the certificate of the API server
+---
+
+The monitoring reports that the serving certificate of the API server expires in a few days. The control plane node is `ops-control-plane`. Open a shell on it with `docker exec -it ops-control-plane bash`.
+
+1. Before you change anything, use kubeadm to get the table with the expiration dates of all certificates. Write it to `~/cka-mock-2/2/expiration.txt` on your computer.
+2. Renew the certificate `apiserver` with kubeadm. Do not renew any other certificate.
+3. The running API server must use the new certificate. At the end, the cluster must be healthy.
+
+<Solution>
+
+kubeadm shows all certificates that it manages. Run the command from your computer, so that the output goes directly into the file.
+
+```bash
+docker exec ops-control-plane kubeadm certs check-expiration > ~/cka-mock-2/2/expiration.txt
+cat ~/cka-mock-2/2/expiration.txt
+```
+
+The row `apiserver` has only a few days in the column `RESIDUAL TIME`. The names in the first column are also the arguments of `kubeadm certs renew`. `renew all` would change every certificate, and the task does not allow that.
+
+```bash
+docker exec ops-control-plane kubeadm certs renew apiserver
+```
+
+The file is new, but the API server started with the old one. Restart it. It is a static Pod, so `kubectl delete pod` does not restart the container. Move the manifest out of the folder, wait until the kubelet has stopped the container, and move the manifest back.
+
+```bash
+docker exec ops-control-plane mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+docker exec ops-control-plane sh -c 'while crictl ps -q --name kube-apiserver | grep -q .; do sleep 2; done'
+docker exec ops-control-plane mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+```
+
+`kubectl` does not work for up to a minute. This is normal. Wait until the API server is ready again.
+
+```bash
+until kubectl get --raw /readyz 2>/dev/null; do sleep 2; done
+kubectl wait --for=condition=Ready node/ops-control-plane --timeout=60s
+```
+
+The API server also loads a new serving certificate by itself after about a minute. Other components and certificates do not all do this, so the kubeadm documentation tells you to restart the control plane Pods after a renewal. Do it every time, and you do not have to remember the exceptions.
+
+Prove the result. The first command reads the file, the second one asks the running server. Both must show the same date, one year from now.
+
+```bash
+docker exec ops-control-plane openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate
+docker exec ops-control-plane sh -c 'echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate'
+kubectl get nodes
+```
+
+A common mistake is to look only at `kubeadm certs check-expiration` after the renewal. It reads the files on the disk and says nothing about the running process.
+
+</Solution>

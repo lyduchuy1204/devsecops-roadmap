@@ -1,0 +1,92 @@
+---
+title: Settings and a password for a Pod
+---
+
+The application `billing` runs in the namespace `ladoga`. It needs settings and the password of its database. The files `rules.conf` and `password.txt` are in `~/cka-mock-2/5/`.
+
+1. Create a ConfigMap `billing-config` with the keys `CURRENCY=VND` and `RETRIES=3`, and with the content of `rules.conf` under the key `rules.conf`. Make it immutable.
+2. Create a Secret `billing-db` with the key `username` and the value `billing`, and with the content of `password.txt` under the key `password`.
+3. Create a Pod `billing` with one container, the image `busybox:1.36`, and the command `sleep 1d`.
+4. The container has the environment variable `CURRENCY` from the ConfigMap and the variable `DB_USER` from the key `username` of the Secret. `RETRIES` is not a variable in the container.
+5. The folder `/etc/billing` in the container has only the file `rules.conf` from the ConfigMap. The folder `/etc/billing-db` has only the file `password` from the Secret, with the mode `0400`.
+
+<Solution>
+
+Create the objects from the command line. `--from-file=rules.conf` uses the file name as the key. `--from-file=password=password.txt` takes the content of the file and lets you choose the name of the key.
+
+```bash
+kubectl -n ladoga create configmap billing-config --from-literal=CURRENCY=VND --from-literal=RETRIES=3 --from-file=rules.conf
+kubectl -n ladoga describe configmap billing-config
+kubectl -n ladoga patch configmap billing-config --type merge -p '{"immutable":true}'
+kubectl -n ladoga create secret generic billing-db --from-literal=username=billing --from-file=password=password.txt
+```
+
+Check the data before you set `immutable`. After that, you can only delete the ConfigMap and create it again.
+
+Generate the Pod, then add the variables and the volumes.
+
+```bash
+kubectl -n ladoga run billing --image=busybox:1.36 --dry-run=client -o yaml --command -- sleep 1d
+```
+
+`envFrom` would turn every key into a variable, also `RETRIES`. Here you need single keys, so use `env` with `valueFrom`. In the volumes, `items` selects the keys that become files.
+
+```yaml title="billing.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: billing
+  namespace: ladoga
+spec:
+  containers:
+    - name: billing
+      image: busybox:1.36
+      command: ["sleep", "1d"]
+      env:
+        - name: CURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: billing-config
+              key: CURRENCY
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: billing-db
+              key: username
+      volumeMounts:
+        - name: rules
+          mountPath: /etc/billing
+        - name: password
+          mountPath: /etc/billing-db
+          readOnly: true
+  volumes:
+    - name: rules
+      configMap:
+        name: billing-config
+        items:
+          - key: rules.conf
+            path: rules.conf
+    - name: password
+      secret:
+        secretName: billing-db
+        defaultMode: 0400
+        items:
+          - key: password
+            path: password
+```
+
+```bash
+kubectl apply -f billing.yaml
+kubectl -n ladoga wait --for=condition=Ready pod/billing --timeout=120s
+```
+
+Check the variables and the files in the container. The files of a volume are symbolic links, so you need `ls -L` to see the mode of the real file.
+
+```bash
+kubectl -n ladoga exec billing -- printenv CURRENCY DB_USER
+kubectl -n ladoga exec billing -- ls -L -l /etc/billing /etc/billing-db
+```
+
+A common mistake is the name of the field: a `configMap` volume has `name`, a `secret` volume has `secretName`. Another one is a line break at the end of the password when you copy it by hand. It becomes part of the value, and the login fails.
+
+</Solution>

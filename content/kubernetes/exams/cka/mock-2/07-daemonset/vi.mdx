@@ -1,0 +1,81 @@
+---
+title: Theo dõi thư mục log của mọi node
+---
+
+Ổ đĩa của một số node từng bị đầy vì log. Cần có một agent nhỏ in ra dung lượng thư mục log của từng node. Làm việc trong namespace `como`.
+
+1. Tạo DaemonSet `log-size` dùng image `busybox:1.36`. Container của nó chạy `sh -c 'while true; do du -s /host/log; sleep 60; done'`.
+2. Mỗi node chạy một Pod, kể cả control plane node. Đừng thay đổi taint của các node.
+3. Container đọc được thư mục `/var/log` của node tại `/host/log` nhưng không ghi được vào đó.
+4. Container có request `10m` CPU và `16Mi` memory, cùng memory limit `32Mi`.
+5. Khi cập nhật, DaemonSet thay Pod trên tối đa 2 node cùng lúc.
+
+<Solution>
+
+`kubectl create` không có lệnh cho DaemonSet. Hãy sinh manifest của một Deployment, đổi `kind` thành `DaemonSet`, rồi xóa `replicas`, `strategy` và `status`.
+
+```bash
+kubectl -n como create deployment log-size --image=busybox:1.36 --dry-run=client -o yaml
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'
+```
+
+Lệnh thứ hai cho thấy vì sao mặc định DaemonSet không chạy trên mọi node: control plane node có một taint. Pod template cần toleration cho đúng taint này.
+
+```yaml title="log-size.yaml"
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-size
+  namespace: como
+spec:
+  selector:
+    matchLabels:
+      app: log-size
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 2
+  template:
+    metadata:
+      labels:
+        app: log-size
+    spec:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: log-size
+          image: busybox:1.36
+          command: ["sh", "-c", "while true; do du -s /host/log; sleep 60; done"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: logs
+              mountPath: /host/log
+              readOnly: true
+      volumes:
+        - name: logs
+          hostPath:
+            path: /var/log
+            type: Directory
+```
+
+`maxUnavailable` mặc định là 1, nên việc cập nhật diễn ra lần lượt trên từng node. Với giá trị 2, việc cập nhật nhanh hơn, nhưng hai node sẽ không có agent trong một thời gian ngắn.
+
+```bash
+kubectl apply -f log-size.yaml
+kubectl -n como rollout status daemonset/log-size --timeout=120s
+kubectl -n como get pods -o wide
+kubectl -n como logs -l app=log-size --prefix
+```
+
+Cột `NODE` phải hiện mỗi node đúng một lần, và Pod nào cũng in ra một dung lượng. Nếu thiếu control plane node, hãy so sánh toleration với taint.
+
+Lỗi thường gặp là đặt `readOnly: true` trong phần volume. Volume `hostPath` không có field này. Nó thuộc về `volumeMounts`.
+
+</Solution>

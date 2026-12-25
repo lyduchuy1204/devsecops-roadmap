@@ -1,0 +1,85 @@
+---
+title: Cấp quyền truy cập cho developer mới
+---
+
+Developer `mira` vừa vào team `baikal`. Cô ấy đã tạo một private key và một certificate request với username `mira`. Cả hai file nằm trong `~/cka-mock-2/1/`: `mira.key` và `mira.csr`.
+
+1. Tạo CertificateSigningRequest `mira` từ `mira.csr`. Object này yêu cầu một client certificate dùng với API server, có hiệu lực 7 ngày. Duyệt yêu cầu đó.
+2. Lưu certificate đã ký vào `~/cka-mock-2/1/mira.crt` ở định dạng PEM.
+3. Tạo Role `pod-reader` trong namespace `baikal`. Role này cho phép `get`, `list` và `watch` trên Pod, và `get` trên log của Pod. Gắn Role cho user `mira` bằng RoleBinding `pod-reader`.
+4. Tạo file kubeconfig `~/cka-mock-2/1/mira.kubeconfig` cho cluster này. Current context của file dùng user `mira` với certificate của cô ấy và namespace `baikal`, nhờ vậy `kubectl --kubeconfig ~/cka-mock-2/1/mira.kubeconfig get pods` chạy được mà không cần thêm flag nào.
+
+<Solution>
+
+Trong Kubernetes không có object cho user. User là tên ghi trong một certificate do cluster CA ký. Bạn đưa certificate request vào object ở dạng base64, viết trên một dòng. 7 ngày là 604800 giây.
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: mira
+spec:
+  request: $(base64 < mira.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 604800
+  usages:
+    - client auth
+EOF
+```
+
+Bạn không cần nhớ manifest này. Hãy tìm "Issue a Certificate for a Kubernetes API Client" trên kubernetes.io rồi copy.
+
+Duyệt yêu cầu, chờ signer ghi certificate rồi lưu lại. Hãy làm liền một mạch, vì cluster tự xóa yêu cầu đã duyệt sau một giờ.
+
+```bash
+kubectl certificate approve mira
+kubectl wait --for=jsonpath='{.status.certificate}' csr/mira --timeout=60s
+kubectl get csr mira -o jsonpath='{.status.certificate}' | base64 -d > mira.crt
+```
+
+Log của Pod là subresource `pods/log`. Rule cho `pods` không bao gồm subresource này, nên Role cần hai rule.
+
+```yaml title="role.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: baikal
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+```
+
+```bash
+kubectl apply -f role.yaml
+kubectl -n baikal create rolebinding pod-reader --role=pod-reader --user=mira
+```
+
+Một kubeconfig cần ba phần: cluster, user và context nối hai phần đó với nhau. Hãy lấy địa chỉ và CA của cluster từ kubeconfig của chính bạn. `--embed-certs=true` đưa nội dung các file vào thẳng kubeconfig, nên kubeconfig này dùng được cả ở thư mục khác lẫn trên máy khác.
+
+```bash
+kubectl config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+SERVER="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+
+kubectl config --kubeconfig=mira.kubeconfig set-cluster baikal --server="$SERVER" --certificate-authority=ca.crt --embed-certs=true
+kubectl config --kubeconfig=mira.kubeconfig set-credentials mira --client-certificate=mira.crt --client-key=mira.key --embed-certs=true
+kubectl config --kubeconfig=mira.kubeconfig set-context mira --cluster=baikal --user=mira --namespace=baikal
+kubectl config --kubeconfig=mira.kubeconfig use-context mira
+```
+
+Hãy kiểm tra với danh tính `mira`, đừng dùng quyền quản trị viên. Lệnh đầu tiên hiện tên của cô ấy, lệnh thứ hai chạy được, còn lệnh cuối in ra `no`.
+
+```bash
+kubectl --kubeconfig=mira.kubeconfig auth whoami
+kubectl --kubeconfig=mira.kubeconfig get pods
+kubectl --kubeconfig=mira.kubeconfig auth can-i delete pods
+```
+
+Lỗi thường gặp là dừng lại sau `set-context`. Nếu thiếu `use-context`, file không có current context và `kubectl` sẽ thử kết nối tới `localhost:8080`.
+
+</Solution>

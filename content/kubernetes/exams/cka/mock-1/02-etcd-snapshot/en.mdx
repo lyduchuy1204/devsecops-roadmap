@@ -1,0 +1,58 @@
+---
+title: Back up etcd and test a restore
+---
+
+Nobody has a backup of the etcd that runs on `ops-control-plane`. Open a shell on this node with `docker exec -it ops-control-plane bash`. The tools `etcdctl` and `etcdutl` are in `/usr/local/bin`. etcd listens on `https://127.0.0.1:2379`, and its certificates are in `/etc/kubernetes/pki/etcd`.
+
+1. Save a snapshot of the running etcd to the file `/var/backups/etcd/ops.db` on the node.
+2. Write the revision and the total number of keys of this snapshot to `~/cka-mock-1/2/snapshot.txt` on your computer. The file has two lines: `revision=<number>` and `keys=<number>`.
+3. Test the backup: restore it into the new data directory `/var/lib/etcd-drill` on the node.
+
+The running etcd keeps its data directory `/var/lib/etcd`, and the cluster must work at the end.
+
+<Solution>
+
+etcd accepts only clients with a certificate. Read the paths from the manifest of the static Pod, so you do not have to guess them.
+
+```bash
+docker exec ops-control-plane grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file|data-dir)=' /etc/kubernetes/manifests/etcd.yaml
+```
+
+`etcdctl` talks to the running etcd, so it takes the snapshot. It does not create missing directories, so create the directory first.
+
+```bash
+docker exec ops-control-plane mkdir -p /var/backups/etcd
+docker exec ops-control-plane etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /var/backups/etcd/ops.db
+```
+
+`etcdutl` works on files. It needs no endpoint and no certificate.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot status /var/backups/etcd/ops.db --write-out table
+```
+
+You can type the two numbers into the file by hand. The next command does the same. The short output of `etcdutl` has the hash, the revision, and the number of keys, separated by commas.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot status /var/backups/etcd/ops.db |
+  awk -F', ' '{print "revision=" $2 "\nkeys=" $3}' > ~/cka-mock-1/2/snapshot.txt
+cat ~/cka-mock-1/2/snapshot.txt
+```
+
+The restore builds a new data directory from the snapshot. It does not touch the running etcd, so nothing has to stop. The directory must not exist before.
+
+```bash
+docker exec ops-control-plane etcdutl snapshot restore /var/backups/etcd/ops.db --data-dir /var/lib/etcd-drill
+docker exec ops-control-plane ls /var/lib/etcd-drill/member
+kubectl get --raw /readyz
+```
+
+A common mistake is to go one step too far and to change the `hostPath` of the volume `etcd-data` in `etcd.yaml`. That step belongs to a real recovery. This task asks only for a test, so the manifest stays as it is.
+
+Watch where you write each file. The snapshot belongs on the node, but `snapshot.txt` belongs on your computer. In a shell on the node, `~` is the home directory of the node.
+
+</Solution>

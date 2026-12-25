@@ -1,0 +1,85 @@
+---
+title: Give a new developer access
+---
+
+The developer `mira` joins the team `baikal`. She created a private key and a certificate request with the user name `mira`. Both files are in `~/cka-mock-2/1/`: `mira.key` and `mira.csr`.
+
+1. Create a CertificateSigningRequest `mira` from `mira.csr`. It asks for a client certificate for the API server that is valid for 7 days. Approve it.
+2. Save the signed certificate in PEM format to `~/cka-mock-2/1/mira.crt`.
+3. Create a Role `pod-reader` in the namespace `baikal`. It allows `get`, `list`, and `watch` on Pods, and `get` on the logs of Pods. Bind it to the user `mira` with a RoleBinding `pod-reader`.
+4. Create the kubeconfig file `~/cka-mock-2/1/mira.kubeconfig` for this cluster. Its current context uses the user `mira` with her certificate and the namespace `baikal`, so `kubectl --kubeconfig ~/cka-mock-2/1/mira.kubeconfig get pods` works without more flags.
+
+<Solution>
+
+A user is not an object in Kubernetes. It is the name in a certificate that the cluster CA signed. The request goes into the object as base64 on one line. 7 days are 604800 seconds.
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: mira
+spec:
+  request: $(base64 < mira.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 604800
+  usages:
+    - client auth
+EOF
+```
+
+You do not have to remember this manifest. Search kubernetes.io for "Issue a Certificate for a Kubernetes API Client" and copy it.
+
+Approve the request, wait until the signer writes the certificate, and save it. Do this in one go: the cluster deletes an approved request after one hour.
+
+```bash
+kubectl certificate approve mira
+kubectl wait --for=jsonpath='{.status.certificate}' csr/mira --timeout=60s
+kubectl get csr mira -o jsonpath='{.status.certificate}' | base64 -d > mira.crt
+```
+
+The logs of a Pod are the subresource `pods/log`. A rule for `pods` does not include it, so this Role has two rules.
+
+```yaml title="role.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: baikal
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+```
+
+```bash
+kubectl apply -f role.yaml
+kubectl -n baikal create rolebinding pod-reader --role=pod-reader --user=mira
+```
+
+A kubeconfig needs three parts: a cluster, a user, and a context that connects them. Copy the address and the CA of the cluster from your own kubeconfig. `--embed-certs=true` puts the content of the files into the kubeconfig, so the file also works in another folder or on another computer.
+
+```bash
+kubectl config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+SERVER="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+
+kubectl config --kubeconfig=mira.kubeconfig set-cluster baikal --server="$SERVER" --certificate-authority=ca.crt --embed-certs=true
+kubectl config --kubeconfig=mira.kubeconfig set-credentials mira --client-certificate=mira.crt --client-key=mira.key --embed-certs=true
+kubectl config --kubeconfig=mira.kubeconfig set-context mira --cluster=baikal --user=mira --namespace=baikal
+kubectl config --kubeconfig=mira.kubeconfig use-context mira
+```
+
+Test as `mira`, not as administrator. The first command shows her name, the second one works, and the last one prints `no`.
+
+```bash
+kubectl --kubeconfig=mira.kubeconfig auth whoami
+kubectl --kubeconfig=mira.kubeconfig get pods
+kubectl --kubeconfig=mira.kubeconfig auth can-i delete pods
+```
+
+A common mistake is to stop after `set-context`. Without `use-context` the file has no current context, and `kubectl` tries to connect to `localhost:8080`.
+
+</Solution>

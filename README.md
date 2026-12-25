@@ -54,7 +54,7 @@ Each lesson follows the same rules:
 
 ## Kubernetes track
 
-The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 69 lessons.
+The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 70 lessons.
 
 | Module | Topics |
 | --- | --- |
@@ -76,6 +76,7 @@ The first track covers the full [CKA](content/kubernetes/exams/cka.json) and [CK
 - **Two languages.** One button switches the page between English and Vietnamese.
 - **Diagrams.** Official diagrams from kubernetes.io and our own drawings in one clear style, with a full screen view.
 - **Labs.** Exam style tasks with a solution you open when you are ready.
+- **Mock exams.** CKA tasks on real clusters, with a timer, automatic scoring, and a score for each domain. Every solution is tested in GitHub Actions. See [labs](labs/README.md).
 - **Practice.** A quiz in each lesson and a practice page with filters by exam and module.
 - **Exam map.** Each CKA and CKAD competency links to the lessons that cover it.
 - **Search.** Full text search in the browser, with or without Vietnamese accents.
@@ -134,9 +135,10 @@ Open <http://localhost:3000>.
 │   ├── roadmap.json          Stages and tracks of the roadmap
 │   └── kubernetes/
 │       ├── track.json
-│       ├── exams/            Exam domains mapped to lessons
+│       ├── exams/            Exam domains mapped to lessons, and mock exams
 │       └── modules/          Modules and lessons
 ├── docs/                     Guides for contributors
+├── labs/                     Clusters and scripts for the mock exams
 ├── public/images/            Images used in lessons
 ├── scripts/                  Content validation and image download
 └── src/
@@ -157,7 +159,8 @@ A lesson is a folder with four files: `en.mdx`, `vi.mdx`, `meta.json`, and `quiz
 - [ ] AWS and Cloudflare
 - [ ] Terraform, CI/CD, and GitOps
 - [ ] Observability and DevSecOps practices
-- [ ] Timed mock exams
+- [x] Mock exams for CKA
+- [ ] Mock exams for CKAD
 
 The full plan is in [content/roadmap.json](content/roadmap.json). Open an [issue](https://github.com/lyduchuy1204/devsecops-roadmap/issues) to propose a track or offer to write one.
 

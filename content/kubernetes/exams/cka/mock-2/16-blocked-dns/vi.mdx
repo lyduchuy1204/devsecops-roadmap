@@ -1,0 +1,85 @@
+---
+title: Shop không gọi được backend
+---
+
+Deployment `shop` trong namespace `walrus` cứ vài giây lại gọi backend tại `http://stock`. Mọi request đều lỗi. Hai Deployment `stock` và `vault` chạy trong cùng namespace và đều healthy.
+
+1. Làm cho request thành công. Lệnh `kubectl -n walrus exec deployment/shop -- wget -qO- http://stock` phải in ra `stock ok`.
+2. Security team giới hạn những gì `shop` được phép gọi tới, và giới hạn này phải được giữ nguyên. Sau khi bạn sửa, `shop` vẫn không kết nối được tới bất kỳ ứng dụng nào khác, ví dụ `vault`.
+
+Không thay đổi Deployment hay Service nào.
+
+<Solution>
+
+Hãy đọc nguyên văn lỗi của request. Lỗi đó cho biết bước nào thất bại.
+
+```bash
+kubectl -n walrus logs deployment/shop --tail=5
+kubectl -n walrus get pods,services,endpointslices
+kubectl -n walrus exec deployment/shop -- nslookup stock.walrus.svc.cluster.local
+```
+
+Service `stock` có endpoint, nhưng `shop` không nhận được câu trả lời từ DNS server. Các Pod khác trong cluster vẫn phân giải được tên, nên CoreDNS không có vấn đề. Có thứ gì đó chặn traffic của Pod này: hãy tìm NetworkPolicy.
+
+```bash
+kubectl -n walrus get networkpolicies
+kubectl -n walrus describe networkpolicy shop-egress
+kubectl -n walrus get service stock -o yaml
+```
+
+Policy chọn các Pod của `shop` và cho phép một luồng duy nhất: TCP port 80 tới các Pod của `stock`. Ở đây có hai vấn đề.
+
+- Không có rule nào cho phép DNS. Policy có type `Egress` chặn mọi thứ mà nó không liệt kê, kể cả query tới CoreDNS.
+- Port bị sai. Policy thấy packet sau khi địa chỉ của Service đã được đổi thành địa chỉ của Pod, nên nó cần port của Pod. Service dùng port 80, còn container lắng nghe trên 8080.
+
+Nếu bạn chỉ sửa DNS, lỗi sẽ đổi từ `bad address` sang timeout. Hãy sửa cả hai trong cùng một policy.
+
+```yaml title="shop-egress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shop-egress
+  namespace: walrus
+spec:
+  podSelector:
+    matchLabels:
+      app: shop
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: stock
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+```bash
+kubectl apply -f shop-egress.yaml
+sleep 5
+kubectl -n walrus exec deployment/shop -- wget -qO- http://stock
+```
+
+Hãy kiểm tra cả phần bị giới hạn. Request dưới đây phải thất bại.
+
+```bash
+kubectl -n walrus exec deployment/shop -- timeout 5 wget -qO- http://vault || echo "vault is blocked"
+```
+
+Lỗi thường gặp là xóa policy hoặc thêm một rule rỗng `- {}`. Request sẽ thành công, nhưng khi đó `shop` gọi được mọi nơi. Một lỗi khác là đặt thêm dấu gạch đầu dòng trước `podSelector` trong rule cho DNS. Dấu này biến "các CoreDNS Pod trong `kube-system`" thành "mọi Pod trong `kube-system`, hoặc các Pod có label này trong `walrus`".
+
+</Solution>

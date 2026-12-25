@@ -1,0 +1,77 @@
+---
+title: Expose a Deployment inside and outside
+---
+
+The Deployment `tracker` in the namespace `kestrel` serves HTTP on port `8090` of its container. Nothing in the manifest declares this port, and no Service exists.
+
+1. Declare the container port `8090` in the Deployment `tracker` with the name `http`.
+2. Create a Service `tracker` of the type `ClusterIP`. It listens on port `80` and sends the traffic to the container port by its name.
+3. Create a Service `tracker-public` of the type `NodePort`. It also listens on port `80`, sends the traffic to the container port by its name, and uses the node port `31390`.
+4. Send a request from the node `cka-control-plane` to the node port `31390` of the node `cka-worker`. Write the answer of the application to `~/cka-mock-1/10/response.txt`.
+
+<Solution>
+
+Look at the Deployment first: the name of the container and the labels of the Pods.
+
+```bash
+kubectl -n kestrel get deployment tracker -o yaml
+```
+
+In the exam, run `kubectl -n kestrel edit deployment tracker` and add the list `ports` to the container. The same change with one command:
+
+```bash
+kubectl -n kestrel patch deployment tracker --patch '{"spec":{"template":{"spec":{"containers":[{"name":"tracker","ports":[{"name":"http","containerPort":8090}]}]}}}}'
+kubectl -n kestrel rollout status deployment tracker --timeout=120s
+```
+
+`kubectl expose` copies the selector of the Deployment, so the Service always selects the right Pods. A named target port keeps the Service correct when the port number changes later.
+
+```bash
+kubectl -n kestrel expose deployment tracker --port=80 --target-port=http
+```
+
+`kubectl expose` has no flag for the node port. Let the command write the manifest, then add the line `nodePort`.
+
+```bash
+kubectl -n kestrel expose deployment tracker --name=tracker-public --port=80 --target-port=http --type=NodePort --dry-run=client -o yaml
+```
+
+```yaml title="tracker-public.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: tracker-public
+  namespace: kestrel
+spec:
+  type: NodePort
+  selector:
+    app: tracker
+    tier: backend
+  ports:
+    - port: 80
+      targetPort: http
+      nodePort: 31390
+```
+
+```bash
+kubectl apply -f tracker-public.yaml
+kubectl -n kestrel get services,endpointslices
+```
+
+Each EndpointSlice must list two addresses with port `8090`. Test the ClusterIP Service by its name from a temporary Pod.
+
+```bash
+kubectl -n kestrel run tmp --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://tracker
+```
+
+Then send the request to the node port. Every node answers on this port, also a node without a Pod of the Service.
+
+```bash
+NODE_IP=$(kubectl get node cka-worker -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+docker exec cka-control-plane curl -s "http://$NODE_IP:31390" > ~/cka-mock-1/10/response.txt
+cat ~/cka-mock-1/10/response.txt
+```
+
+A common mistake is `kubectl create service nodeport tracker-public`. It has the flag `--node-port`, but it sets the selector `app=tracker-public`. No Pod has this label, so the Service has no endpoints until you correct the selector.
+
+</Solution>

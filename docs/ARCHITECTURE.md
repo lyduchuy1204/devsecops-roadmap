@@ -89,7 +89,19 @@ Pages and most components run on the server. A component has `"use client"` only
 - `quiz.json` files are the single source of questions. The lesson page shows the questions of that lesson. The practice page loads all questions and filters them by exam and module.
 - `content/<track>/exams/<exam>.json` lists the domains and competencies of an exam and the lessons that cover each one. The exam page shows this map. `npm run validate:strict` fails when a competency has no lesson.
 
-To grow the practice area (timed mock exams, saved results, accounts), start from `src/components/practice/` and `src/lib/quiz.ts`.
+### Mock exams
+
+A mock exam is a folder of tasks in `content/<track>/exams/<exam>/<mock>/`. The website and the lab share these files:
+
+| Part | Job |
+| --- | --- |
+| `labs/exam.sh` | Creates kind clusters, runs `setup.sh` of each task, and scores with `check.sh` |
+| `src/app/[locale]/exams/[exam]/[mock]/` | Shows the tasks with a timer. Solutions stay hidden until the reader finishes |
+| `src/lib/mock-session.ts` | Keeps the running exam in `localStorage`, so a reload does not stop the timer |
+| `src/lib/mock-exam.ts` | Reads the result code of the script and computes the score of each domain |
+| `scripts/test-mock-exam.mjs` | Runs the code blocks of each solution on a real cluster. The workflow `labs.yml` starts it for every change |
+
+The website never talks to the clusters. The script prints a result code, and the reader pastes it into the page. The validator checks that the points of a mock exam match the domain weights of the real exam.
 
 ### Progress
 

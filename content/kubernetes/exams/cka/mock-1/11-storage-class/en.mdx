@@ -1,0 +1,83 @@
+---
+title: A StorageClass that keeps the data
+---
+
+A new application in the namespace `osprey` needs storage that stays when somebody deletes the claim. The provisioner `rancher.io/local-path` already runs in the cluster.
+
+1. Create a StorageClass `osprey-retain` with the provisioner `rancher.io/local-path`, the reclaim policy `Retain`, and the volume binding mode `WaitForFirstConsumer`. The default StorageClass of the cluster must not change.
+2. Create a PersistentVolumeClaim `ledger` in `osprey`. It uses this StorageClass and requests `200Mi` with the access mode `ReadWriteOnce`.
+3. Create a Pod `writer` in `osprey` with the image `busybox:1.36`. It mounts the claim at `/data`, writes the line `ledger ready` to `/data/status.txt`, and keeps running.
+
+<Solution>
+
+Look at the class that the cluster already has. It shows the name of the provisioner and the annotation of the default class.
+
+```bash
+kubectl get storageclass
+kubectl get storageclass standard -o yaml
+```
+
+`kubectl create` cannot create a StorageClass. Copy an example from the page "Storage Classes" of the documentation. The three properties are fields at the top level, there is no `spec`.
+
+```yaml title="storageclass.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: osprey-retain
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+```
+
+If you copy the YAML of the class `standard`, delete the annotation `storageclass.kubernetes.io/is-default-class`. With two default classes, new claims without a class get the newest one.
+
+```yaml title="ledger.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ledger
+  namespace: osprey
+spec:
+  storageClassName: osprey-retain
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 200Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+  namespace: osprey
+spec:
+  containers:
+    - name: writer
+      image: busybox:1.36
+      command: ["sh", "-c", "echo 'ledger ready' > /data/status.txt && sleep 1d"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: ledger
+```
+
+```bash
+kubectl apply -f storageclass.yaml -f ledger.yaml
+kubectl -n osprey wait --for=condition=Ready pod/writer --timeout=120s
+```
+
+Check the result. The volume that the provisioner created has the reclaim policy of the class.
+
+```bash
+kubectl get storageclass
+kubectl -n osprey get pvc ledger
+kubectl get pv
+kubectl -n osprey exec writer -- cat /data/status.txt
+```
+
+The claim is `Pending` until the Pod exists. This is no error: `WaitForFirstConsumer` waits for the node of the first Pod. A common mistake is to leave out `reclaimPolicy`. The default is `Delete`, and you cannot change this field later: you must delete the class and create it again.
+
+</Solution>

@@ -1,0 +1,56 @@
+---
+title: A rollout that never starts
+---
+
+A new version of the Deployment `catalog` in the namespace `bison` was applied. The rollout does not make progress: the old Pods run, and no new Pod appears.
+
+1. Find out why the new Pods are not created. Write the message that shows the reason to `~/cka-mock-2/14/reason.txt`.
+2. Complete the rollout. Three Pods with the new image `busybox:1.37` must be available. The application needs a memory limit of 100Mi or more.
+3. Change only the Deployment. All other objects in the namespace stay as they are.
+
+<Solution>
+
+A Deployment does not create Pods. Its ReplicaSet does, so the reason is in the events of the new ReplicaSet.
+
+```bash
+kubectl -n bison get deployments,replicasets,pods
+kubectl -n bison get events --field-selector reason=FailedCreate
+```
+
+```text
+Error creating: pods "catalog-9cb9b56fd-txz2g" is forbidden: maximum memory usage per Container is 192Mi, but limit is 256Mi
+```
+
+`kubectl -n bison describe replicaset <name>` shows these events too. Give the name: when the command describes several objects at once, kubectl v1.37 leaves out the events.
+
+The condition `ReplicaFailure` of the Deployment has the same message. It is also there when the events are gone after one hour.
+
+```bash
+kubectl -n bison get deployment catalog \
+  -o jsonpath='{.status.conditions[?(@.type=="ReplicaFailure")].message}' > ~/cka-mock-2/14/reason.txt
+cat ~/cka-mock-2/14/reason.txt
+```
+
+The rule comes from a LimitRange. Before you choose a new value, read all rules of the namespace, because a ResourceQuota can refuse the next try.
+
+```bash
+kubectl -n bison describe limitrange,resourcequota
+```
+
+The LimitRange allows at most 192Mi for each container. The quota allows 512Mi of memory limits in total, and the three old Pods use 384Mi of it. A rolling update creates one new Pod before it stops an old one, so the new Pod can have at most 128Mi. With 192Mi the LimitRange is satisfied, but the quota refuses the Pod.
+
+```bash
+kubectl -n bison set resources deployment catalog --limits=memory=128Mi
+kubectl -n bison rollout status deployment catalog --timeout=120s
+```
+
+Check the image of the Pods and the numbers of the quota.
+
+```bash
+kubectl -n bison get pods -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,STATUS:.status.phase
+kubectl -n bison describe resourcequota
+```
+
+With `maxSurge: 0` and `maxUnavailable: 1` in the rolling update, an old Pod stops first and gives its part of the quota back. Then each of the three Pods can have up to 170Mi. A typical mistake is to look only at the Pods: they are healthy, and nothing there shows the problem.
+
+</Solution>

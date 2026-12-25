@@ -1,0 +1,104 @@
+---
+title: Chỉ mở đúng traffic mà ứng dụng cần
+---
+
+Service `ledger` trong namespace `stork` có hai port là `http` (80) và `metrics` (9090). Hiện tại mọi Pod trong cluster đều dùng được cả hai. Hãy giới hạn traffic của các Pod có label `app=ledger` bằng NetworkPolicy `ledger` trong namespace `stork`. Không thay đổi Pod, Service hay label.
+
+1. Chỉ các Pod có label `app=web` trong namespace `stork` kết nối được tới port `http`.
+2. Chỉ các Pod có label `app=scraper` trong namespace `egret` kết nối được tới port `metrics`.
+3. Các Pod `ledger` gửi được DNS query tới DNS của cluster qua UDP và TCP. Chúng không mở được kết nối nào khác.
+4. Traffic giữa tất cả các Pod còn lại vẫn hoạt động như trước.
+
+Mọi Pod đều có sẵn `wget` để bạn kiểm thử.
+
+<Solution>
+
+Liệt kê label của các Pod và namespace, rồi xem các port của Service.
+
+```bash
+kubectl -n stork get pods --show-labels
+kubectl -n egret get pods --show-labels
+kubectl get namespace egret --show-labels
+kubectl -n stork get service ledger -o jsonpath='{range .spec.ports[*]}{.name} {.port} {.targetPort}{"\n"}{end}'
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+```
+
+Port `http` của Service là 80, nhưng các Pod lắng nghe trên port 8080. NetworkPolicy dùng port của Pod, nên nếu bạn viết rule cho port 80 thì không request nào đi qua được. Đây là một lỗi thường gặp.
+
+Không có lệnh `kubectl create networkpolicy`. Hãy copy một ví dụ từ trang Network Policies trong tài liệu Kubernetes rồi chỉnh sửa.
+
+```yaml title="ledger-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ledger
+  namespace: stork
+spec:
+  podSelector:
+    matchLabels:
+      app: ledger
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: egret
+          podSelector:
+            matchLabels:
+              app: scraper
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+Mỗi loại client có một rule riêng, vì trong một rule, mọi nguồn đều được kết hợp với mọi port. Trong rule thứ hai, `namespaceSelector` và `podSelector` nằm trong cùng một phần tử của danh sách, nên cả hai đều phải khớp. Nếu có thêm dấu gạch đầu dòng thứ hai, mọi Pod trong `egret` đều đọc được metric.
+
+```bash
+kubectl apply -f ledger-policy.yaml
+sleep 5
+kubectl -n stork describe networkpolicy ledger
+```
+
+Hãy thử các request được phép trước. Tất cả đều phải in ra câu trả lời.
+
+```bash
+kubectl -n stork exec deployment/web -- wget -T 2 -qO- http://ledger
+kubectl -n egret exec deployment/scraper -- wget -T 2 -qO- http://ledger.stork:9090
+kubectl -n stork exec deployment/ledger -- nslookup web.stork.svc.cluster.local
+kubectl -n stork exec deployment/batch -- wget -T 2 -qO- http://web
+```
+
+Sau đó thử các request mà policy phải chặn. Request nào cũng kết thúc bằng `download timed out`.
+
+```bash
+kubectl -n stork exec deployment/web -- wget -T 2 -qO- http://ledger:9090
+kubectl -n stork exec deployment/batch -- wget -T 2 -qO- http://ledger
+kubectl -n egret exec deployment/web -- wget -T 2 -qO- http://ledger.stork
+kubectl -n stork exec deployment/ledger -- wget -T 2 -qO- http://web
+```
+
+Packet trả lời của một kết nối đã được phép luôn đi qua, nên `ledger` không cần egress rule cho các client của nó.
+
+</Solution>

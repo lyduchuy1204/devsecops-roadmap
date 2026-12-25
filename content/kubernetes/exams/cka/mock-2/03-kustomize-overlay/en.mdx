@@ -1,0 +1,65 @@
+---
+title: Kustomize overlay for production
+---
+
+The folder `~/cka-mock-2/3/base` has a kustomization for the application `catalog`. Its container reads environment variables from the ConfigMap `catalog-config`, which is not part of the base. Do not change the files in `base`.
+
+1. Create an overlay in the folder `~/cka-mock-2/3/overlays/prod`. It uses the base and puts all objects into the namespace `tahoe`, which exists.
+2. The Deployment `catalog` has 2 replicas and uses the image `nginx:1.29`.
+3. All objects and the Pods have the label `env=prod`.
+4. The overlay generates the ConfigMap `catalog-config` with `LOG_LEVEL=warn` and `CACHE_TTL=120`.
+5. Apply the overlay. Both Pods must be ready.
+
+<Solution>
+
+Read the base first. You need the names of the Deployment and of the image, because the overlay refers to them.
+
+```bash
+kubectl kustomize base
+```
+
+Each requirement is one field of `kustomization.yaml`. No patch is necessary. The path to the base starts at the folder of the overlay.
+
+```yaml title="overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: tahoe
+resources:
+  - ../../base
+labels:
+  - pairs:
+      env: prod
+    includeTemplates: true
+images:
+  - name: nginx
+    newTag: "1.29"
+replicas:
+  - name: catalog
+    count: 2
+configMapGenerator:
+  - name: catalog-config
+    literals:
+      - LOG_LEVEL=warn
+      - CACHE_TTL=120
+```
+
+`includeTemplates: true` also adds the label to the Pod template. Without it, the objects get the label, but the Pods do not.
+
+Read the result before you apply it. The generated ConfigMap has a hash at the end of its name, and `configMapRef` in the Deployment has the same name.
+
+```bash
+kubectl kustomize overlays/prod
+kubectl apply -k overlays/prod
+kubectl -n tahoe rollout status deployment/catalog --timeout=120s
+```
+
+Check the labels and the environment of the container.
+
+```bash
+kubectl -n tahoe get deployment,service,configmap,pod --show-labels
+kubectl -n tahoe exec deployment/catalog -- printenv LOG_LEVEL CACHE_TTL
+```
+
+A common mistake is to create the ConfigMap with `kubectl create configmap`. The Pods start, but the overlay is not complete, and a changed value starts no rollout. With the generator, a new value gives a new name, and the Deployment replaces its Pods.
+
+</Solution>

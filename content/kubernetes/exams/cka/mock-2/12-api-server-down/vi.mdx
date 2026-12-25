@@ -1,0 +1,65 @@
+---
+title: API server không start được
+---
+
+Hôm qua có người đã thay đổi control plane của cluster này. Từ đó mọi lệnh `kubectl` đều lỗi. Cluster có một node. Mở shell trên node bằng `docker exec -it edge-control-plane bash`.
+
+1. Tìm lý do API server không start được. Ghi một dòng log của nó cho thấy lý do đó vào `~/cka-mock-2/12/error.txt` trên máy của bạn.
+2. Đưa API server hoạt động trở lại. `kubectl get nodes` phải hiện `edge-control-plane` ở trạng thái `Ready`.
+3. API server phải có đủ chức năng như trước khi bị thay đổi. Hãy sửa lại các thiết lập cho đúng, không xóa chúng.
+
+Không reset cluster.
+
+<Solution>
+
+`kubectl` cần API server, vì vậy hãy làm việc ngay trên node. Kubelet và container runtime không phụ thuộc vào API. Hãy xem kubelet trước, rồi tới container.
+
+```bash
+kubectl get nodes
+docker exec edge-control-plane systemctl is-active kubelet
+docker exec edge-control-plane crictl ps -a --name kube-apiserver
+```
+
+Kubelet đang chạy. Container `kube-apiserver` ở trạng thái `Exited` và `ATTEMPT` tăng dần. Như vậy kubelet có start container, nhưng process tự dừng. Kubelet ghi log của từng container vào `/var/log/pods`. `crictl logs <container-id>` cũng hiện nội dung đó, nhưng ID đổi sau mỗi lần restart.
+
+```bash
+docker exec edge-control-plane sh -c 'tail -n 3 /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log'
+docker exec edge-control-plane sh -c 'grep -h "is unknown" /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log' | tail -n 1 > ~/cka-mock-2/12/error.txt
+cat ~/cka-mock-2/12/error.txt
+```
+
+Không có admission plugin nào tên `NodeRestrictions`. Tên đúng là `NodeRestriction`. Hãy copy manifest sang thư mục khác trước, vì kubelet chạy mọi file trong thư mục manifests. Sau đó sửa lại tên.
+
+```bash
+docker exec edge-control-plane cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+docker exec edge-control-plane grep NodeRestrictions /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec edge-control-plane sed -i 's/NodeRestrictions/NodeRestriction/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Kubelet thấy file thay đổi và tạo lại Pod. Hãy chờ một lát rồi xem lại. API server vẫn thoát, nhưng log cho thấy một lý do khác.
+
+```bash
+sleep 45
+docker exec edge-control-plane crictl ps -a --name kube-apiserver
+docker exec edge-control-plane sh -c 'tail -n 3 /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log'
+```
+
+Process không mở được client certificate dùng cho etcd. Hãy so sánh đường dẫn trong manifest với các file có thật trên node.
+
+```bash
+docker exec edge-control-plane grep etcd /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec edge-control-plane find /etc/kubernetes/pki -name 'apiserver-etcd-client.*'
+```
+
+Certificate nằm trong `/etc/kubernetes/pki`, cạnh key của nó. Sửa đường dẫn rồi chờ API server.
+
+```bash
+docker exec edge-control-plane sed -i 's#pki/etcd/apiserver-etcd-client.crt#pki/apiserver-etcd-client.crt#' /etc/kubernetes/manifests/kube-apiserver.yaml
+until kubectl get --raw /readyz 2>/dev/null; do sleep 3; done
+kubectl wait --for=condition=Ready node/edge-control-plane --timeout=60s
+kubectl -n kube-system get pods
+```
+
+Lỗi thường gặp là dừng lại sau lỗi đầu tiên. Sửa xong một lỗi có thể làm lộ ra vấn đề kế tiếp, vì vậy hãy đọc lại log sau mỗi lần thay đổi. Trong kỳ thi, hãy dùng editor trên node, và cho kubelet khoảng một phút trước khi sửa file lần nữa.
+
+</Solution>

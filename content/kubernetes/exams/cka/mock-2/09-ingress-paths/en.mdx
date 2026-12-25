@@ -1,0 +1,76 @@
+---
+title: One host, two paths, and HTTPS
+---
+
+The Services `orders` and `status` run in the namespace `lynx`. Publish both under the host `shop.lynx.example`. The certificate and its key are in `~/cka-mock-2/9/tls.crt` and `~/cka-mock-2/9/tls.key`.
+
+1. Create a TLS Secret `shop-tls` in the namespace `lynx` with these two files.
+2. Create an Ingress `shop` in the same namespace. It uses the IngressClass of the controller `proxy.example.com/public`.
+3. Requests for `/orders` and for every path below it go to the Service `orders` on port 8080.
+4. Requests for exactly `/status`, and for no path below it, go to the Service `status` on port 9090.
+5. The Ingress serves HTTPS for the host with the Secret `shop-tls`.
+
+No Ingress controller runs in this cluster. The Ingress gets no address, and you cannot test it with a request. The score depends only on the objects that you create.
+
+<Solution>
+
+First find the name of the class. The statement gives the controller, and `kubectl get ingressclass` shows which class belongs to it.
+
+```bash
+kubectl get ingressclass
+kubectl -n lynx get services
+```
+
+The class is `cobalt`. Now create the Secret. `kubectl create secret tls` checks that the key belongs to the certificate.
+
+```bash
+kubectl -n lynx create secret tls shop-tls --cert=tls.crt --key=tls.key
+```
+
+`kubectl create ingress` writes the whole object. The star at the end of a path means `pathType: Prefix`. A path without a star gets `pathType: Exact`.
+
+```bash
+kubectl -n lynx create ingress shop --class=cobalt \
+  --rule="shop.lynx.example/orders*=orders:8080,tls=shop-tls" \
+  --rule="shop.lynx.example/status=status:9090"
+```
+
+Read the result back. `describe` shows each path with its Service and the IP addresses of the Pods behind it.
+
+```bash
+kubectl -n lynx describe ingress shop
+kubectl -n lynx get ingress shop -o yaml
+```
+
+The manifest has this form:
+
+```text
+spec:
+  ingressClassName: cobalt
+  rules:
+  - host: shop.lynx.example
+    http:
+      paths:
+      - path: /orders
+        pathType: Prefix
+        backend:
+          service:
+            name: orders
+            port:
+              number: 8080
+      - path: /status
+        pathType: Exact
+        backend:
+          service:
+            name: status
+            port:
+              number: 9090
+  tls:
+  - hosts:
+    - shop.lynx.example
+    secretName: shop-tls
+```
+
+A typical mistake is to forget the star. The API server accepts the Ingress, but `/orders/42` then matches no rule. Put the value of `--rule` in quotes, so that the shell does not expand the star.
+
+</Solution>

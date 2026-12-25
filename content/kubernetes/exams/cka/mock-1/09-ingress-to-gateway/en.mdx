@@ -1,0 +1,101 @@
+---
+title: Move an Ingress to the Gateway API
+---
+
+The Ingress `shop` in the namespace `heron` publishes two Services with TLS. The team moves to the Gateway API, and the GatewayClass `heron` exists. No Gateway controller and no Ingress controller runs in this lab, so no traffic flows and the Gateway never becomes `Programmed`. Only the content of the objects counts.
+
+1. Create a Gateway `shop-gateway` in the namespace `heron` with the GatewayClass `heron`. It has a listener `https` with the protocol `HTTPS` on port `443`. The listener serves the host name of the Ingress and terminates TLS with the same certificate as the Ingress.
+2. Create an HTTPRoute `shop` in the same namespace and attach it to this Gateway. It has the same host name and sends the two paths to the same Services and ports as the Ingress. Each path keeps its type of match.
+3. Delete the Ingress `shop`.
+
+<Solution>
+
+Read the Ingress first and save it, because you delete it at the end. The Services show the port numbers.
+
+```bash
+kubectl -n heron get ingress shop -o yaml > ingress.yaml
+cat ingress.yaml
+kubectl -n heron get services
+```
+
+Every part of the Ingress has a place in the Gateway API:
+
+| Ingress | Gateway API |
+| --- | --- |
+| `spec.tls[].secretName` | `tls.certificateRefs` of the listener |
+| `spec.rules[].host` | `hostname` of the listener and `hostnames` of the HTTPRoute |
+| `pathType: Prefix` | `type: PathPrefix` |
+| `pathType: Exact` | `type: Exact` |
+| `backend.service` | `backendRefs` |
+
+The Ingress names the port `api` of the Service `payment`. A `backendRefs` entry takes only a number, so use the port number of the Service: `9000`.
+
+There is no `kubectl create` command for these kinds. Copy an example from the Gateway API documentation and change it.
+
+```yaml title="gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gateway
+  namespace: heron
+spec:
+  gatewayClassName: heron
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: shop.heron.example
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: shop-tls
+```
+
+```yaml title="route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: heron
+spec:
+  parentRefs:
+    - name: shop-gateway
+      sectionName: https
+  hostnames:
+    - shop.heron.example
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /pay
+      backendRefs:
+        - name: payment
+          port: 9000
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: storefront
+          port: 80
+```
+
+Apply both files. The API server checks the field names and the values, so an error here shows a typing mistake.
+
+```bash
+kubectl apply -f gateway.yaml -f route.yaml
+kubectl -n heron describe gateway shop-gateway
+kubectl -n heron describe httproute shop
+```
+
+Compare the objects with `ingress.yaml` one more time, then remove the Ingress.
+
+```bash
+kubectl -n heron delete ingress shop
+kubectl -n heron get gateway,httproute,ingress
+```
+
+In a cluster with a controller, wait for `Programmed=True` on the Gateway and `Accepted=True` on the HTTPRoute before you delete the Ingress. A common mistake is to use the `targetPort` of the Service in `backendRefs`. The field needs the `port` of the Service.
+
+</Solution>

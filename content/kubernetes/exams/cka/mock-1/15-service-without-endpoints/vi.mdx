@@ -1,0 +1,68 @@
+---
+title: Nối lại client với backend
+---
+
+Cứ năm giây một lần, Deployment `board` trong namespace `curlew-ui` gọi Deployment `prices` trong namespace `curlew` để lấy giá, rồi ghi câu trả lời vào log. Hiện trong log chỉ toàn lỗi.
+
+Hãy sửa kết nối này:
+
+1. Service `prices` trong `curlew` chuyển request trên port `80` tới cả hai Pod của Deployment `prices`.
+2. Các dòng log mới của `board` hiển thị giá. Thiết lập của `board` nằm trong ConfigMap `board-config`. Thiết lập phải dùng DNS name, không dùng IP address.
+
+Deployment `prices` đã đúng. Không sửa Deployment này, và cũng không sửa command của container trong `board`.
+
+<Solution>
+
+Bắt đầu từ client. Log cho biết lỗi, còn ConfigMap cho biết client đang gọi tới địa chỉ nào.
+
+```bash
+kubectl -n curlew-ui logs deployment/board --tail=3
+kubectl -n curlew-ui get configmap board-config -o yaml
+```
+
+Sau đó kiểm tra đường đi từ backend tới client, lần lượt là Pod, Service và DNS name. Các Pod đều ready, vì vậy hãy so sánh chúng với Service.
+
+```bash
+kubectl -n curlew get pods -o wide --show-labels
+kubectl -n curlew describe service prices
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+**Lỗi 1: selector.** EndpointSlice không có address nào. Service chọn `app=price`, trong khi các Pod có label `app=prices`.
+
+```bash
+kubectl -n curlew set selector service prices app=prices
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+```text
+NAME           ADDRESSTYPE   PORTS     ENDPOINTS               AGE
+prices-7rxvp   IPv4          <unset>   10.244.2.4,10.244.1.4   106s
+```
+
+**Lỗi 2: target port.** Bây giờ EndpointSlice đã có hai address, nhưng port là `<unset>`. `targetPort` của Service là tên `web`, mà không container port nào có tên này.
+
+```bash
+kubectl -n curlew get deployment prices -o jsonpath='{.spec.template.spec.containers[0].ports}{"\n"}'
+kubectl -n curlew patch service prices --type json --patch '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"http"}]'
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+Hãy thử gọi Service từ một Pod tạm trong namespace của client. Gọi bằng tên đầy đủ sẽ thành công.
+
+```bash
+kubectl -n curlew-ui run tmp --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://prices.curlew.svc.cluster.local
+```
+
+**Lỗi 3: DNS name.** Client đang dùng `http://prices`. Tên ngắn chỉ được tìm trong namespace của chính Pod, ở đây là `curlew-ui`. Hãy thêm namespace của Service vào tên.
+
+```bash
+kubectl -n curlew-ui patch configmap board-config --patch '{"data":{"PRICES_URL":"http://prices.curlew"}}'
+kubectl -n curlew-ui rollout restart deployment board
+kubectl -n curlew-ui rollout status deployment board --timeout=120s
+kubectl -n curlew-ui logs deployment/board --tail=3
+```
+
+Bước restart là bắt buộc. Container nhận ConfigMap dưới dạng environment variable, và container đang chạy không bao giờ thấy giá trị mới. Đây là lỗi thường gặp trong dạng task này: ConfigMap đã đúng, nhưng Pod cũ vẫn chạy với địa chỉ cũ.
+
+</Solution>

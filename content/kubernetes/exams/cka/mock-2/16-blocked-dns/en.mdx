@@ -1,0 +1,85 @@
+---
+title: The shop cannot reach its backend
+---
+
+The Deployment `shop` in the namespace `walrus` calls its backend at `http://stock` every few seconds. Every request fails. The Deployments `stock` and `vault` run in the same namespace and are healthy.
+
+1. Make the requests work. `kubectl -n walrus exec deployment/shop -- wget -qO- http://stock` must print `stock ok`.
+2. The security team limits what `shop` can reach, and this must stay so. After your fix, `shop` can still not connect to any other application, for example `vault`.
+
+Do not change the Deployments and the Services.
+
+<Solution>
+
+Read the exact error of the request. It says which step fails.
+
+```bash
+kubectl -n walrus logs deployment/shop --tail=5
+kubectl -n walrus get pods,services,endpointslices
+kubectl -n walrus exec deployment/shop -- nslookup stock.walrus.svc.cluster.local
+```
+
+The Service `stock` has an endpoint, but `shop` gets no answer from the DNS server. Other Pods in the cluster resolve names, so CoreDNS works. Something blocks the traffic of this Pod: look for a NetworkPolicy.
+
+```bash
+kubectl -n walrus get networkpolicies
+kubectl -n walrus describe networkpolicy shop-egress
+kubectl -n walrus get service stock -o yaml
+```
+
+The policy selects the Pods of `shop` and allows one flow: TCP port 80 to the Pods of `stock`. This has two problems.
+
+- No rule allows DNS. A policy with the type `Egress` blocks everything that it does not list, also the queries to CoreDNS.
+- The port is wrong. The policy sees the packet after the Service address is replaced with the Pod address, so it needs the port of the Pod. The Service has port 80, and the container listens on 8080.
+
+If you fix only DNS, the error changes from `bad address` to a timeout. Fix both in the same policy.
+
+```yaml title="shop-egress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shop-egress
+  namespace: walrus
+spec:
+  podSelector:
+    matchLabels:
+      app: shop
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: stock
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+```bash
+kubectl apply -f shop-egress.yaml
+sleep 5
+kubectl -n walrus exec deployment/shop -- wget -qO- http://stock
+```
+
+Test the restriction too. This request must fail.
+
+```bash
+kubectl -n walrus exec deployment/shop -- timeout 5 wget -qO- http://vault || echo "vault is blocked"
+```
+
+A typical mistake is to delete the policy or to add an empty rule `- {}`. The request works, but then `shop` can reach everything. Another one is a dash before `podSelector` in the DNS rule. It turns "the CoreDNS Pods in `kube-system`" into "all Pods in `kube-system`, or Pods with this label in `walrus`".
+
+</Solution>

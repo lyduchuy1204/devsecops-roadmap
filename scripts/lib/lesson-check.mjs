@@ -15,8 +15,8 @@ const CALLOUT_TYPES = new Set(["note", "tip", "warning", "exam"])
 const IMAGE_ROOT = "/images/"
 const MAX_DESCRIPTION_LENGTH = 180
 
-function checkFrontmatter(file, data, report) {
-  for (const issue of frontmatterSchema.safeParse(data).error?.issues ?? []) {
+function checkFrontmatter(file, data, schema, report) {
+  for (const issue of schema.safeParse(data).error?.issues ?? []) {
     report.error(file, `frontmatter ${issue.path.join(".")}: ${issue.message}`)
   }
   for (const [key, value] of Object.entries(data)) {
@@ -35,14 +35,15 @@ function checkText(file, body, report) {
   if (lines.filter(({ kind }) => kind === "fence").length % 2 === 1) report.error(file, "a code block is not closed")
 }
 
-function checkHeadings(file, body, found, report) {
+function checkHeadings(file, body, found, { needsHeading, report }) {
   const expected = scanLines(body).flatMap(({ heading }, index) => (heading ? [{ ...heading, line: index + 1 }] : []))
   for (const { level, text, line } of expected) {
     if (level === 1) {
       report.error(file, `line ${line}: do not use a level 1 heading ("# ${text}"). The title is in the frontmatter`)
     }
   }
-  if (!expected.some(({ level }) => level === 2)) report.error(file, "the lesson needs at least one level 2 heading")
+  if (needsHeading && !expected.some(({ level }) => level === 2))
+    report.error(file, "the lesson needs at least one level 2 heading")
 
   const ids = expected.map(({ id }) => id)
   const repeated = expected.find(({ id }, index) => ids.indexOf(id) !== index)
@@ -102,10 +103,10 @@ function readSource(file, report) {
   }
 }
 
-async function checkMdx(file, locale, { catalog, publicDir, report }) {
+async function checkMdx(file, locale, { catalog, publicDir, report, schema, needsHeading }) {
   const source = readSource(file, report)
   if (!source) return null
-  checkFrontmatter(file, source.data, report)
+  checkFrontmatter(file, source.data, schema, report)
   checkText(file, source.body, report)
 
   let found
@@ -122,7 +123,7 @@ async function checkMdx(file, locale, { catalog, publicDir, report }) {
     if (!lang) report.warn(file, `line ${line}: the code block has no language`)
   }
   for (const image of found.images) checkImage(file, image, publicDir, report)
-  checkHeadings(file, source.body, found, report)
+  checkHeadings(file, source.body, found, { needsHeading, report })
   checkComponents(file, found, publicDir, report)
   checkLinks(file, found, locale, catalog, report)
   return found
@@ -147,7 +148,10 @@ export async function checkLesson({ dir }, context) {
   checkMeta(path.join(dir, "meta.json"), context)
   readJson(path.join(dir, "quiz.json"), quizSchema, context.report)
   checkDiagramText(dir, context.report)
+  await checkTranslations(dir, { ...context, schema: frontmatterSchema, needsHeading: true })
+}
 
+export async function checkTranslations(dir, context) {
   const [first, ...others] = await Promise.all(
     locales.map(async (locale) => ({
       file: `${locale}.mdx`,
@@ -158,4 +162,5 @@ export async function checkLesson({ dir }, context) {
     if (!first.found || !other.found) continue
     for (const problem of findParityProblems(first, other)) context.report.error(dir, problem)
   }
+  return first.found
 }

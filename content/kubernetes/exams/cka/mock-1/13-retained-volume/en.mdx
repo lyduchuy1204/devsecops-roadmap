@@ -1,0 +1,74 @@
+---
+title: Use a released volume again
+---
+
+The PersistentVolume `plover-orders` has the data of a claim that somebody deleted. Now its status is `Released`, and the team in the namespace `plover` needs the data again.
+
+1. Create a PersistentVolumeClaim `orders` in `plover`. It must be `Bound` to the PersistentVolume `plover-orders`.
+2. The PersistentVolume must have the reclaim policy `Retain` at the end, like now.
+3. Create a Pod `orders-reader` in `plover` with the image `busybox:1.36`. It mounts the claim at `/orders` and keeps running. The old file must be there as `/orders/orders.csv`.
+
+<Solution>
+
+The status `Released` means that the claim is gone, but the volume still has a reference to it. Look at this reference and at the properties that a new claim must match: class, access mode, and size.
+
+```bash
+kubectl get pv plover-orders
+kubectl get pv plover-orders -o yaml
+```
+
+A volume with a `claimRef` to a deleted claim is never bound to another claim, also not to a new claim with the old name, because `claimRef` has the `uid` of the old claim. Remove the whole field. The data on the node does not change.
+
+```bash
+kubectl patch pv plover-orders --type json --patch '[{"op":"remove","path":"/spec/claimRef"}]'
+kubectl get pv plover-orders
+```
+
+The volume is `Available` now. Create the claim with the same class. `volumeName` asks for exactly this volume.
+
+```yaml title="orders.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders
+  namespace: plover
+spec:
+  storageClassName: plover-archive
+  volumeName: plover-orders
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: orders-reader
+  namespace: plover
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.36
+      command: ["sleep", "1d"]
+      volumeMounts:
+        - name: orders
+          mountPath: /orders
+  volumes:
+    - name: orders
+      persistentVolumeClaim:
+        claimName: orders
+```
+
+```bash
+kubectl apply -f orders.yaml
+kubectl -n plover wait --for=condition=Ready pod/orders-reader --timeout=120s
+kubectl -n plover get pvc orders
+kubectl -n plover exec orders-reader -- cat /orders/orders.csv
+```
+
+You do not select a node for the Pod. The volume has a `nodeAffinity`, and the scheduler follows it.
+
+A common mistake is to leave out `storageClassName`. Then the claim gets the default class `standard`, which does not match the class of the volume, and the claim stays `Pending`.
+
+</Solution>

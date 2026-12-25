@@ -1,0 +1,68 @@
+---
+title: Connect a client to its backend
+---
+
+The Deployment `board` in the namespace `curlew-ui` asks the Deployment `prices` in the namespace `curlew` for prices every five seconds and writes the answer to its log. The log shows only errors.
+
+Repair the connection:
+
+1. The Service `prices` in `curlew` forwards requests on port `80` to both Pods of the Deployment `prices`.
+2. New lines in the log of `board` show the prices. The settings of `board` are in the ConfigMap `board-config`. They must have a DNS name, not an IP address.
+
+The Deployment `prices` is correct. Do not change it, and do not change the command of the container in `board`.
+
+<Solution>
+
+Start at the client. The log shows the error, and the ConfigMap shows the address that the client uses.
+
+```bash
+kubectl -n curlew-ui logs deployment/board --tail=3
+kubectl -n curlew-ui get configmap board-config -o yaml
+```
+
+Then check the path from the backend to the client: Pods, Service, DNS name. The Pods are ready, so compare them with the Service.
+
+```bash
+kubectl -n curlew get pods -o wide --show-labels
+kubectl -n curlew describe service prices
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+**Problem 1: the selector.** The EndpointSlice has no address. The Service selects `app=price`, and the Pods have the label `app=prices`.
+
+```bash
+kubectl -n curlew set selector service prices app=prices
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+```text
+NAME           ADDRESSTYPE   PORTS     ENDPOINTS               AGE
+prices-7rxvp   IPv4          <unset>   10.244.2.4,10.244.1.4   106s
+```
+
+**Problem 2: the target port.** Now the EndpointSlice has two addresses, but its port is `<unset>`. The `targetPort` of the Service is the name `web`, and no container port has this name.
+
+```bash
+kubectl -n curlew get deployment prices -o jsonpath='{.spec.template.spec.containers[0].ports}{"\n"}'
+kubectl -n curlew patch service prices --type json --patch '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"http"}]'
+kubectl -n curlew get endpointslices -l kubernetes.io/service-name=prices
+```
+
+Test the Service from a temporary Pod in the namespace of the client. The full name works.
+
+```bash
+kubectl -n curlew-ui run tmp --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://prices.curlew.svc.cluster.local
+```
+
+**Problem 3: the DNS name.** The client uses `http://prices`. A short name is only searched in the namespace of the Pod, here `curlew-ui`. Add the namespace of the Service.
+
+```bash
+kubectl -n curlew-ui patch configmap board-config --patch '{"data":{"PRICES_URL":"http://prices.curlew"}}'
+kubectl -n curlew-ui rollout restart deployment board
+kubectl -n curlew-ui rollout status deployment board --timeout=120s
+kubectl -n curlew-ui logs deployment/board --tail=3
+```
+
+The restart is necessary. The container gets the ConfigMap as environment variables, and a running container never sees a change of these values. This is the typical mistake in tasks of this kind: the ConfigMap is right, but the old Pod still runs with the old address.
+
+</Solution>

@@ -1,0 +1,54 @@
+---
+title: Cập nhật một Deployment, rollback một Deployment khác
+---
+
+Hai Deployment `tracker` và `parcel` chạy trong namespace `merlin`. Không thay đổi số replica của chúng.
+
+1. Trong lúc cập nhật, cả 4 replica của `tracker` phải luôn available, và Deployment chỉ được tạo thêm tối đa 1 Pod. Hãy đặt rollout strategy của `tracker` theo yêu cầu này.
+2. Cập nhật container `web` của `tracker` lên image `nginx:1.30-alpine`. Mọi Pod phải chạy image mới.
+3. Rollout history của `tracker` phải hiện change cause `nginx 1.30` cho revision này.
+4. Environment variable `RELEASE` của `parcel` cho biết release của ứng dụng. Release hiện tại `2.4` hiển thị sai giá. Đưa `parcel` về revision có release `2.2`, với đầy đủ thiết lập của revision đó.
+
+<Solution>
+
+Hãy xem strategy trước khi sửa. Hiện tại `tracker` được phép mất 2 Pod cùng lúc.
+
+```bash
+kubectl -n merlin get deployments
+kubectl -n merlin get deployment tracker -o jsonpath='{.spec.strategy}{"\n"}'
+```
+
+`maxUnavailable: 0` giữ cho mọi replica luôn available, còn `maxSurge: 1` cho phép thêm một Pod. Trong kỳ thi, dùng `kubectl -n merlin edit deployment tracker` cũng nhanh. Hãy sửa strategy trước để toàn bộ rollout tuân theo nó.
+
+```bash
+kubectl -n merlin patch deployment tracker \
+  -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+```
+
+`kubectl set image` cần tên của container. Change cause là một annotation trên Deployment. Hãy đặt annotation sau khi đổi image để Kubernetes chép nó sang revision mới.
+
+```bash
+kubectl -n merlin set image deployment/tracker web=nginx:1.30-alpine
+kubectl -n merlin annotate deployment/tracker kubernetes.io/change-cause='nginx 1.30' --overwrite
+kubectl -n merlin rollout status deployment/tracker
+kubectl -n merlin rollout history deployment/tracker
+```
+
+Lịch sử của `parcel` không có change cause nào. Hãy in Pod template của từng revision để tìm release `2.2`.
+
+```bash
+kubectl -n merlin rollout history deployment/parcel
+for revision in 1 2 3; do
+  kubectl -n merlin rollout history deployment/parcel --revision=$revision
+done
+```
+
+Revision 2 có `RELEASE: 2.2` và một giá trị `CACHE_TTL` riêng. Rollback khôi phục toàn bộ Pod template. Một lỗi thường gặp là chỉ chạy `kubectl set env` với `RELEASE=2.2`. Khi đó giá trị `CACHE_TTL` sai vẫn còn. `kubectl rollout undo` thiếu `--to-revision` cũng sai trong trường hợp này, vì lệnh đó quay về release `2.3`.
+
+```bash
+kubectl -n merlin rollout undo deployment/parcel --to-revision=2
+kubectl -n merlin rollout status deployment/parcel
+kubectl -n merlin set env deployment/parcel --list
+```
+
+</Solution>

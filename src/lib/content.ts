@@ -7,11 +7,16 @@ import {
   examSchema,
   frontmatterSchema,
   lessonMetaSchema,
+  mockExamSchema,
+  mockTaskSchema,
   moduleSchema,
   quizSchema,
   roadmapSchema,
+  taskFrontmatterSchema,
   trackSchema,
   type ExamFile,
+  type MockExamFile,
+  type MockTaskFile,
   type LessonMeta,
   type QuestionFile,
   type RoadmapFile,
@@ -62,6 +67,19 @@ export type Question = QuestionFile & {
 }
 
 export type Exam = ExamFile & { trackId: string }
+
+export type MockTask = MockTaskFile & {
+  number: number
+  dir: string
+  title: Localized
+}
+
+export type MockExam = MockExamFile & {
+  id: string
+  examId: string
+  trackId: string
+  tasks: MockTask[]
+}
 
 type OrderedName = {
   number: number
@@ -260,4 +278,48 @@ export function getExams(): Exam[] {
 
 export function getExam(examId: string): Exam | null {
   return getExams().find((exam) => exam.id === examId) ?? null
+}
+
+function loadMockTask(mockDir: string, name: string): MockTask | null {
+  const ordered = parseOrderedName(name)
+  if (!ordered) return null
+  const dir = path.join(mockDir, name)
+  const readTitle = (locale: Locale) => {
+    const file = path.join(dir, `${locale}.mdx`)
+    try {
+      return taskFrontmatterSchema.parse(parseLessonFile(fs.readFileSync(file, "utf8")).data).title
+    } catch (error) {
+      fail(file, error)
+    }
+  }
+  return {
+    ...parseFile(path.join(dir, "task.json"), (data) => mockTaskSchema.parse(data)),
+    number: ordered.number,
+    dir: path.relative(process.cwd(), dir),
+    title: { en: readTitle("en"), vi: readTitle("vi") },
+  }
+}
+
+export function getMockExams(exam: Exam): MockExam[] {
+  const examDir = path.join(CONTENT_DIR, exam.trackId, "exams", exam.id)
+  return listDirs(examDir).map((id) => {
+    const dir = path.join(examDir, id)
+    return {
+      ...parseFile(path.join(dir, "mock.json"), (data) => mockExamSchema.parse(data)),
+      id,
+      examId: exam.id,
+      trackId: exam.trackId,
+      tasks: listDirs(dir)
+        .map((name) => loadMockTask(dir, name))
+        .filter((task) => task !== null),
+    }
+  })
+}
+
+export function getTaskSource(task: MockTask, locale: Locale): string {
+  return parseLessonFile(fs.readFileSync(path.join(process.cwd(), task.dir, `${locale}.mdx`), "utf8")).content
+}
+
+export function mockExamPath(mock: Pick<MockExam, "examId" | "id">): string {
+  return `/exams/${mock.examId}/${mock.id}`
 }

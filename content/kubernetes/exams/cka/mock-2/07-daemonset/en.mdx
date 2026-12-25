@@ -1,0 +1,81 @@
+---
+title: Watch the log folder of every node
+---
+
+The disks of some nodes were full of logs. A small agent must print the size of the log folder of each node. Work in the namespace `como`.
+
+1. Create a DaemonSet `log-size` with the image `busybox:1.36`. Its container runs `sh -c 'while true; do du -s /host/log; sleep 60; done'`.
+2. One Pod runs on every node, also on the control plane node. Do not change the taints of the nodes.
+3. The container can read the folder `/var/log` of its node at `/host/log`, but it cannot write there.
+4. The container requests `10m` CPU and `16Mi` memory, and it has a memory limit of `32Mi`.
+5. During an update, the DaemonSet replaces the Pods of up to 2 nodes at the same time.
+
+<Solution>
+
+`kubectl create` has no command for a DaemonSet. Generate a Deployment, change `kind` to `DaemonSet`, and delete `replicas`, `strategy`, and `status`.
+
+```bash
+kubectl -n como create deployment log-size --image=busybox:1.36 --dry-run=client -o yaml
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'
+```
+
+The second command shows why a DaemonSet does not reach every node by itself: the control plane node has a taint. The Pod template needs a toleration for exactly this taint.
+
+```yaml title="log-size.yaml"
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-size
+  namespace: como
+spec:
+  selector:
+    matchLabels:
+      app: log-size
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 2
+  template:
+    metadata:
+      labels:
+        app: log-size
+    spec:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: log-size
+          image: busybox:1.36
+          command: ["sh", "-c", "while true; do du -s /host/log; sleep 60; done"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: logs
+              mountPath: /host/log
+              readOnly: true
+      volumes:
+        - name: logs
+          hostPath:
+            path: /var/log
+            type: Directory
+```
+
+The default of `maxUnavailable` is 1, so the update goes node by node. With 2, it is faster, but two nodes have no agent for a short time.
+
+```bash
+kubectl apply -f log-size.yaml
+kubectl -n como rollout status daemonset/log-size --timeout=120s
+kubectl -n como get pods -o wide
+kubectl -n como logs -l app=log-size --prefix
+```
+
+The column `NODE` must show each node once, and each Pod prints a size. If the control plane node is missing, compare the toleration with the taint.
+
+A common mistake is `readOnly: true` in the volume. A `hostPath` volume has no such field. It belongs to `volumeMounts`.
+
+</Solution>

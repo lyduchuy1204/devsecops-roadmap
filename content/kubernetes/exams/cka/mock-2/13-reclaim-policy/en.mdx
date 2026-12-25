@@ -1,0 +1,103 @@
+---
+title: Move a ledger to a larger claim
+---
+
+The Deployment `ledger` in the namespace `otter` keeps its files on the claim `ledger-data`. The claim is too small, and its class does not support volume expansion. The files must not be lost at any time.
+
+1. Make sure that the PersistentVolume of `ledger-data` and its files stay when somebody deletes the claim.
+2. Create a claim `ledger-data-v2` in the same namespace with 2Gi, the access mode `ReadWriteOnce`, and the class `standard`.
+3. Copy all files and directories to the new claim. The Deployment `ledger` must use `ledger-data-v2` at the same mount path, with one running Pod.
+4. Delete the claim `ledger-data`. Its PersistentVolume must still exist.
+
+<Solution>
+
+Start with the reclaim policy. A volume from dynamic provisioning has the policy `Delete`, so the files disappear together with the claim.
+
+```bash
+kubectl -n otter get pvc
+kubectl get pv
+```
+
+The policy belongs to the PersistentVolume, not to the claim. Read the name of the volume from the claim and patch the volume.
+
+```bash
+PV=$(kubectl -n otter get pvc ledger-data -o jsonpath='{.spec.volumeName}')
+kubectl patch pv "$PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+kubectl get pv "$PV"
+```
+
+Stop the application before you copy, so that no file changes during the copy.
+
+```bash
+kubectl -n otter scale deployment ledger --replicas=0
+kubectl -n otter wait --for=delete pod -l app=ledger --timeout=60s
+```
+
+Create the new claim and a Pod that mounts both claims. The class `standard` waits for the first consumer, so the claim stays `Pending` until this Pod starts. The scheduler puts the Pod on the node of the old volume, and the new volume is created on the same node.
+
+```yaml title="copy.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ledger-data-v2
+  namespace: otter
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: copy
+  namespace: otter
+spec:
+  restartPolicy: Never
+  containers:
+    - name: copy
+      image: busybox:1.36
+      command: ["sh", "-c", "cp -a /old/. /new/ && ls -lR /new"]
+      volumeMounts:
+        - name: old
+          mountPath: /old
+        - name: new
+          mountPath: /new
+  volumes:
+    - name: old
+      persistentVolumeClaim:
+        claimName: ledger-data
+    - name: new
+      persistentVolumeClaim:
+        claimName: ledger-data-v2
+```
+
+```bash
+kubectl apply -f copy.yaml
+kubectl -n otter wait --for=jsonpath='{.status.phase}'=Succeeded pod/copy --timeout=120s
+kubectl -n otter logs copy
+```
+
+`/old/.` with the dot copies the content of the directory, also hidden files and subdirectories. Now change the claim in the Deployment and start it again. `kubectl -n otter edit deployment ledger` does the same in an editor.
+
+```bash
+kubectl -n otter patch deployment ledger --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/persistentVolumeClaim/claimName","value":"ledger-data-v2"}]'
+kubectl -n otter scale deployment ledger --replicas=1
+kubectl -n otter rollout status deployment ledger --timeout=90s
+kubectl -n otter exec deployment/ledger -- ls -lR /data
+```
+
+The application has its files. Delete the Pod `copy` first, because a claim that a Pod uses stays in `Terminating`. Then delete the old claim.
+
+```bash
+kubectl -n otter delete pod copy
+kubectl -n otter delete pvc ledger-data
+kubectl get pv
+```
+
+The old volume has the status `Released`, and its files are still on the node. A typical mistake is to delete the claim before the patch. With the policy `Delete`, the volume is gone after a few seconds, and nothing brings it back.
+
+</Solution>
