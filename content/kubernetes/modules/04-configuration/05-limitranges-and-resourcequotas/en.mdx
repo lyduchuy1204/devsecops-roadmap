@@ -120,8 +120,8 @@ The keys of `spec.hard` belong to three groups:
 
 | Group | Keys | Counts |
 | --- | --- | --- |
-| Compute | `requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory` | The sum over all Pods that are not in a terminal state. `cpu` and `memory` mean the same as `requests.cpu` and `requests.memory` |
-| Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | The sum of the storage requests of all claims, the number of claims, and the same for one StorageClass |
+| Compute | `requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory` | The sum over all Pods that have not ended. Pods with the phase `Succeeded` or `Failed` do not count. `cpu` and `memory` mean the same as `requests.cpu` and `requests.memory` |
+| Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | The sum of the storage requests of all claims, the number of claims, and the same for one StorageClass (one type of storage) |
 | Object count | `count/<resource>.<group>`, for example `count/deployments.apps`, `count/jobs.batch`, `count/secrets` | The number of objects of that kind. Short forms exist for some kinds: `pods`, `services`, `configmaps`, `secrets`, `services.nodeports`, `services.loadbalancers` |
 
 `kubectl create quota` creates a ResourceQuota without a manifest. The first two commands create a Deployment, so that there is something to count. Its Pods get the defaults of the LimitRange:
@@ -159,6 +159,8 @@ This is why a compute quota and a LimitRange with defaults belong together. `Lim
 
 ### Scopes
 
+The CKA curriculum does not name this part. If you take only the CKA, you can read it later.
+
 A quota with `scopes` counts only the Pods that match. `BestEffort` and `NotBestEffort` select by QoS class. `Terminating` and `NotTerminating` select Pods with and without `activeDeadlineSeconds`. `PriorityClass` selects by priority class through `scopeSelector`.
 
 ```bash
@@ -179,10 +181,10 @@ kubectl describe replicaset -n team-a -l app=web --show-events=true
 Warning  FailedCreate  8s  replicaset-controller  Error creating: pods "web-5c8d6fb9d7-k2n8x" is forbidden: exceeded quota: team-quota, requested: limits.cpu=500m, used: limits.cpu=4, limited: limits.cpu=4
 ```
 
-`kubectl describe deployment` shows the condition `ReplicaFailure` with reason `FailedCreate`. A rolling update needs room too: the extra Pods from `maxSurge` count against the quota.
+After an update, a Deployment has several ReplicaSets. `kubectl describe` hides the events when it finds more than one object, and `--show-events=true` shows them. `kubectl describe deployment` shows the condition `ReplicaFailure` with reason `FailedCreate`. A rolling update needs room too: the extra Pods from `maxSurge` count against the quota.
 
 <Callout type="exam">
-When a task says that a Deployment has fewer Pods than replicas and `kubectl get pods` shows nothing wrong, check the quota: `kubectl describe quota -n <namespace>` and the events of the ReplicaSet. For a LimitRange, copy the manifest from the "Limit Ranges" page of the Kubernetes documentation. For a quota, `kubectl create quota` is faster than YAML.
+When a task says that a Deployment has fewer Pods than replicas and `kubectl get pods` shows nothing wrong, check the quota with `kubectl describe quota -n <namespace>`. Then read the events with `kubectl get events -n <namespace> --field-selector reason=FailedCreate`. For a LimitRange, copy the manifest from the "Limit Ranges" page of the Kubernetes documentation. For a quota, `kubectl create quota` is faster than YAML.
 </Callout>
 
 ## Practice
@@ -196,7 +198,7 @@ Create this setup:
 3. LimitRange `defaults` in `team-b`: each container gets a default request of 100m CPU and 128Mi memory and a default limit of 200m CPU and 256Mi memory. No container may have a limit above 500m CPU or 512Mi memory.
 4. Deployment `web` in `team-b` with image `nginx:1.28` and 3 replicas. Do not set `resources` in the Deployment.
 
-Then scale `web` to 8 replicas. How many Pods run, and which rule stops the others?
+Then scale `web` to 8 replicas. How many Pods run, and which rule stops the others? At the end, make all 8 Pods run. Do not change the LimitRange or the resources of the Pods.
 
 <Solution>
 
@@ -270,6 +272,28 @@ kubectl describe replicaset -n team-b -l app=web --show-events=true
 ```
 
 The Deployment shows `5/8`. The events of the ReplicaSet contain `exceeded quota: team-quota, requested: pods=1, used: pods=5, limited: pods=5`. Five Pods request 500m CPU and 640Mi memory, so the compute keys still have room. The `pods` key stops Pod number six.
+
+Eight Pods need `800m` CPU requests, `1Gi` memory requests, `1600m` CPU limits, and `2Gi` memory limits. These values fit into the quota. Only the key `pods` is too small, so change it. The ReplicaSet tries again later, with a growing delay. If you do not want to wait, scale to 5 and back to 8:
+
+```bash
+kubectl patch quota team-quota -n team-b -p '{"spec":{"hard":{"pods":"8"}}}'
+kubectl scale deployment web -n team-b --replicas=5
+kubectl scale deployment web -n team-b --replicas=8
+kubectl rollout status deployment web -n team-b
+kubectl describe quota team-quota -n team-b
+```
+
+```text
+Name:            team-quota
+Namespace:       team-b
+Resource         Used   Hard
+--------         ----   ----
+limits.cpu       1600m  2
+limits.memory    2Gi    2Gi
+pods             8      8
+requests.cpu     800m   1
+requests.memory  1Gi    1Gi
+```
 
 Clean up. The namespace `team-a` comes from the examples of this lesson:
 
