@@ -20,7 +20,8 @@ content/
                 ├── en.mdx           Lesson in English
                 ├── vi.mdx           Lesson in Vietnamese
                 ├── meta.json        Time, exams, official references
-                └── quiz.json        Questions for the lesson and the practice page
+                ├── quiz.json        Questions for the lesson and the practice page
+                └── diagrams/        Drawings used in the lesson, one JSON file for each
 ```
 
 The number sets the order. The name after the number becomes the URL:
@@ -112,7 +113,7 @@ A list of at least 3 questions (4 to 5 is best):
 - **Keep technical keywords in English**: Pod, Deployment, Service, node, cluster, control plane, container, image, namespace, label, selector, manifest, workload, rolling update, rollback, scheduler, volume, architecture, diagram, workflow, troubleshooting, and every Kubernetes kind, field, and command.
 - Do not add a plural "s" to English words in Vietnamese text: write "các Pod", not "các Pods".
 - Address the reader as "bạn".
-- Translate the caption of diagrams and the text inside Mermaid diagrams, but keep component names in English.
+- Translate the title, description, and labels of diagrams, but keep component names in English.
 
 ## Components
 
@@ -152,25 +153,17 @@ Shows an image with a caption and a credit line. Use it for official diagrams.
 - `source` and `sourceUrl` are required for every image that you did not draw yourself. The default license text is "CC BY 4.0". Set `license="..."` if the image has another license.
 - Use an official diagram when one exists for the topic. Explain below the image how to read it.
 
-### Mermaid diagrams
+### Diagram
 
-Write a fenced code block with the language `mermaid`. Text after the language is the caption.
+Shows a diagram from the `diagrams/` folder of the lesson. One JSON file holds the drawing for both languages.
 
-````mdx
-```mermaid How a Service finds its Pods
-flowchart LR
-    client["Client Pod"] --> svc["Service web<br/>ClusterIP 10.96.0.20"]
-    svc --> pod1["Pod web-1"]
-    svc --> pod2["Pod web-2"]
+```mdx
+<Diagram name="service-to-pods" />
 ```
-````
 
-- Use `flowchart LR`, `flowchart TD`, or `sequenceDiagram`. Use `stateDiagram-v2` for life cycles.
-- Put every label in double quotes inside the brackets: `id["Label (with details)"]`. Use `<br/>` for a line break.
-- Node ids are plain words without spaces. Do not use `end` as an id.
-- Do not set colors or styles (`style`, `classDef`, `fill`). The site theme sets the colors for light and dark mode.
-- Keep diagrams small: about 4 to 10 nodes. Draw two simple diagrams rather than one complex diagram.
-- Every lesson needs at least one diagram (official Figure or Mermaid) that shows the architecture or the workflow of the topic.
+- The [diagram guide](DIAGRAM_GUIDE.md) explains the format and shows examples.
+- Preview your diagrams with `npm run diagrams:preview <lesson folder>`.
+- Every lesson needs at least one diagram (`Figure` or `Diagram`) that shows the architecture or the workflow of the topic.
 
 ### Steps
 
@@ -278,7 +271,7 @@ To check one module or lesson only:
 node scripts/validate-content.mjs content/kubernetes/modules/03-workloads
 ```
 
-Mermaid diagrams are drawn in the browser. Run `npm run dev` and open the lesson to check them.
+Run `npm run dev` and open the lesson to check the result in both languages and both themes.
 
 ## Licenses
 

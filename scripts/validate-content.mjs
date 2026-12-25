@@ -6,7 +6,7 @@ import matter from "gray-matter"
 import remarkGfm from "remark-gfm"
 
 const LOCALES = ["en", "vi"]
-const ALLOWED_COMPONENTS = new Set(["Callout", "Figure", "Steps", "Tabs", "Tab", "Lab", "Solution"])
+const ALLOWED_COMPONENTS = new Set(["Callout", "Diagram", "Figure", "Steps", "Tabs", "Tab", "Lab", "Solution"])
 const CALLOUT_TYPES = new Set(["note", "tip", "warning", "exam"])
 const MIN_QUESTIONS = 3
 const MAX_DESCRIPTION_LENGTH = 180
@@ -88,7 +88,6 @@ function isLocalized(value) {
 
 function analyze(body) {
   const codeBlocks = []
-  const mermaid = []
   const headings = []
   const prose = []
   let fence = null
@@ -104,8 +103,7 @@ function analyze(body) {
     }
     if (fence !== null) {
       if (trimmed === fence) {
-        const target = current.lang === "mermaid" ? mermaid : codeBlocks
-        target.push(current)
+        codeBlocks.push(current)
         fence = null
         current = null
       } else {
@@ -121,7 +119,6 @@ function analyze(body) {
   const text = prose.join("\n")
   return {
     codeBlocks,
-    mermaid,
     headings,
     unclosedFence: fence !== null,
     prose: text,
@@ -204,8 +201,8 @@ function compareLocales(dir, en, vi) {
   const name = rel(dir)
   const shape = (info) => info.headings.map((heading) => heading.level).join(",")
   if (shape(en) !== shape(vi)) error(name, "en.mdx and vi.mdx do not have the same heading structure")
-  if (en.mermaid.length !== vi.mermaid.length)
-    error(name, "en.mdx and vi.mdx do not have the same number of Mermaid diagrams")
+  if (en.codeBlocks.concat(vi.codeBlocks).some((block) => block.lang === "mermaid"))
+    error(name, "Mermaid is not supported, use the Diagram component (see docs/DIAGRAM_GUIDE.md)")
   if (en.figures.join("|") !== vi.figures.join("|")) error(name, "en.mdx and vi.mdx do not use the same Figure images")
   if (en.components.join("|") !== vi.components.join("|"))
     error(name, "en.mdx and vi.mdx do not use the same components in the same order")
