@@ -5,6 +5,8 @@ import { notFoundMetadata } from "@/lib/metadata"
 
 type Props = PageProps<"/[locale]/[...path]">
 
+export const instant = false
+
 export function generateStaticParams() {
   return [{ path: ["404"] }]
 }
