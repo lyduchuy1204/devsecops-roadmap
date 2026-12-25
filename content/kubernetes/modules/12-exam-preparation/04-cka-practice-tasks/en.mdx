@@ -17,7 +17,7 @@ The exam guide in [CKA exam guide](/learn/kubernetes/exam-preparation/cka-exam-g
 
 ## The lab cluster
 
-All tasks use one kubeadm cluster with three nodes. It starts at Kubernetes v1.37 so that you can practice the upgrade in Task 2. You run `kubectl` and `helm` on the base host and use `ssh` to reach a node when a task names one.
+All tasks use one kubeadm cluster with three nodes. It starts at Kubernetes v1.37 so that you can practice the upgrade in Task 2. If you already upgraded your cluster, go back to the snapshots of the machines that you made in [Upgrade a kubeadm Cluster](/learn/kubernetes/cluster-setup/cluster-upgrade#before-you-start). You run `kubectl` and `helm` on the base host and use `ssh` to reach a node when a task names one.
 
 <Diagram name="lab-cluster" />
 
@@ -214,7 +214,9 @@ Verify:
 kubectl get nodes
 ```
 
-`cp1` must show `Ready` and the v1.38 version. If it shows `Ready,SchedulingDisabled`, the API server was not back yet when you ran `kubectl uncordon`. Run that command again. The workers still show v1.37, which the version skew policy allows. For a node that joins as an extra control plane node, upload the certificates first with `kubeadm init phase upload-certs --upload-certs` and pass the printed key to `kubeadm token create --print-join-command --certificate-key`. The uploaded certificates are deleted after two hours. The full procedure is in [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) and [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+`cp1` must show `Ready` and the v1.38 version. If it shows `Ready,SchedulingDisabled`, the API server was not back yet when you ran `kubectl uncordon`. Run that command again. The workers still show v1.37, which the version skew policy allows.
+
+If a task asks for the join command of an extra control plane node, upload the certificates first with `kubeadm init phase upload-certs --upload-certs` and pass the printed key to `kubeadm token create --print-join-command --certificate-key`. The uploaded certificates are deleted after two hours. The full procedure is in [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) and [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
 
 </Solution>
 
@@ -261,7 +263,7 @@ etcdutl snapshot restore /opt/backup/etcd-golden.db --data-dir /var/lib/etcd-res
   --bump-revision 1000000000 --mark-compacted
 ```
 
-The last two flags make every kubelet, controller, and network component load the restored state again. Without them, a node can keep old data, and new Pods stay in `ContainerCreating`.
+The last two flags make every kubelet, controller, and network component load the restored state again. Without them, a node can keep old data, and new Pods can stay in `Pending` or `ContainerCreating` on it.
 
 Edit `/etc/kubernetes/manifests/etcd.yaml`. Change only the `hostPath` of the volume named `etcd-data`. The path inside the container stays `/var/lib/etcd`:
 
@@ -281,14 +283,14 @@ mv /root/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/mani
 systemctl restart kubelet
 ```
 
-The API server needs a minute or two to answer. Then verify:
+The API server needs one or two minutes to answer. kube-proxy and CoreDNS need up to two minutes more, so a new Service and its name can fail during this time. Then verify:
 
 ```bash
 kubectl get pods -n kube-system
 kubectl get deployment golden-check -n default
 ```
 
-On a kubeadm cluster, also set `etcd.local.dataDir` to `/var/lib/etcd-restore` in the `kubeadm-config` ConfigMap, so that a later `kubeadm upgrade` keeps the new path. Since etcd 3.6, only `etcdutl` restores snapshots and shows their status. `etcdctl` takes them. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+On a kubeadm cluster, also set `etcd.local.dataDir` to `/var/lib/etcd-restore` in the `kubeadm-config` ConfigMap, so that a later `kubeadm upgrade` keeps the new path. Since etcd 3.6, only `etcdutl` restores snapshots and shows their status. `etcdctl` takes them. [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) explains every step and has a short version for the exam.
 
 Setup for practice. Run this as root on `cp1` right before you start the task. It needs `etcdctl` and `etcdutl` on the node, and kubeadm does not install them. [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) shows how to download them:
 
@@ -537,7 +539,7 @@ The first test prints the response of the ledger. The second and the third test 
 
 <Lab title="Task 7: Route traffic with Gateway API and inspect the CRDs">
 
-Host: base host. The Gateway API CRDs from the standard channel and a Gateway controller are installed. The Gateway `main-gw` in the namespace `infra` has a listener named `http` on port 80 that accepts routes from all namespaces. The Services `api-v1` and `api-v2` in the namespace `shop` listen on port 8080.
+Host: base host. The Gateway API CRDs and a Gateway controller are installed. The Gateway `main-gw` in the namespace `infra` has a listener named `http` on port 80 that accepts routes from all namespaces. The Services `api-v1` and `api-v2` in the namespace `shop` listen on port 8080.
 
 Setup. Install the CRDs, a Gateway controller, and its GatewayClass as in [Gateway API](/learn/kubernetes/services-networking/gateway-api). Then create the Gateway. Replace `eg` with your GatewayClass:
 
@@ -723,7 +725,7 @@ With `WaitForFirstConsumer`, the claim stays `Pending` until a Pod uses it. Then
 
 <Lab title="Task 9: Bring a NotReady worker back">
 
-Host: `worker2`. `kubectl get nodes` shows `worker2` as `NotReady`. Find the cause and fix it. The fix must survive a reboot of the node.
+Host: `worker2`. `kubectl get nodes` shows `worker2` as `NotReady`. Find every cause and fix it. The fix must survive a reboot of the node.
 
 <Solution>
 
@@ -733,24 +735,48 @@ A node shows `NotReady` when its kubelet stops posting status, or when the kubel
 ssh worker2
 sudo -i
 systemctl status kubelet
-systemctl start kubelet
-journalctl -u kubelet -n 50 --no-pager
+journalctl -u kubelet -n 100 --no-pager | grep 'command failed'
 ```
 
-In this scenario `systemctl status` shows that the kubelet is stopped and disabled. After the start it fails at once, and the journal says that it cannot load its config file at `/var/lib/kubelet/config.yml`. If the last lines do not show this yet, wait a few seconds and run `journalctl` again. The real file is `/var/lib/kubelet/config.yaml`. Find where the wrong path comes from:
+The status is `activating (auto-restart)`, so the kubelet crashes again and again. The log gives the reason:
 
-```bash
-systemctl cat kubelet
-ls /var/lib/kubelet/
+```text
+"command failed" err="failed to run Kubelet: validate service connection: validate CRI v1 runtime API for endpoint \"unix:///var/run/containerd/containerd.sock\": ... connect: no such file or directory"
 ```
 
-`systemctl cat` prints the unit and its drop-in files. The kubeadm package puts the `--config` flag in `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf`. Fix the path, reload systemd, and enable the service so that it starts after a reboot:
+The kubelet cannot reach the container runtime. Check containerd in the same way:
 
 ```bash
-sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
-systemctl daemon-reload
-systemctl enable --now kubelet
-systemctl is-enabled kubelet
+systemctl status containerd
+journalctl -u containerd -n 20 --no-pager | grep config.toml
+```
+
+```text
+level=error msg="Failure unmarshaling TOML" column=29 error="toml: expected keyword \"true\"" file=/etc/containerd/config.toml row=90
+```
+
+containerd does not start, because its configuration has a typing error: `SystemdCgroup = ture`. Correct it and restart containerd. Then read the log of the kubelet again, because one fault can hide the next one:
+
+```bash
+sed -i 's/SystemdCgroup = ture/SystemdCgroup = true/' /etc/containerd/config.toml
+systemctl restart containerd
+systemctl is-active containerd
+sleep 15
+journalctl -u kubelet -n 100 --no-pager | grep 'command failed' | tail -n 1
+```
+
+```text
+"command failed" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"
+```
+
+`swapoff` turns the swap off now. The line in `/etc/fstab` would turn it on again at the next boot, so change this file too:
+
+```bash
+swapon --show
+swapoff -a
+sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+systemctl restart kubelet
+systemctl is-enabled kubelet containerd
 ```
 
 Verify from the base host:
@@ -761,14 +787,15 @@ exit
 kubectl get nodes
 ```
 
-`worker2` returns to `Ready` within a minute. Other causes that you check in the same way are a stopped container runtime (`systemctl status containerd`), a full disk (`df -h`), and a wrong flag in `/var/lib/kubelet/kubeadm-flags.env`. See [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+`worker2` returns to `Ready` within a minute. Other causes that you check in the same way are a stopped kubelet, a wrong path in the systemd drop-in (`systemctl cat kubelet`), a full disk (`df -h`), and a wrong flag in `/var/lib/kubelet/kubeadm-flags.env`. See [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
 
-Break it to practice. Run this on `worker2` as root:
+Break it to practice. Run this on `worker2` as root. The last command reports that containerd failed, and this is the goal:
 
 ```bash
-sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
-systemctl daemon-reload
-systemctl disable --now kubelet
+sed -i 's/SystemdCgroup = true/SystemdCgroup = ture/' /etc/containerd/config.toml
+fallocate -l 512M /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+systemctl restart containerd kubelet
 ```
 
 </Solution>
@@ -777,48 +804,80 @@ systemctl disable --now kubelet
 
 <Lab title="Task 10: Fix the kube-apiserver">
 
-Host: `cp1`. After a change to the control plane, every `kubectl` command fails, most of the time with a message that the connection to `192.168.56.10:6443` was refused. Fix the cluster.
+Host: `cp1`. After a change to the control plane, every `kubectl` command fails with a message that the connection to `k8s-api:6443` was refused. Fix the cluster.
 
 <Solution>
 
-Without the API server, `kubectl` cannot help you. Look at the containers directly with `crictl`:
+Without the API server, `kubectl` cannot help you. Back up the manifest outside the manifests directory and look at the containers directly with `crictl`:
 
 ```bash
 ssh cp1
 sudo -i
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+crictl ps -a --name kube-apiserver
+```
+
+The list is empty. The kubelet did not start a container, so there is no container log, and the reason is in the log of the kubelet. Leave out the lines with `refused`, because they only repeat that the API server is down:
+
+```bash
+journalctl -u kubelet --no-pager | grep kube-apiserver-cp1 | grep -v refused | tail -n 5
+```
+
+The last lines say that the kubelet rejected the Pod:
+
+```text
+"Failed to admit pod, unexpected error while attempting to recover from admission failure" pod="kube-system/kube-apiserver-cp1" err="preemption: error finding a set of pods to preempt: no set of running pods found to reclaim resources: [(res: cpu, q: 248400), ]"
+```
+
+The manifest is valid, but the node has too little CPU for the Pod: 248400m are missing. Compare the request with the original value of kubeadm, which is `250m`:
+
+```bash
+grep -A 2 requests /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i 's/cpu: 250$/cpu: 250m/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Now a container appears, but it exits at once. Read its log:
+
+```bash
 crictl ps -a --name kube-apiserver
 crictl logs <container-id>
 ```
 
-If the container restarts too fast to read, use the log files that the kubelet keeps:
+```text
+"command failed" err="failed to parse service-account-issuer-key-file: open /etc/kubernetes/pki/sa.key: no such file or directory"
+```
+
+If the container is replaced before you can read its log, use the files that the kubelet keeps:
 
 ```bash
-ls /var/log/pods/ | grep kube-apiserver
 tail -n 20 /var/log/pods/kube-system_kube-apiserver-cp1_*/kube-apiserver/*.log
 ```
 
-In this scenario the logs show failed connections to etcd on `127.0.0.1:2380`. Port 2380 is the etcd peer port. Clients use port 2379. Back up the manifest outside the manifests directory, then fix the flag:
+The file exists on the node, but the process sees only what the Pod mounts. So compare the volume with the path:
 
 ```bash
-cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
-grep -- '--etcd-servers' /etc/kubernetes/manifests/kube-apiserver.yaml
-sed -i 's#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#' /etc/kubernetes/manifests/kube-apiserver.yaml
+ls /etc/kubernetes/pki/sa.key
+grep -B 3 'name: k8s-certs' /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
 
-The kubelet sees the changed file and recreates the static Pod. Wait for the container, then check the API:
+The volume `k8s-certs` has the `hostPath` `/etc/kubernetes/certs`. This is an empty directory that the kubelet created, because the type is `DirectoryOrCreate`. Correct the path, wait for the container, and check the API:
 
 ```bash
+sed -i 's#path: /etc/kubernetes/certs#path: /etc/kubernetes/pki#' /etc/kubernetes/manifests/kube-apiserver.yaml
 crictl ps --name kube-apiserver
 kubectl get --raw='/readyz?verbose' --kubeconfig /etc/kubernetes/admin.conf
 kubectl get nodes --kubeconfig /etc/kubernetes/admin.conf
+rmdir /etc/kubernetes/certs
 ```
 
-If no new container appears at all, the manifest may be invalid YAML. Check `journalctl -u kubelet` for parse errors. See [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
+The API server needs up to a minute, so repeat the two `kubectl` commands. If it does not come back, run `systemctl restart kubelet`. A kubelet that was restarted while the API server was down can ignore your next change of a manifest. If the kubelet log says `couldn't parse as pod`, the manifest is not valid YAML or a field has a wrong type. See [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
 
 Break it to practice. Run this on `cp1` as root:
 
 ```bash
-sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2380#' /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i -e 's/cpu: 250m/cpu: 250/' \
+  -e 's#path: /etc/kubernetes/pki$#path: /etc/kubernetes/certs#' \
+  /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
 
 </Solution>
@@ -876,7 +935,7 @@ kubectl -n shop get service api -o jsonpath='{.spec.ports[0].targetPort}{"\n"}'
 kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080
 ```
 
-See [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+An old CoreDNS Pod can still answer for a few seconds after the restart, so repeat a lookup that fails. See [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
 
 Break it to practice. Run this from the base host:
 
@@ -933,7 +992,7 @@ kubectl -n "$NS" logs "$POD" -c worker | grep ERROR > /opt/batch-errors.txt
 wc -l /opt/batch-errors.txt
 ```
 
-If the container restarted and the task asks about the crashed run, add `--previous`. Helm marks a release as deployed without waiting for the Pods unless you pass `--wait`. The flag `--kubelet-insecure-tls` turns off a certificate check, so use it only in a lab. See [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Logs](/learn/kubernetes/troubleshooting/logs), and [Helm: install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+If the container restarted and the task asks about the crashed run, add `--previous`. Helm marks a release as deployed without waiting for the Pods unless you pass `--wait`. The flag `--kubelet-insecure-tls` turns off a certificate check, so use it only in a lab. See [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Logs](/learn/kubernetes/troubleshooting/logs), and [Install and Manage Releases with Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
 
 </Solution>
 
@@ -956,13 +1015,22 @@ kubectl taint node worker2 dedicated=gpu:NoSchedule-
 kubectl label node worker2 accelerator-
 helm uninstall metrics-server -n kube-system
 ssh -t worker1 sudo rm -f /etc/kubernetes/manifests/node-probe.yaml /srv/data/out.txt
+ssh -t worker2 sudo rm -f /swapfile
 ```
 
-Task 2 needs a new cluster with v1.37. For Task 3, choose another data directory, because `etcdutl` does not restore into a directory that already has data.
+Task 2 needs a cluster with v1.37 again. Go back to the snapshots of the machines from [Upgrade a kubeadm Cluster](/learn/kubernetes/cluster-setup/cluster-upgrade#before-you-start), or build a new cluster. For Task 3, choose another data directory, because `etcdutl` does not restore into a directory that already has data.
+
+## What these tasks do not cover
+
+Twelve tasks do not touch every competency. The two mock exams on the [CKA exam page](/exams/cka) also have Ingress, Kustomize, ConfigMaps and Secrets, a new user, certificates, a DaemonSet, and a PriorityClass. Three jobs are neither in these tasks nor in the two mock exams. Repeat the labs of these lessons with a timer:
+
+- [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane): add a control plane node.
+- [kubeadm: Create the Cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster): create a cluster and install a CNI plugin.
+- [Operators](/learn/kubernetes/extending-kubernetes/operators): install and configure an operator.
 
 ## Summary
 
 - The twelve tasks follow the CKA weights: three for cluster architecture, two for workloads, two for networking, one for storage, and four for troubleshooting.
 - Every solution ends with a check: `kubectl auth can-i`, `rollout history`, route status conditions, `kubectl get` on the result, or a test request from a temporary Pod.
 - For control plane faults, use `crictl`, `/var/log/pods`, and `journalctl -u kubelet`, and keep manifest backups outside `/etc/kubernetes/manifests`.
-- Repeat the tasks until each one takes less than seven minutes, then move on to the exam simulator.
+- Repeat the tasks until each one takes less than seven minutes, then move on to the two [mock exams](/exams/cka) and the exam simulator.

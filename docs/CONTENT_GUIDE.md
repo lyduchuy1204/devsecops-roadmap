@@ -247,6 +247,22 @@ kind: Deployment
 
 Leave a blank line after an opening component tag and before a closing tag when the content has Markdown (lists, code blocks, headings). See the examples above.
 
+## Clusters and labs of the Kubernetes course
+
+The course uses two clusters. A lesson says which one it needs when the difference matters.
+
+| Cluster | Built in | Nodes | Version |
+| --- | --- | --- | --- |
+| kind | `01-core-concepts/01-what-is-kubernetes` | `kind-control-plane`, `kind-worker`, `kind-worker2` | v1.37 |
+| kubeadm | `02-cluster-setup/04` and `05` | `cp1`, `worker1`, `worker2` | v1.37.4, upgraded to v1.38.0 in `07` |
+
+- Run every command of a changed lesson from the first to the last block on one of these clusters before you open a pull request. Copy the output from this run.
+- Create every object that an example uses, and delete it at the end. The next lesson starts in the namespace `default` without leftovers.
+- Add a wait (`kubectl wait`, `kubectl rollout status`) where a reader who types fast gets an error.
+- Define a term in one sentence at its first use, in the order of the lessons. Then link to the lesson with the details.
+- A lab must be solvable without the solution. The solution never shows a command or field for the first time. Prefer tasks that change or repair an existing object.
+- Say in one sentence when the CKA curriculum does not name a part.
+
 ## Course covers
 
 Every course in `content/roadmap.json` has a cover image in `public/images/courses/<track>.svg`. The home page and the roadmap show it.
