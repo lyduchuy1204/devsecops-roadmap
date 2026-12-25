@@ -1,7 +1,8 @@
 import "server-only"
 
-import { getLessonSource, getTracks, lessonPath } from "@/lib/content"
+import { getLessonSource, getTracks, lessonPath, type Lesson } from "@/lib/content"
 import type { Locale } from "@/lib/i18n"
+import { splitTerms } from "@/lib/search-text"
 import { extractSections } from "@/lib/toc"
 
 export type SearchDocument = {
@@ -9,47 +10,64 @@ export type SearchDocument = {
   url: string
   title: string
   heading: string
-  group: string
-  text: string
+  module: string
+  snippet: string
+  words: string
 }
 
-const MAX_TEXT_LENGTH = 700
+const SNIPPET_LENGTH = 160
+
+function shorten(text: string): string {
+  if (text.length <= SNIPPET_LENGTH) return text
+  return text.slice(0, text.lastIndexOf(" ", SNIPPET_LENGTH))
+}
+
+function wordsOutside(snippet: string, text: string): string {
+  const shown = new Set(splitTerms(snippet))
+  return [...new Set(splitTerms(text))]
+    .filter((term) => !shown.has(term))
+    .sort()
+    .join(" ")
+}
+
+function describe(text: string): Pick<SearchDocument, "snippet" | "words"> {
+  const snippet = shorten(text.replace(/\s*\|\s*/g, " "))
+  return { snippet, words: wordsOutside(snippet, text) }
+}
+
+function buildLessonDocuments(lesson: Lesson, moduleTitle: string, locale: Locale): SearchDocument[] {
+  const url = `/${locale}${lessonPath(lesson)}`
+  const title = lesson.title[locale]
+  const description = lesson.description[locale]
+  const sections = extractSections(getLessonSource(lesson, locale))
+  const introduction = sections.find((section) => !section.heading)?.text ?? ""
+
+  return [
+    {
+      id: lesson.id,
+      url,
+      title,
+      heading: "",
+      module: moduleTitle,
+      ...describe(`${description} ${introduction}`),
+    },
+    ...sections
+      .filter((section) => section.heading)
+      .map((section) => ({
+        id: `${lesson.id}#${section.id}`,
+        url: `${url}#${section.id}`,
+        title,
+        heading: section.heading,
+        module: moduleTitle,
+        ...describe(section.text),
+      })),
+  ]
+}
 
 export function buildSearchIndex(locale: Locale): SearchDocument[] {
-  const documents: SearchDocument[] = []
-
-  for (const track of getTracks()) {
-    for (const courseModule of track.modules) {
-      for (const lesson of courseModule.lessons) {
-        const url = `/${locale}${lessonPath(lesson)}`
-        const group = `${track.title[locale]} · ${courseModule.title[locale]}`
-        const sections = extractSections(getLessonSource(lesson, locale))
-
-        documents.push({
-          id: lesson.id,
-          url,
-          title: lesson.title[locale],
-          heading: "",
-          group,
-          text: `${lesson.description[locale]} ${sections.find((section) => !section.heading)?.text ?? ""}`.slice(
-            0,
-            MAX_TEXT_LENGTH,
-          ),
-        })
-
-        for (const section of sections) {
-          if (!section.heading) continue
-          documents.push({
-            id: `${lesson.id}#${section.id}`,
-            url: `${url}#${section.id}`,
-            title: lesson.title[locale],
-            heading: section.heading,
-            group,
-            text: section.text.slice(0, MAX_TEXT_LENGTH),
-          })
-        }
-      }
-    }
-  }
-  return documents
+  return getTracks().flatMap((track) =>
+    track.modules.flatMap((courseModule) =>
+      courseModule.lessons.flatMap((lesson) => buildLessonDocuments(lesson, courseModule.title[locale], locale)),
+    ),
+  )
 }

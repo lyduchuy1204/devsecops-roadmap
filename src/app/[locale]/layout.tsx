@@ -1,9 +1,10 @@
 import type { Metadata, Viewport } from "next"
-import { JetBrains_Mono, Montserrat } from "next/font/google"
 import { notFound } from "next/navigation"
 
+import { fontVariables } from "@/app/fonts"
 import { Footer } from "@/components/layout/Footer"
 import { Header } from "@/components/layout/Header"
+import { SkipLink } from "@/components/layout/SkipLink"
 import { siteConfig } from "@/config/site"
 import { getDictionary } from "@/lib/dictionary"
 import { isLocale, locales } from "@/lib/i18n"
@@ -11,17 +12,7 @@ import { themeScript } from "@/lib/theme"
 
 import "../globals.css"
 
-const montserrat = Montserrat({
-  variable: "--font-montserrat",
-  subsets: ["latin", "vietnamese"],
-  display: "swap",
-})
-
-const jetbrainsMono = JetBrains_Mono({
-  variable: "--font-jetbrains-mono",
-  subsets: ["latin", "vietnamese"],
-  display: "swap",
-})
+export const ensureStatic = "navigation"
 
 export function generateStaticParams() {
   return locales.map((locale) => ({ locale }))
@@ -53,24 +44,14 @@ export default async function RootLayout({ children, params }: LayoutProps<"/[lo
   const dict = getDictionary(locale)
 
   return (
-    <html
-      lang={locale}
-      data-theme="light"
-      suppressHydrationWarning
-      className={`${montserrat.variable} ${jetbrainsMono.variable} h-full antialiased`}
-    >
+    <html lang={locale} data-theme="light" suppressHydrationWarning className={`${fontVariables} h-full antialiased`}>
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body className="flex min-h-full flex-col">
-        <a
-          href="#content"
-          className="sr-only z-50 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-fg focus:not-sr-only focus:fixed focus:top-3 focus:left-3"
-        >
-          {dict.nav.skip}
-        </a>
+        <SkipLink label={dict.nav.skip} />
         <Header locale={locale} dict={dict} />
-        <main id="content" className="flex-1">
+        <main id="content" tabIndex={-1} className="flex-1 outline-none">
           {children}
         </main>
         <Footer locale={locale} dict={dict} />

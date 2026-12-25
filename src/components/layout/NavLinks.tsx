@@ -15,19 +15,22 @@ type Props = {
   onNavigate?: () => void
 }
 
-function Links({ items, orientation = "row", onNavigate, pathname }: Props & { pathname: string | null }) {
+export function NavLinks({ items, orientation = "row", onNavigate }: Props) {
+  const pathname = usePathname()
+
   return (
-    <ul className={clsx("flex", orientation === "row" ? "items-center gap-1" : "flex-col gap-1")}>
+    <ul className={clsx("flex gap-1", orientation === "row" ? "items-center" : "flex-col")}>
       {items.map((item) => {
-        const active = pathname !== null && (pathname === item.href || pathname.startsWith(`${item.href}/`))
+        const current = pathname === item.href
+        const active = current || pathname.startsWith(`${item.href}/`)
         return (
           <li key={item.href}>
             <Link
               href={item.href}
               onClick={onNavigate}
-              aria-current={active ? "page" : undefined}
+              aria-current={current ? "page" : active ? "true" : undefined}
               className={clsx(
-                "block rounded-lg px-3 py-2 text-sm font-semibold transition-colors",
+                "flex h-10 items-center rounded-lg px-3 text-sm font-semibold transition-colors",
                 active ? "bg-primary-soft text-fg" : "text-muted hover:bg-bg-soft hover:text-fg",
               )}
             >
@@ -38,13 +41,4 @@ function Links({ items, orientation = "row", onNavigate, pathname }: Props & { p
       })}
     </ul>
   )
-}
-
-export function NavLinks(props: Props) {
-  const pathname = usePathname()
-  return <Links {...props} pathname={pathname} />
-}
-
-export function NavLinksFallback(props: Props) {
-  return <Links {...props} pathname={null} />
 }

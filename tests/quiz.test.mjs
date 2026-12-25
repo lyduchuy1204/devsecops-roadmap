@@ -32,6 +32,7 @@ test("reads the text of one language", () => {
     explanation: localized("explanation"),
     lessonTitle: localized("lesson"),
     lessonPath: "/learn/demo/start/first",
+    trackId: "demo",
     moduleSlug: "start",
     exams: ["basic"],
   }
@@ -43,7 +44,7 @@ test("reads the text of one language", () => {
     explanation: "explanation vi",
     lessonTitle: "lesson vi",
     lessonUrl: "/vi/learn/demo/start/first",
-    moduleSlug: "start",
+    moduleId: "demo/start",
     exams: ["basic"],
   })
 })

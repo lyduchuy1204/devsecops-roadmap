@@ -9,10 +9,12 @@ import { ExamBadge } from "@/components/ui/Badge"
 import { ButtonLink } from "@/components/ui/Button"
 import { siteConfig } from "@/config/site"
 import { getExams, getRoadmap, getTrack, getTrackQuestions } from "@/lib/content"
-import { format, getDictionary } from "@/lib/dictionary"
+import { getDictionary } from "@/lib/dictionary"
+import { format } from "@/lib/format"
 import { isLocale, locales } from "@/lib/i18n"
 import { pageMetadata } from "@/lib/metadata"
 
+const FEATURED_TRACKS = 6
 const stepIcons = [BookOpen, FlaskConical, ListChecks, ScrollText]
 
 export async function generateMetadata({ params }: PageProps<"/[locale]">): Promise<Metadata> {
@@ -33,7 +35,11 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
   const roadmap = getRoadmap()
   const kubernetes = getTrack("kubernetes")
   const exams = getExams().filter((exam) => exam.trackId === "kubernetes")
-  const tracks = roadmap.stages.flatMap((stage) => stage.tracks)
+  const allTracks = roadmap.stages.flatMap((stage) => stage.tracks)
+  const tracks = [
+    ...allTracks.filter((track) => track.status === "available"),
+    ...allTracks.filter((track) => track.status === "planned"),
+  ].slice(0, FEATURED_TRACKS)
 
   const stats = kubernetes
     ? [
@@ -46,7 +52,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
 
   return (
     <>
-      <section className="relative overflow-hidden bg-navy text-white">
+      <section className="relative on-navy overflow-hidden bg-navy text-white">
         <div className="hero-grid absolute inset-0" aria-hidden="true" />
         <div className="container-page relative grid items-center gap-12 py-16 lg:grid-cols-[1.05fr_1fr] lg:py-24">
           <div>
@@ -65,16 +71,16 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
               </ButtonLink>
               <Link
                 href={`/${locale}/roadmap`}
-                className="inline-flex items-center justify-center rounded-lg border border-white/30 px-5 py-3 text-sm font-semibold transition-colors hover:bg-white/10"
+                className="inline-flex items-center justify-center rounded-lg border border-white/50 px-5 py-3 text-sm font-semibold transition-colors hover:bg-white/10"
               >
                 {dict.home.viewRoadmap}
               </Link>
             </div>
 
             {stats.length > 0 ? (
-              <dl className="mt-12 grid max-w-lg grid-cols-4 gap-4">
+              <dl className="mt-12 grid max-w-lg grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-4">
                 {stats.map((stat) => (
-                  <div key={stat.label}>
+                  <div key={stat.label} className="flex flex-col">
                     <dt className="order-2 mt-1 text-xs leading-4 text-white/70">{stat.label}</dt>
                     <dd className="text-2xl font-extrabold text-gold sm:text-3xl">{stat.value}</dd>
                   </div>
@@ -83,7 +89,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
             ) : null}
           </div>
 
-          <ClusterDiagram className="mx-auto w-full max-w-xl" />
+          <ClusterDiagram label={dict.home.diagram} className="mx-auto hidden w-full max-w-xl sm:block" />
         </div>
       </section>
 
@@ -141,7 +147,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
           </Link>
         </div>
         <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {tracks.slice(0, 6).map((track) => {
+          {tracks.map((track) => {
             const available = track.status === "available"
             return (
               <TrackCard
@@ -181,7 +187,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
       </section>
 
       <section className="container-page">
-        <div className="relative overflow-hidden rounded-3xl bg-navy px-6 py-12 text-white sm:px-12">
+        <div className="relative on-navy overflow-hidden rounded-3xl bg-navy px-6 py-12 text-white sm:px-12">
           <div className="hero-grid absolute inset-0" aria-hidden="true" />
           <div className="relative max-w-2xl">
             <h2 className="text-3xl font-extrabold tracking-tight">{dict.home.communityTitle}</h2>
@@ -194,7 +200,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
                 href={siteConfig.repoUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center rounded-lg border border-white/30 px-4 py-2.5 text-sm font-semibold transition-colors hover:bg-white/10"
+                className="inline-flex items-center justify-center rounded-lg border border-white/50 px-4 py-2.5 text-sm font-semibold transition-colors hover:bg-white/10"
               >
                 {dict.home.communityRepo}
               </a>

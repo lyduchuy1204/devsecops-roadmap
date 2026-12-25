@@ -11,7 +11,7 @@ import type { LessonDiagrams } from "@/lib/diagram/load"
 import type { Locale } from "@/lib/i18n"
 
 const prettyCodeOptions: PrettyCodeOptions = {
-  theme: { light: "github-light", dark: "github-dark-dimmed" },
+  theme: { light: "github-light-default", dark: "github-dark-dimmed" },
   keepBackground: false,
   defaultLang: "plaintext",
 }

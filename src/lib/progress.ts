@@ -10,31 +10,43 @@ const listeners = new Set<() => void>()
 
 let cachedRaw: string | null = null
 let cachedValue: ProgressMap = EMPTY
+let storageBlocked = false
 
-function readStorage(): ProgressMap {
-  let raw: string | null = null
+export function parseProgress(raw: string | null): ProgressMap {
+  if (!raw) return EMPTY
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY)
+    const data: unknown = JSON.parse(raw)
+    if (typeof data !== "object" || data === null || Array.isArray(data)) return EMPTY
+    return Object.fromEntries(
+      Object.entries(data).filter((entry): entry is [string, number] => typeof entry[1] === "number"),
+    )
   } catch {
     return EMPTY
   }
-  if (raw === cachedRaw) return cachedValue
+}
 
-  cachedRaw = raw
+function readStorage(): ProgressMap {
+  if (storageBlocked) return cachedValue
   try {
-    cachedValue = raw ? (JSON.parse(raw) as ProgressMap) : EMPTY
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    if (raw !== cachedRaw) {
+      cachedRaw = raw
+      cachedValue = parseProgress(raw)
+    }
   } catch {
-    cachedValue = EMPTY
+    storageBlocked = true
   }
   return cachedValue
 }
 
 function writeStorage(value: ProgressMap) {
+  cachedValue = value
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
+    const raw = JSON.stringify(value)
+    window.localStorage.setItem(STORAGE_KEY, raw)
+    cachedRaw = raw
   } catch {
-    cachedRaw = JSON.stringify(value)
-    cachedValue = value
+    storageBlocked = true
   }
   listeners.forEach((listener) => listener())
 }
@@ -56,11 +68,7 @@ export function setLessonCompleted(lessonId: string, completed: boolean) {
 }
 
 export function resetProgress(prefix: string) {
-  const next: Record<string, number> = {}
-  for (const [id, time] of Object.entries(readStorage())) {
-    if (!id.startsWith(prefix)) next[id] = time
-  }
-  writeStorage(next)
+  writeStorage(Object.fromEntries(Object.entries(readStorage()).filter(([id]) => !id.startsWith(prefix))))
 }
 
 export function useProgress(): ProgressMap {
