@@ -1,0 +1,285 @@
+---
+title: Troubleshoot node
+description: Đưa một node NotReady hoạt động trở lại bằng cách kiểm tra kubelet, container runtime, CNI plugin và node pressure. Sau đó cordon, drain và join lại node một cách an toàn.
+---
+
+Một node `NotReady` không nhận Pod mới, và sau vài phút cluster chuyển các Pod của nó sang node khác. Nguyên nhân gần như luôn nằm ngay trên node: kubelet, container runtime, network plugin hoặc một tài nguyên đã cạn. Bài này hướng dẫn bạn tìm và khắc phục nguyên nhân, cũng như ngừng sử dụng một node một cách an toàn.
+
+## NotReady nghĩa là gì
+
+Kubelet báo cáo về API server theo hai cách. Nó gia hạn một Lease trong namespace `kube-node-lease` mỗi 10 giây, và cập nhật `status` trong Node object của node đó. Node controller đọc cả hai.
+
+| Condition `Ready` | Ý nghĩa |
+| --- | --- |
+| `True` | Kubelet healthy và nhận Pod. |
+| `False` | Kubelet đang chạy và báo có vấn đề, ví dụ runtime hoặc Pod network chưa sẵn sàng. |
+| `Unknown` | Node controller không nhận được heartbeat trong 50 giây (mặc định). Kubelet đã dừng, máy đã tắt hoặc mạng bị đứt. |
+
+`kubectl get nodes` hiển thị `NotReady` cho cả `False` lẫn `Unknown`. Khi đó control plane thêm một taint: `node.kubernetes.io/not-ready` cho `False`, `node.kubernetes.io/unreachable` cho `Unknown`. Theo mặc định, Pod chịu được các taint này trong 300 giây. Hết thời gian đó Pod bị evict, và controller của chúng tạo Pod mới trên node khác. Xem bài [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations).
+
+Hãy bắt đầu từ API:
+
+```bash
+kubectl get nodes -o wide
+kubectl describe node worker1
+```
+
+Đọc ba phần trong output:
+
+- **Conditions**: `Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure`, mỗi condition kèm một message. `Kubelet stopped posting node status` nghĩa là không còn heartbeat. `cni plugin not initialized` nghĩa là thiếu Pod network.
+- **Taints**: `not-ready`, `unreachable`, `unschedulable` hoặc một taint về pressure.
+- **Events**: các lần kubelet restart và các lần eviction.
+
+## Tìm nguyên nhân
+
+```mermaid Cây quyết định cho một node NotReady
+flowchart TD
+    start["Node đang NotReady"] --> cond{"kubectl describe node:<br/>condition Ready?"}
+    cond -->|"Unknown"| reach{"Có ssh được<br/>vào node không?"}
+    cond -->|"False"| msg["Đọc message của condition:<br/>runtime hoặc CNI chưa sẵn sàng"]
+    reach -->|"Không"| power["Máy hoặc mạng đã down"]
+    reach -->|"Có"| kubelet{"systemctl status kubelet:<br/>active (running)?"}
+    kubelet -->|"Không"| journal["journalctl -u kubelet:<br/>sửa config, flag hoặc swap,<br/>rồi start kubelet"]
+    kubelet -->|"Có"| api["Log của kubelet: có tới được<br/>API server không? Certificate còn hạn?"]
+    msg --> runtime["Kiểm tra containerd, crictl info,<br/>Pod của CNI và /etc/cni/net.d"]
+```
+
+Đăng nhập vào node và chuyển sang root (`ssh worker1`, rồi `sudo -i`). Sáu lệnh sau trả lời được hầu hết câu hỏi:
+
+```bash
+systemctl status kubelet
+journalctl -u kubelet -e
+systemctl status containerd
+crictl info
+df -h
+free -m
+```
+
+`systemctl status` hiển thị `active (running)`, `inactive (dead)` hoặc `activating (auto-restart)`. Trạng thái cuối nghĩa là service crash liên tục. `journalctl -u kubelet -e` mở phần cuối log của kubelet. `crictl info` in ra hai condition của runtime là `RuntimeReady` và `NetworkReady`.
+
+## Nguyên nhân và cách sửa
+
+| Nguyên nhân | Cách kiểm tra | Cách sửa |
+| --- | --- | --- |
+| Kubelet bị stop hoặc disable | `systemctl status kubelet` hiển thị `inactive (dead)`. | `systemctl enable --now kubelet` |
+| Sai đường dẫn trong systemd drop-in | Status là `activating (auto-restart)`. Log báo file config không tồn tại. `status=203/EXEC` nghĩa là sai đường dẫn tới binary `kubelet`. | Sửa drop-in, rồi chạy `systemctl daemon-reload` và `systemctl restart kubelet`. |
+| Sai field trong `config.yaml` hoặc sai flag trong `kubeadm-flags.env` | Log báo không load được file config, hoặc `unknown flag`. | Sửa dòng bị sai, restart kubelet. |
+| Sai địa chỉ API server trong `/etc/kubernetes/kubelet.conf` | Kubelet vẫn chạy, log lặp lại `connection refused` hoặc timeout. | Sửa dòng `server:`, restart kubelet. |
+| Client certificate của kubelet hết hạn | Log báo `x509: certificate has expired or is not yet valid`. | Xem bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates). |
+| Container runtime bị down | `systemctl status containerd` không active, và `crictl info` báo lỗi. | `systemctl enable --now containerd` |
+| Thiếu CNI plugin | `Ready` là `False` kèm `cni plugin not initialized`. `/etc/cni/net.d` trống. | Cài hoặc sửa CNI plugin và kiểm tra Pod của nó trên node này. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
+| Swap đang bật, thường là sau khi reboot | Kubelet không start, và log nhắc tới swap. | `swapoff -a`, và xóa dòng swap trong `/etc/fstab`. |
+| Không có đường mạng tới API server | `curl -k https://<api-server>:6443/livez` chạy từ node không nhận được trả lời. | Sửa firewall hoặc route cho TCP port 6443. |
+
+Theo mặc định, kubelet không start trên node Linux đang bật swap.
+
+### Các file cấu hình của kubelet
+
+Trên node dựng bằng kubeadm, kubelet đọc nhiều file. Chỉ cần gõ sai trong một file là kubelet dừng.
+
+| File | Nội dung |
+| --- | --- |
+| `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | systemd drop-in chứa lệnh start. Nó trỏ tới các file bên dưới. |
+| `/var/lib/kubelet/config.yaml` | `KubeletConfiguration`: `staticPodPath`, `clusterDNS`, cgroup driver, các ngưỡng eviction. |
+| `/var/lib/kubelet/kubeadm-flags.env` | Các flag do kubeadm sinh ra cho node này. |
+| `/etc/default/kubelet` hoặc `/etc/sysconfig/kubelet` | Các flag bổ sung của quản trị viên (`KUBELET_EXTRA_ARGS`). |
+| `/etc/kubernetes/kubelet.conf` | kubeconfig mà kubelet dùng để kết nối tới API server. |
+
+`systemctl cat kubelet` in ra unit và mọi drop-in kèm đường dẫn. Sau khi sửa file unit hoặc drop-in, hãy chạy `systemctl daemon-reload` trước khi restart. Sau khi sửa `config.yaml` hoặc một file environment, chỉ cần restart.
+
+## Node pressure và eviction
+
+Một node bị pressure vẫn `Ready` nhưng bị mất Pod. Kubelet theo dõi memory, dung lượng đĩa, inode và process ID. Các ngưỡng hard eviction mặc định trên Linux là:
+
+| Signal | Ngưỡng | Node condition |
+| --- | --- | --- |
+| `memory.available` | dưới 100Mi | `MemoryPressure` |
+| `nodefs.available` | dưới 10% | `DiskPressure` |
+| `imagefs.available` | dưới 15% | `DiskPressure` |
+| `nodefs.inodesFree` | dưới 5% | `DiskPressure` |
+| `imagefs.inodesFree` | dưới 5% | `DiskPressure` |
+
+Khi một ngưỡng bị vượt, kubelet đặt condition tương ứng, và control plane thêm một taint `NoSchedule`, ví dụ `node.kubernetes.io/disk-pressure`. Trước tiên kubelet xóa các container đã chết và các image không dùng. Nếu vẫn chưa đủ, nó evict Pod, bắt đầu từ những Pod dùng nhiều hơn request của mình. Hard eviction không chờ grace period và không tôn trọng PodDisruptionBudget.
+
+Pod bị evict có phase `Failed` và status `Evicted`. Tìm các Pod đó và lý do chúng bị evict:
+
+```bash
+kubectl get pods -A --field-selector=status.phase=Failed
+kubectl describe node worker1
+df -h
+crictl rmi --prune
+```
+
+`crictl rmi --prune` xóa các image không dùng để giải phóng dung lượng đĩa. Xem thêm bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+## Bảo trì node: cordon, drain, uncordon
+
+Trước khi reboot hoặc nâng cấp một node, hãy chuyển các Pod của nó đi nơi khác.
+
+```bash
+kubectl cordon worker2
+kubectl drain worker2 --ignore-daemonsets
+kubectl uncordon worker2
+```
+
+- `cordon` đánh dấu node là unschedulable. Pod đang chạy vẫn ở lại. Node hiển thị `Ready,SchedulingDisabled`.
+- `drain` cordon node rồi evict các Pod của nó qua Eviction API. Lệnh này chờ các Pod dừng một cách gọn gàng (graceful termination) và tôn trọng PodDisruptionBudget.
+- `uncordon` cho phép schedule lên node trở lại. Các Pod không tự quay về.
+
+`drain` dừng lại và báo lỗi trong các trường hợp sau:
+
+| Pod trên node | Việc cần làm |
+| --- | --- |
+| Pod của DaemonSet | Thêm `--ignore-daemonsets`. Các Pod này vẫn ở lại node. |
+| Pod có volume `emptyDir` | Thêm `--delete-emptydir-data`. Dữ liệu sẽ mất. |
+| Pod không có controller (bare Pod) | Thêm `--force`. Pod bị xóa và không có gì tạo lại Pod đó. |
+| Pod được PodDisruptionBudget bảo vệ | `drain` thử lại cho tới khi budget cho phép evict. Hãy sửa các replica không healthy hoặc tăng số replica. |
+
+Static Pod không bị evict. Về PodDisruptionBudget, xem bài [Topology, Priority và Preemption](/learn/kubernetes/scheduling/topology-priority-and-preemption).
+
+<Callout type="warning" title="Các flag làm mất dữ liệu">
+`--force` xóa hẳn các bare Pod, còn `--delete-emptydir-data` xóa nội dung của volume `emptyDir`. `--disable-eviction` bỏ qua việc kiểm tra PodDisruptionBudget. Chỉ dùng các flag này khi task hoặc chủ của workload cho phép.
+</Callout>
+
+## Gỡ node ra và join lại
+
+Khi không sửa được một node, hãy gỡ nó ra rồi join lại.
+
+<Steps>
+
+### Drain node
+
+```bash
+kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
+```
+
+### Reset node
+
+Chạy lệnh này bằng quyền root trên `worker2`. Lệnh này xóa state mà kubeadm đã tạo:
+
+```bash
+kubeadm reset
+```
+
+### Xóa Node object
+
+```bash
+kubectl delete node worker2
+```
+
+### Join lại
+
+Tạo lệnh join mới trên `cp1`, rồi chạy lệnh được in ra bằng quyền root trên `worker2`:
+
+```bash
+kubeadm token create --print-join-command
+```
+
+</Steps>
+
+Còn có hai tính năng nữa hỗ trợ khi node gặp sự cố:
+
+- **Graceful node shutdown**: kubelet có thể trì hoãn việc tắt máy để dừng Pod một cách gọn gàng. Tính năng này chỉ hoạt động sau khi bạn đặt `shutdownGracePeriod` và `shutdownGracePeriodCriticalPods` trong cấu hình của kubelet. Mặc định cả hai đều bằng 0.
+- **Node Problem Detector**: một daemon, thường chạy dưới dạng DaemonSet, báo các vấn đề của node dưới dạng node condition và event. kubeadm không cài sẵn nó.
+
+## Thực hành
+
+<Lab title="Đưa một worker NotReady hoạt động trở lại và drain một node">
+
+Hãy dùng một cluster dành cho luyện tập. Làm hỏng `worker1` bằng các lệnh sau, chạy bằng quyền root trên `worker1`:
+
+```bash
+systemctl disable --now kubelet
+sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+```
+
+Từ `cp1`, tạo một bare Pod trên `worker2`:
+
+```bash
+kubectl run bare --image=nginx:1.29 --overrides='{"apiVersion":"v1","spec":{"nodeName":"worker2"}}'
+```
+
+Các task:
+
+1. `worker1` đang `NotReady`. Hãy đưa nó về `Ready`. Cách sửa phải còn hiệu lực sau khi reboot.
+2. Drain `worker2` để bảo trì. Trên node chỉ được còn lại Pod của DaemonSet. Bạn được phép xóa Pod `bare`. Sau đó cho phép schedule lên `worker2` trở lại.
+
+<Solution>
+
+**Task 1.** Message của condition cho biết kubelet đã ngừng gửi node status, vì vậy hãy vào node:
+
+```bash
+kubectl describe node worker1
+ssh worker1
+sudo -i
+systemctl status kubelet
+```
+
+Service đang `inactive (dead)` và `disabled`. Hãy start và enable nó, rồi kiểm tra lại:
+
+```bash
+systemctl enable --now kubelet
+systemctl status kubelet
+journalctl -u kubelet -n 20 --no-pager
+```
+
+Status bây giờ là `activating (auto-restart)`, tức là kubelet bị crash. Trong log có dòng `open /var/lib/kubelet/config.yml: no such file or directory`. Tìm xem đường dẫn này được đặt ở đâu:
+
+```bash
+ls /var/lib/kubelet/
+systemctl cat kubelet
+```
+
+File thật là `config.yaml`. Drop-in `10-kubeadm.conf` ghi sai tên. Sửa lại, reload systemd rồi restart:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl restart kubelet
+systemctl is-active kubelet
+```
+
+Rời khỏi node (gõ `exit` hai lần) và chờ tới khi node `Ready`:
+
+```bash
+kubectl get nodes
+```
+
+**Task 2.** Xem các Pod trên node, rồi drain:
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=worker2
+kubectl drain worker2 --ignore-daemonsets
+```
+
+`drain` cordon node, báo rằng Pod `bare` không có controller, rồi dừng lại mà không evict Pod nào. Task cho phép xóa Pod này, vì vậy hãy thêm `--force`. Cần thêm `--delete-emptydir-data` khi trên node có Pod dùng volume `emptyDir`:
+
+```bash
+kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
+kubectl get pods -A -o wide --field-selector spec.nodeName=worker2
+kubectl get nodes
+```
+
+Chỉ còn lại Pod của DaemonSet, và `worker2` hiển thị `Ready,SchedulingDisabled`. Sau khi bảo trì xong:
+
+```bash
+kubectl uncordon worker2
+kubectl get nodes
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Với một kubelet bị hỏng, hãy giữ đúng một thứ tự: `systemctl status kubelet`, `journalctl -u kubelet`, sửa file, `systemctl daemon-reload`, `systemctl restart kubelet`, rồi `kubectl get nodes`. Dùng `systemctl enable --now kubelet` để service cũng tự start sau khi reboot. Sau một task drain, hãy đọc lại đề xem có yêu cầu uncordon node hay không.
+</Callout>
+
+## Tóm tắt
+
+- `Ready` là `Unknown` khi heartbeat ngừng và là `False` khi kubelet báo có vấn đề. Hãy đọc message của condition trong `kubectl describe node` trước tiên.
+- Trên node, kiểm tra `systemctl status kubelet`, `journalctl -u kubelet`, `systemctl status containerd`, `crictl info`, `df -h` và `free -m`.
+- Chạy `systemctl daemon-reload` sau khi sửa unit hoặc drop-in của kubelet, rồi restart kubelet.
+- Pressure về memory, đĩa hoặc PID làm node bị taint và Pod bị evict, trong khi node vẫn `Ready`.
+- `cordon` chặn việc schedule, `drain` evict Pod và tôn trọng PodDisruptionBudget, còn `uncordon` đưa node hoạt động trở lại.

@@ -1,0 +1,851 @@
+---
+title: CKA Practice Tasks
+description: Twelve exam style CKA tasks across all five domains, each with clear acceptance criteria and a full solution with verification commands.
+---
+
+These twelve tasks follow the format of the CKA exam: a host, a namespace, a goal, and a result that a grader can check. They cover all five domains in proportion to their weights, so troubleshooting gets the most tasks. The tasks are original practice material, not real exam questions.
+
+## How to use these tasks
+
+- Set a timer for 6 to 8 minutes per task. Twelve tasks take about 90 minutes, which is close to the pace of the real exam.
+- Read the whole task first. Write down the host, the namespace, every name, and every file path.
+- Solve the task without opening the solution. Use only the pages the exam allows: kubernetes.io/docs, kubernetes.io/blog, helm.sh/docs, and gateway-api.sigs.k8s.io.
+- Verify your result with commands, then open the solution and compare. If you ran out of time, mark the task and repeat it the next day.
+- Tasks 9 to 11 need a broken cluster. Each solution ends with a "Break it to practice" block. Ask a partner to run it on your lab, or run it yourself and wait a day before you solve the task.
+
+The exam guide in [CKA exam guide](/learn/kubernetes/exam-preparation/cka-exam-guide) explains the exam rules. The commands that save time are in [kubectl speed techniques](/learn/kubernetes/exam-preparation/kubectl-speed-techniques).
+
+## The lab cluster
+
+All tasks use one kubeadm cluster with three nodes. It starts at Kubernetes v1.37 so that you can practice the upgrade in Task 2. You run `kubectl` and `helm` on the base host and use `ssh` to reach a node when a task names one.
+
+```mermaid The lab cluster used by the tasks
+flowchart LR
+    base["Base host<br/>kubectl, helm"]
+    subgraph lab["Cluster cka-lab"]
+        cp1["cp1<br/>control plane, etcd<br/>192.168.56.10"]
+        w1["worker1<br/>192.168.56.11"]
+        w2["worker2<br/>192.168.56.12"]
+    end
+    base -->|"ssh cp1"| cp1
+    base -->|"ssh worker1"| w1
+    base -->|"ssh worker2"| w2
+    w1 -->|"API on port 6443"| cp1
+    w2 -->|"API on port 6443"| cp1
+```
+
+You can build this cluster with the lessons [kubeadm: prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) and [kubeadm: create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). The tasks use the namespaces `ops`, `shop`, `ml`, `payments`, and `infra`. Create a namespace when a task needs it and it does not exist yet.
+
+<Callout type="exam">
+Every exam task starts with a host name. Run the `ssh` command from the task, check `kubectl config current-context` when the task gives a context, and `exit` back to the base host before the next task. Nested SSH is not supported, so you cannot jump from `cp1` to `worker1`.
+</Callout>
+
+## Cluster Architecture, Installation and Configuration
+
+<Lab title="Task 1: RBAC for a CI ServiceAccount">
+
+Host: base host. Namespace: `ops`.
+
+A CI system deploys applications to the `ops` namespace. Give it the least access it needs.
+
+- Create the ServiceAccount `ci-bot` in the namespace `ops`.
+- Create the Role `deploy-manager` in `ops`. It allows `get`, `list`, `watch`, `create`, `update`, and `patch` on Deployments, `get` and `list` on Pods, and `get` on the Pod logs.
+- Bind the Role to `ci-bot` with the RoleBinding `ci-bot-deploy`.
+
+Acceptance criteria: `ci-bot` can create Deployments in `ops` and read Pod logs there. It cannot delete Deployments, and it has no access to the `default` namespace.
+
+<Solution>
+
+The Role needs different verbs for different resources, so a manifest is faster than several imperative commands:
+
+```yaml title="deploy-manager.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deploy-manager
+  namespace: ops
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+```
+
+```bash
+kubectl create namespace ops --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n ops create serviceaccount ci-bot
+kubectl apply -f deploy-manager.yaml
+kubectl -n ops create rolebinding ci-bot-deploy --role=deploy-manager --serviceaccount=ops:ci-bot
+```
+
+Check every criterion with `kubectl auth can-i`. A ServiceAccount user name has the form `system:serviceaccount:<namespace>:<name>`:
+
+```bash
+kubectl auth can-i create deployments -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i get pods --subresource=log -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i delete deployments -n ops --as=system:serviceaccount:ops:ci-bot
+kubectl auth can-i list pods -n default --as=system:serviceaccount:ops:ci-bot
+```
+
+The first two commands must print `yes`, the last two must print `no`. See [RBAC](/learn/kubernetes/security/rbac) for the rule fields.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 2: Upgrade the control plane node and print a join command">
+
+Host: `cp1`. The cluster runs v1.37 and uses the `pkgs.k8s.io` package repository on Debian or Ubuntu.
+
+- Upgrade the control plane components, `kubelet`, and `kubectl` on `cp1` to the latest v1.38 patch release in the repository.
+- Do not upgrade `worker1` or `worker2`.
+- At the end, `cp1` must be `Ready` and schedulable again.
+- Write the full command that a new worker node runs to join the cluster to `/opt/join-worker.txt` on `cp1`.
+
+<Solution>
+
+Connect and become root, so that you do not need `sudo` for every command and file redirection:
+
+```bash
+ssh cp1
+sudo -i
+```
+
+Point the package repository at v1.38 and find the newest patch version:
+
+```bash
+sed -i 's#/v1.37/#/v1.38/#' /etc/apt/sources.list.d/kubernetes.list
+apt-get update
+apt-cache madison kubeadm
+```
+
+Upgrade kubeadm first, then check the plan and apply it. Replace `x` with the patch version that `apt-cache madison` shows:
+
+```bash
+# replace x with the latest patch version
+apt-mark unhold kubeadm && \
+apt-get install -y kubeadm='1.38.x-*' && \
+apt-mark hold kubeadm
+kubeadm version
+kubeadm upgrade plan
+kubeadm upgrade apply v1.38.x
+```
+
+Drain the node, upgrade the kubelet and kubectl, restart the kubelet, and make the node schedulable again:
+
+```bash
+kubectl drain cp1 --ignore-daemonsets
+apt-mark unhold kubelet kubectl && \
+apt-get install -y kubelet='1.38.x-*' kubectl='1.38.x-*' && \
+apt-mark hold kubelet kubectl
+systemctl daemon-reload
+systemctl restart kubelet
+kubectl uncordon cp1
+```
+
+The root shell on a kubeadm control plane node may not have a kubeconfig. If `kubectl` fails, run `export KUBECONFIG=/etc/kubernetes/admin.conf` first.
+
+Create a new bootstrap token and save the join command:
+
+```bash
+kubeadm token create --print-join-command > /opt/join-worker.txt
+cat /opt/join-worker.txt
+```
+
+Verify:
+
+```bash
+kubectl get nodes
+```
+
+`cp1` must show `Ready` and the v1.38 version. The workers still show v1.37, which the version skew policy allows. For a node that joins as an extra control plane node, upload the certificates first with `kubeadm init phase upload-certs --upload-certs` and pass the printed key to `kubeadm token create --print-join-command --certificate-key`. The uploaded certificates are deleted after two hours. The full procedure is in [Cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) and [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 3: Back up and restore etcd">
+
+Host: `cp1`. etcd runs as a static Pod that kubeadm created.
+
+- Save a snapshot of etcd to `/opt/backup/etcd-now.db`.
+- A snapshot from last week is at `/opt/backup/etcd-golden.db`. Restore it into the new data directory `/var/lib/etcd-restore` and make etcd use that directory.
+
+Acceptance criteria: the API server works after the restore, and the Deployment `golden-check` in the namespace `default`, which exists only in the old snapshot, is back.
+
+<Solution>
+
+Read the endpoint and certificate paths from the etcd manifest instead of guessing them:
+
+```bash
+ssh cp1
+sudo -i
+grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file)=' /etc/kubernetes/manifests/etcd.yaml
+```
+
+Save and check the snapshot:
+
+```bash
+mkdir -p /opt/backup
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /opt/backup/etcd-now.db
+etcdutl --write-out=table snapshot status /opt/backup/etcd-now.db
+```
+
+Stop the API server before you restore, as the Kubernetes documentation advises. Moving its manifest out of the static Pod directory stops it:
+
+```bash
+mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+etcdutl --data-dir /var/lib/etcd-restore snapshot restore /opt/backup/etcd-golden.db
+```
+
+Edit `/etc/kubernetes/manifests/etcd.yaml`. Change only the `hostPath` of the volume named `etcd-data`. The path inside the container stays `/var/lib/etcd`:
+
+```yaml title="/etc/kubernetes/manifests/etcd.yaml (part)"
+  volumes:
+  - hostPath:
+      path: /var/lib/etcd-restore
+      type: DirectoryOrCreate
+    name: etcd-data
+```
+
+The kubelet recreates the etcd Pod. When etcd runs, bring the API server back and restart the kubelet so that the other components drop stale data:
+
+```bash
+crictl ps --name etcd
+mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+systemctl restart kubelet
+```
+
+Verify:
+
+```bash
+kubectl get pods -n kube-system
+kubectl get deployment golden-check -n default
+```
+
+On a kubeadm cluster, also set `etcd.local.dataDir` to `/var/lib/etcd-restore` in the `kubeadm-config` ConfigMap, so that a later `kubeadm upgrade` keeps the new path. In etcd 3.6, `etcdctl` takes snapshots and `etcdutl` restores them and shows their status. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+</Solution>
+
+</Lab>
+
+## Workloads and Scheduling
+
+<Lab title="Task 4: Rolling update, rollback, and autoscaling">
+
+Host: base host. Namespace: `shop`. The Deployment `web` runs 3 replicas of `nginx:1.27` in a container named `nginx`.
+
+- Update the image to `nginx:1.28`. Record the change cause `image nginx:1.28` in the rollout history.
+- Then set the image to `nginx:1.28-doesnotexist` to simulate a bad release, and roll back to the revision that runs `nginx:1.28`.
+- Give the container a CPU request of `100m`.
+- Create a HorizontalPodAutoscaler named `web` that keeps between 2 and 6 replicas at an average CPU utilization of 60%.
+
+<Solution>
+
+```bash
+kubectl -n shop set image deployment/web nginx=nginx:1.28
+kubectl -n shop annotate deployment/web kubernetes.io/change-cause="image nginx:1.28" --overwrite
+kubectl -n shop rollout status deployment/web
+```
+
+Start the bad release. The new Pods stay in `ImagePullBackOff`, and the old Pods keep serving because of the rolling update strategy:
+
+```bash
+kubectl -n shop set image deployment/web nginx=nginx:1.28-doesnotexist
+kubectl -n shop rollout status deployment/web --timeout=60s
+kubectl -n shop rollout history deployment/web
+```
+
+Find the revision with `nginx:1.28` and roll back to it. In a fresh lab it is revision 2:
+
+```bash
+kubectl -n shop rollout history deployment/web --revision=2
+kubectl -n shop rollout undo deployment/web --to-revision=2
+kubectl -n shop rollout status deployment/web
+```
+
+The HPA computes utilization as a percentage of the CPU request, so set the request first. This change starts one more rollout:
+
+```bash
+kubectl -n shop set resources deployment/web -c nginx --requests=cpu=100m
+kubectl -n shop autoscale deployment web --name=web --min=2 --max=6 --cpu=60%
+```
+
+Verify:
+
+```bash
+kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl -n shop get hpa web
+```
+
+The image must be `nginx:1.28`. The `TARGETS` column of the HPA shows `<unknown>` until metrics-server runs. Task 12 installs it. If the task asks for a manifest, write an `autoscaling/v2` HorizontalPodAutoscaler. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 5: Dedicated node and a static Pod">
+
+Host: base host for part A, `worker1` for part B.
+
+Part A. `worker2` is reserved for the machine learning team.
+
+- Label `worker2` with `accelerator=gpu` and taint it with `dedicated=gpu:NoSchedule`.
+- Create the Deployment `trainer` in the namespace `ml` with 2 replicas of `busybox:1.36` that run `sleep 3600`.
+- Both replicas must run on `worker2`, and only Pods that tolerate the taint may run there.
+
+Part B. Create a static Pod named `node-probe` on `worker1`. It runs `busybox:1.36` with the command `sleep 3600` in the namespace `default`.
+
+<Solution>
+
+Part A. A taint keeps other Pods away, and a required node affinity rule pulls `trainer` to the node. You need both:
+
+```bash
+kubectl label node worker2 accelerator=gpu
+kubectl taint node worker2 dedicated=gpu:NoSchedule
+kubectl create namespace ml
+kubectl -n ml create deployment trainer --image=busybox:1.36 --replicas=2 \
+  --dry-run=client -o yaml -- sleep 3600 > trainer.yaml
+```
+
+Add the toleration and the affinity to the Pod template:
+
+```yaml title="trainer.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trainer
+  namespace: ml
+  labels:
+    app: trainer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: trainer
+  template:
+    metadata:
+      labels:
+        app: trainer
+    spec:
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: gpu
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: accelerator
+                operator: In
+                values:
+                - gpu
+      containers:
+      - name: busybox
+        image: busybox:1.36
+        command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f trainer.yaml
+kubectl -n ml get pods -o wide
+```
+
+Part B. The kubelet reads static Pods from the directory in `staticPodPath`. Check it on the node:
+
+```bash
+ssh worker1
+sudo -i
+grep staticPodPath /var/lib/kubelet/config.yaml
+```
+
+On a kubeadm node the path is `/etc/kubernetes/manifests`. Write the manifest there:
+
+```yaml title="/etc/kubernetes/manifests/node-probe.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: node-probe
+  namespace: default
+spec:
+  containers:
+  - name: busybox
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+```
+
+Exit to the base host and look for the mirror Pod. Its name ends with the node name:
+
+```bash
+exit
+exit
+kubectl get pod node-probe-worker1 -o wide
+```
+
+See [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations) and [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works).
+
+</Solution>
+
+</Lab>
+
+## Services and Networking
+
+<Lab title="Task 6: Restrict traffic with NetworkPolicy">
+
+Host: base host. In the namespace `payments`, Pods with the label `app=ledger` listen on TCP port 8080 behind the Service `ledger`. The namespace `shop` has Pods with `app=api` and Pods with `app=web`. The cluster CNI plugin enforces NetworkPolicy.
+
+- Create the NetworkPolicy `default-deny-ingress` in `payments`. It blocks all incoming traffic to every Pod in the namespace.
+- Create the NetworkPolicy `allow-api-to-ledger` in `payments`. It allows traffic to `app=ledger` Pods on TCP port 8080, only from Pods with `app=api` in the namespace `shop`.
+
+Acceptance criteria: an `app=api` Pod in `shop` reaches `ledger.payments:8080`. An `app=web` Pod in `shop` and an `app=api` Pod in any other namespace cannot.
+
+<Solution>
+
+```yaml title="payments-policies.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-ledger
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: ledger
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: shop
+      podSelector:
+        matchLabels:
+          app: api
+    ports:
+    - protocol: TCP
+      port: 8080
+```
+
+`namespaceSelector` and `podSelector` sit in the same list item, so both must match. If you put a dash before `podSelector`, they become two items that are combined with OR. Then every Pod in `shop`, including `app=web`, and every `app=api` Pod in `payments` could connect. The label `kubernetes.io/metadata.name` exists on every namespace.
+
+```bash
+kubectl apply -f payments-policies.yaml
+kubectl -n shop run t-api --rm -it --restart=Never --image=busybox:1.36 --labels=app=api \
+  -- wget -qO- -T 2 http://ledger.payments:8080
+kubectl -n shop run t-web --rm -it --restart=Never --image=busybox:1.36 --labels=app=web \
+  -- wget -qO- -T 2 http://ledger.payments:8080
+```
+
+The first test prints the response of the ledger. The second test ends with a timeout. See [Network policies](/learn/kubernetes/services-networking/network-policies).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 7: Route traffic with Gateway API and inspect the CRDs">
+
+Host: base host. The Gateway API CRDs from the standard channel and a Gateway controller are installed. The Gateway `main-gw` in the namespace `infra` has a listener named `http` on port 80 that accepts routes from all namespaces. The Services `api-v1` and `api-v2` in the namespace `shop` listen on port 8080.
+
+- Write the names of all CRDs in the API group `gateway.networking.k8s.io` to `/opt/gw-crds.txt`, one per line.
+- Write the controller name of the GatewayClass that `main-gw` uses to `/opt/gw-controller.txt`.
+- Create the HTTPRoute `api-route` in `shop`. It attaches to the `http` listener of `main-gw`, matches the host `shop.example.com` and the path prefix `/api`, and sends 80% of requests to `api-v1` and 20% to `api-v2`.
+- The route must be accepted by the Gateway.
+
+<Solution>
+
+Gateway API resources are CRDs, and the Gateway controller works like an operator that watches them. Inspect both:
+
+```bash
+kubectl get crd --no-headers -o custom-columns=NAME:.metadata.name \
+  | grep 'gateway.networking.k8s.io$' > /opt/gw-crds.txt
+GC=$(kubectl -n infra get gateway main-gw -o jsonpath='{.spec.gatewayClassName}')
+kubectl get gatewayclass "$GC" -o jsonpath='{.spec.controllerName}' > /opt/gw-controller.txt
+cat /opt/gw-crds.txt /opt/gw-controller.txt
+```
+
+Write the route. The parent Gateway is in another namespace, so `parentRefs` needs `namespace`. The backends are in the same namespace as the route, so no ReferenceGrant is needed:
+
+```yaml title="api-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api-route
+  namespace: shop
+spec:
+  parentRefs:
+  - name: main-gw
+    namespace: infra
+    sectionName: http
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api-v1
+      port: 8080
+      weight: 80
+    - name: api-v2
+      port: 8080
+      weight: 20
+```
+
+```bash
+kubectl apply -f api-route.yaml
+kubectl -n shop get httproute api-route -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status}{"\n"}{end}'
+```
+
+`Accepted=True` and `ResolvedRefs=True` mean that the Gateway took the route and found both Services. Send a few requests through the Gateway address:
+
+```bash
+GW=$(kubectl -n infra get gateway main-gw -o jsonpath='{.status.addresses[0].value}')
+for i in 1 2 3 4 5; do curl -s -H "Host: shop.example.com" "http://$GW/api"; echo; done
+```
+
+See [Gateway API](/learn/kubernetes/services-networking/gateway-api) and [Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+</Solution>
+
+</Lab>
+
+## Storage
+
+<Lab title="Task 8: StorageClass, PersistentVolume, and claim">
+
+Host: base host. The directory `/srv/data` exists on `worker1`.
+
+- Create the StorageClass `local-slow` with the provisioner `kubernetes.io/no-provisioner` and the binding mode `WaitForFirstConsumer`.
+- Create the PersistentVolume `data-pv`: 1Gi, `ReadWriteOnce`, reclaim policy `Retain`, class `local-slow`, a `local` volume at `/srv/data` on `worker1`.
+- Create the PersistentVolumeClaim `data-pvc` in `shop`: 500Mi, `ReadWriteOnce`, class `local-slow`.
+- Create the Pod `data-writer` in `shop` with `busybox:1.36`. It mounts the claim at `/data`, appends the date to `/data/out.txt`, then sleeps for an hour.
+
+<Solution>
+
+```yaml title="storage.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-slow
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: data-pv
+spec:
+  capacity:
+    storage: 1Gi
+  volumeMode: Filesystem
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-slow
+  local:
+    path: /srv/data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - worker1
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-pvc
+  namespace: shop
+spec:
+  storageClassName: local-slow
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: data-writer
+  namespace: shop
+spec:
+  containers:
+  - name: writer
+    image: busybox:1.36
+    command: ["sh", "-c", "date >> /data/out.txt && sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data-pvc
+```
+
+```bash
+kubectl apply -f storage.yaml
+kubectl -n shop get pvc data-pvc
+kubectl -n shop get pod data-writer -o wide
+ssh worker1 cat /srv/data/out.txt
+```
+
+With `WaitForFirstConsumer`, the claim stays `Pending` until a Pod uses it. Then the scheduler places the Pod on `worker1`, because the PV node affinity allows only that node, and the claim becomes `Bound`. A claim that is still `Pending` after the Pod exists usually has a class, size, or access mode that no PV matches. See [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims) and [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+
+</Solution>
+
+</Lab>
+
+## Troubleshooting
+
+<Lab title="Task 9: Bring a NotReady worker back">
+
+Host: `worker2`. `kubectl get nodes` shows `worker2` as `NotReady`. Find the cause and fix it. The fix must survive a reboot of the node.
+
+<Solution>
+
+A node becomes `NotReady` when its kubelet stops posting status. Start on the node:
+
+```bash
+ssh worker2
+sudo -i
+systemctl status kubelet
+journalctl -u kubelet -n 50 --no-pager
+```
+
+In this scenario the kubelet is stopped and disabled. When you start it, it fails at once, and the journal says that it cannot load its config file at `/var/lib/kubelet/config.yml`. The real file is `/var/lib/kubelet/config.yaml`. Find where the wrong path comes from:
+
+```bash
+systemctl cat kubelet
+ls /var/lib/kubelet/
+```
+
+`systemctl cat` prints the unit and its drop-in files. The kubeadm package puts the `--config` flag in `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf`. Fix the path, reload systemd, and enable the service so that it starts after a reboot:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl enable --now kubelet
+systemctl is-enabled kubelet
+```
+
+Verify from the base host:
+
+```bash
+exit
+exit
+kubectl get nodes
+```
+
+`worker2` returns to `Ready` within a minute. Other causes that you check in the same way are a stopped container runtime (`systemctl status containerd`), a full disk (`df -h`), and a wrong flag in `/var/lib/kubelet/kubeadm-flags.env`. See [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+
+Break it to practice. Run this on `worker2` as root:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl disable --now kubelet
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 10: Fix the kube-apiserver">
+
+Host: `cp1`. After a change to the control plane, every `kubectl` command fails with a message that the connection to `192.168.56.10:6443` was refused. Fix the cluster.
+
+<Solution>
+
+Without the API server, `kubectl` cannot help you. Look at the containers directly with `crictl`:
+
+```bash
+ssh cp1
+sudo -i
+crictl ps -a --name kube-apiserver
+crictl logs <container-id>
+```
+
+If the container restarts too fast to read, use the log files that the kubelet keeps:
+
+```bash
+ls /var/log/pods/ | grep kube-apiserver
+tail -n 20 /var/log/pods/kube-system_kube-apiserver-cp1_*/kube-apiserver/*.log
+```
+
+In this scenario the logs show failed connections to etcd on `127.0.0.1:2380`. Port 2380 is the etcd peer port. Clients use port 2379. Back up the manifest outside the manifests directory, then fix the flag:
+
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+grep -- '--etcd-servers' /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i 's#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+The kubelet sees the changed file and recreates the static Pod. Wait for the container, then check the API:
+
+```bash
+crictl ps --name kube-apiserver
+kubectl get --raw='/readyz?verbose' --kubeconfig /etc/kubernetes/admin.conf
+kubectl get nodes --kubeconfig /etc/kubernetes/admin.conf
+```
+
+If no new container appears at all, the manifest may be invalid YAML. Check `journalctl -u kubelet` for parse errors. See [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
+
+Break it to practice. Run this on `cp1` as root:
+
+```bash
+sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2380#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="warning" title="Backups of static Pod manifests">
+The kubelet runs every manifest file in `/etc/kubernetes/manifests`. A copy such as `kube-apiserver.yaml.bak` in that directory can start a second API server Pod or block the real one. Keep backups in another directory, for example `/root`.
+</Callout>
+
+<Lab title="Task 11: Fix name resolution and a Service">
+
+Host: base host. In the namespace `shop`, the Pod `client` (image `busybox:1.36`) must reach the Service `api` at `http://api:8080`. The Pods of the Deployment `api` have the label `app=api` and listen on port 8080. The request fails. Fix every problem you find, without changing the `client` Pod or the `api` Deployment.
+
+Acceptance criteria: `kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080` prints the response, and DNS names of other Services also resolve.
+
+<Solution>
+
+Test the path from the inside out. Start with DNS:
+
+```bash
+kubectl -n shop exec client -- nslookup kubernetes.default.svc.cluster.local
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20
+```
+
+The CoreDNS Pods run, but the lookup returns `NXDOMAIN` even for the `kubernetes` Service. That points at the CoreDNS configuration:
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml
+```
+
+The `kubernetes` plugin line says `cluster.locl` instead of `cluster.local`, so CoreDNS sends cluster names to the upstream resolver. Fix the line and restart CoreDNS:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n kube-system rollout status deployment coredns
+```
+
+The line must read `kubernetes cluster.local in-addr.arpa ip6.arpa {`. Now check the Service:
+
+```bash
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop get service api -o wide
+kubectl -n shop get pods --show-labels
+```
+
+The EndpointSlice has no endpoints, because the Service selector is `app=apl`. Fix the selector, then confirm that the endpoints appear and that `targetPort` is 8080:
+
+```bash
+kubectl -n shop patch service api -p '{"spec":{"selector":{"app":"api"}}}'
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop get service api -o jsonpath='{.spec.ports[0].targetPort}{"\n"}'
+kubectl -n shop exec client -- wget -qO- -T 2 http://api:8080
+```
+
+See [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Break it to practice. Run this from the base host:
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes cluster.local/kubernetes cluster.locl/' | kubectl apply -f -
+kubectl -n kube-system rollout restart deployment coredns
+kubectl -n shop patch service api -p '{"spec":{"selector":{"app":"apl"}}}'
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 12: Install metrics-server with Helm, then find the busiest Pod">
+
+Host: base host.
+
+- Install metrics-server with Helm as the release `metrics-server` in the namespace `kube-system`. Use the chart `metrics-server` from the repository `https://kubernetes-sigs.github.io/metrics-server/`. The lab kubelets use self-signed serving certificates, so pass the argument `--kubelet-insecure-tls` to metrics-server.
+- Among all Pods with the label `tier=batch` in all namespaces, find the Pod that uses the most CPU. Write it as `<namespace>/<pod>` to `/opt/top-cpu.txt`.
+- Write every log line of the container `worker` of that Pod that contains `ERROR` to `/opt/batch-errors.txt`.
+
+<Solution>
+
+Pass the argument through the chart value `args`:
+
+```yaml title="metrics-values.yaml"
+args:
+  - --kubelet-insecure-tls
+```
+
+```bash
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system -f metrics-values.yaml --wait
+kubectl -n kube-system rollout status deployment metrics-server
+kubectl top nodes
+```
+
+Metrics appear about a minute after metrics-server starts. Sort the Pods by CPU and keep the first line:
+
+```bash
+kubectl top pod -A -l tier=batch --sort-by=cpu --no-headers
+kubectl top pod -A -l tier=batch --sort-by=cpu --no-headers | head -1 | awk '{print $1"/"$2}' > /opt/top-cpu.txt
+cat /opt/top-cpu.txt
+```
+
+With `-A`, the first column is the namespace and the second is the Pod name. Read the logs of the right container. Use the values from the file:
+
+```bash
+NS=$(cut -d/ -f1 /opt/top-cpu.txt)
+POD=$(cut -d/ -f2 /opt/top-cpu.txt)
+kubectl -n "$NS" logs "$POD" -c worker | grep ERROR > /opt/batch-errors.txt
+wc -l /opt/batch-errors.txt
+```
+
+If the container restarted and the task asks about the crashed run, add `--previous`. In Helm 4, a release is marked as deployed without waiting for the Pods unless you pass `--wait`. See [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Logs](/learn/kubernetes/troubleshooting/logs), and [Helm: install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Score the easy points first. If you make no progress on a task after about 8 minutes, write down its number, go to the next one, and come back at the end. If a task has several parts, finish the parts you can.
+</Callout>
+
+## Summary
+
+- The twelve tasks follow the CKA weights: three for cluster architecture, two for workloads, two for networking, one for storage, and four for troubleshooting.
+- Every solution ends with a check: `kubectl auth can-i`, `rollout history`, route status conditions, `kubectl get` on the result, or a test request from a temporary Pod.
+- For control plane faults, use `crictl`, `/var/log/pods`, and `journalctl -u kubelet`, and keep manifest backups outside `/etc/kubernetes/manifests`.
+- Repeat the tasks until each one takes less than seven minutes, then move on to the exam simulator.

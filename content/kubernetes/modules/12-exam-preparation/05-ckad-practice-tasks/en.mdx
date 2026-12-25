@@ -1,0 +1,982 @@
+---
+title: CKAD Practice Tasks
+description: Twelve exam style CKAD tasks across all five domains, from image builds to NetworkPolicy, each with acceptance criteria and a full solution.
+---
+
+These twelve tasks follow the format of the CKAD exam. Each task names a namespace, the objects that must exist at the end, and the result that a grader checks. The tasks cover the five CKAD domains in proportion to their weights. They are original practice material, not real exam questions.
+
+## How to use these tasks
+
+- Set a timer for 6 to 8 minutes per task. CKAD tasks are short, so speed with imperative commands matters more than in the CKA.
+- Read the whole task first. Write down the namespace, every name, every port, and every file path.
+- Solve the task without opening the solution. Use only kubernetes.io/docs, kubernetes.io/blog, and helm.sh/docs, the pages that the exam allows.
+- Verify your result, then compare it with the solution. Repeat the tasks you could not finish in time.
+- Some tasks start with a "Setup" block. Run it first to create the starting state. Tasks 6 and 11 hide the fault, so their setup is at the end of the solution. Ask a partner to run it, or run it yourself and solve the task the next day.
+
+The exam rules are in [CKAD exam guide](/learn/kubernetes/exam-preparation/ckad-exam-guide). The generators and shortcuts used below are in [kubectl speed techniques](/learn/kubernetes/exam-preparation/kubectl-speed-techniques).
+
+## The lab cluster
+
+You need a cluster with two worker nodes, a default StorageClass, an Ingress controller with the IngressClass `public`, and a CNI plugin that enforces NetworkPolicy. A kind or minikube cluster works if you add these parts. On the base host you need `kubectl`, `helm`, and either `docker` or `podman`.
+
+```mermaid The lab used by the tasks
+flowchart LR
+    base["Base host<br/>kubectl, helm<br/>docker or podman"]
+    subgraph lab["Cluster ckad-lab"]
+        cp["Control plane node"]
+        w1["worker1"]
+        w2["worker2"]
+        ing["Ingress controller<br/>IngressClass public"]
+    end
+    client["curl with a Host header"]
+    base -->|"kubectl and helm"| cp
+    cp --> w1
+    cp --> w2
+    client -->|"HTTP"| ing
+    ing --> w1
+    ing --> w2
+```
+
+See [Setup options](/learn/kubernetes/cluster-setup/setup-options) to build the cluster. Each task uses its own namespace. Create it when it does not exist.
+
+<Callout type="exam">
+Most CKAD tasks happen in a namespace other than `default`. Either add `-n <namespace>` to every command, or run `kubectl config set-context --current --namespace=<namespace>` at the start of the task. A correct object in the wrong namespace scores zero.
+</Callout>
+
+## Application Design and Build
+
+<Lab title="Task 1: Build an image and save it as a tar file">
+
+Namespace: none. The directory `/opt/app` contains a file `index.html`.
+
+- Write `/opt/app/Dockerfile`. The image is based on `nginx:1.28-alpine`, copies `index.html` to `/usr/share/nginx/html/index.html`, sets the environment variable `APP_VERSION=1.0`, and documents port 80.
+- Build the image with the name and tag `hello-web:1.0`. Use `docker` or `podman`, whichever is installed.
+- Save the image to the archive `/opt/app/hello-web-1.0.tar`.
+
+<Solution>
+
+```dockerfile title="/opt/app/Dockerfile"
+FROM nginx:1.28-alpine
+COPY index.html /usr/share/nginx/html/index.html
+ENV APP_VERSION=1.0
+EXPOSE 80
+```
+
+The commands are the same for both tools. Only the program name changes:
+
+<Tabs labels={["docker", "podman"]}>
+<Tab>
+
+```bash
+cd /opt/app
+docker build -t hello-web:1.0 .
+docker save -o /opt/app/hello-web-1.0.tar hello-web:1.0
+docker image inspect hello-web:1.0 --format '{{.Config.Env}}'
+```
+
+</Tab>
+<Tab>
+
+```bash
+cd /opt/app
+podman build -t hello-web:1.0 .
+podman save -o /opt/app/hello-web-1.0.tar hello-web:1.0
+podman image inspect hello-web:1.0 --format '{{.Config.Env}}'
+```
+
+</Tab>
+</Tabs>
+
+Podman stores the local image as `localhost/hello-web:1.0`, and the short name `hello-web:1.0` still finds it. Check that the archive exists and is not empty:
+
+```bash
+ls -lh /opt/app/hello-web-1.0.tar
+tar -tf /opt/app/hello-web-1.0.tar | head
+```
+
+The output of `inspect` must contain `APP_VERSION=1.0`. See [Container images](/learn/kubernetes/workloads/container-images).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 2: Multi-container Pod with an init container and a sidecar">
+
+Namespace: `web`.
+
+Create the Pod `report-web` with these containers:
+
+- An init container `fetch` (`busybox:1.36`) writes the text `<h1>Report</h1>` to `/work/index.html` in an `emptyDir` volume named `content`.
+- The main container `nginx` (`nginx:1.28`) serves the `content` volume from `/usr/share/nginx/html` and writes its logs to an `emptyDir` volume named `logs` at `/var/log/nginx`.
+- A sidecar container `log-shipper` (`busybox:1.36`) prints new lines of `/var/log/nginx/access.log` with `tail -F`. Use a native sidecar, so it starts before `nginx` and stops after it.
+
+Acceptance criteria: a request to the Pod on port 80 returns the report page, and the request appears in the logs of `log-shipper`.
+
+<Solution>
+
+A native sidecar is an init container with `restartPolicy: Always`. The kubelet starts init containers in order, so `fetch` runs to completion first, then `log-shipper` starts and keeps running:
+
+```yaml title="report-web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report-web
+  namespace: web
+spec:
+  initContainers:
+  - name: fetch
+    image: busybox:1.36
+    command: ["sh", "-c", "echo '<h1>Report</h1>' > /work/index.html"]
+    volumeMounts:
+    - name: content
+      mountPath: /work
+  - name: log-shipper
+    image: busybox:1.36
+    restartPolicy: Always
+    command: ["sh", "-c", "tail -F /var/log/nginx/access.log"]
+    volumeMounts:
+    - name: logs
+      mountPath: /var/log/nginx
+  containers:
+  - name: nginx
+    image: nginx:1.28
+    ports:
+    - containerPort: 80
+    volumeMounts:
+    - name: content
+      mountPath: /usr/share/nginx/html
+    - name: logs
+      mountPath: /var/log/nginx
+  volumes:
+  - name: content
+    emptyDir: {}
+  - name: logs
+    emptyDir: {}
+```
+
+```bash
+kubectl create namespace web
+kubectl apply -f report-web.yaml
+kubectl -n web get pod report-web
+```
+
+The containers of a Pod share one network namespace, so the sidecar can call `nginx` on `localhost`:
+
+```bash
+kubectl -n web exec report-web -c log-shipper -- wget -qO- http://localhost:80
+kubectl -n web logs report-web -c log-shipper
+```
+
+The first command prints `<h1>Report</h1>`. The second shows the access log line of that request. The `READY` column shows `2/2`, because the sidecar counts as a running container. See [Multi-container Pods](/learn/kubernetes/workloads/multi-container-pods).
+
+</Solution>
+
+</Lab>
+
+## Application Deployment
+
+<Lab title="Task 3: Rolling update, rollback, and a canary">
+
+Namespace: `apps`. The Deployment `frontend` runs 4 replicas of `nginx:1.27` in a container named `nginx`. Its Pods have the labels `app=frontend` and `track=stable`, and its selector uses both labels. The Service `frontend` selects only `app=frontend`.
+
+Setup:
+
+```yaml title="frontend.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: apps
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: frontend
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: frontend
+        track: stable
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27
+        ports:
+        - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: apps
+spec:
+  selector:
+    app: frontend
+  ports:
+  - port: 80
+    targetPort: 80
+```
+
+```bash
+kubectl create namespace apps
+kubectl apply -f frontend.yaml
+```
+
+- Change the rolling update strategy of `frontend` to `maxSurge: 1` and `maxUnavailable: 0`.
+- Update the image to `nginx:1.28` and wait for the rollout. Then roll back to the previous revision.
+- Create the Deployment `frontend-canary` with 1 replica of `nginx:1.28`, so that the Service sends about 20% of requests to the canary.
+
+<Solution>
+
+A change to the strategy does not touch the Pod template, so it does not start a rollout:
+
+```bash
+kubectl -n apps patch deployment frontend \
+  -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+kubectl -n apps set image deployment/frontend nginx=nginx:1.28
+kubectl -n apps rollout status deployment/frontend
+kubectl -n apps rollout undo deployment/frontend
+kubectl -n apps rollout status deployment/frontend
+kubectl -n apps get deployment frontend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+```
+
+The image is `nginx:1.27` again. For the canary, the Pods need the label that the Service selects, and a selector that does not overlap with the selector of `frontend`:
+
+```yaml title="frontend-canary.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-canary
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+      track: canary
+  template:
+    metadata:
+      labels:
+        app: frontend
+        track: canary
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.28
+        ports:
+        - containerPort: 80
+```
+
+```bash
+kubectl apply -f frontend-canary.yaml
+kubectl -n apps get pods -l app=frontend -L track
+kubectl -n apps get endpointslices -l kubernetes.io/service-name=frontend
+```
+
+The Service now has five endpoints: four stable and one canary, so about one request in five reaches `nginx:1.28`. To finish the canary, scale `frontend-canary` up and `frontend` down. See [Deployment strategies](/learn/kubernetes/workloads/deployment-strategies).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 4: Install, upgrade, and roll back a Helm release">
+
+Namespace: `helm-apps`.
+
+Setup:
+
+```bash
+mkdir -p /opt/charts
+cd /opt/charts
+helm create web
+```
+
+- Install the chart in `/opt/charts/web` as the release `shop-web` in the namespace `helm-apps`. Create the namespace with Helm. Set `replicaCount=2`, `service.type=NodePort`, and `image.tag=1.27`.
+- Upgrade the release to `image.tag=1.28` and keep all other values from the install.
+- Roll back the release to revision 1.
+
+Acceptance criteria: `helm history` shows three revisions, the Deployment `shop-web` runs 2 replicas of `nginx:1.27`, and the Service `shop-web` has the type `NodePort`.
+
+<Solution>
+
+```bash
+helm install shop-web /opt/charts/web -n helm-apps --create-namespace \
+  --set replicaCount=2 --set service.type=NodePort --set image.tag=1.27
+helm -n helm-apps upgrade shop-web /opt/charts/web --reuse-values --set image.tag=1.28
+helm -n helm-apps get values shop-web
+```
+
+`--reuse-values` merges the values of the last release with the new `--set`. Without it, an upgrade that passes `--set` builds the values from the chart defaults plus the new flags, so `replicaCount` and `service.type` would fall back to the defaults. Now roll back and check:
+
+```bash
+helm -n helm-apps rollback shop-web 1
+helm -n helm-apps history shop-web
+kubectl -n helm-apps get deployment shop-web -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+kubectl -n helm-apps get service shop-web -o jsonpath='{.spec.type}{"\n"}'
+```
+
+A rollback creates a new revision with the old configuration, so the history shows revision 3 with the description of a rollback to 1. The objects are named `shop-web` because the release name contains the chart name `web`. In Helm 4, add `--wait` when the task asks you to wait until the Pods are ready. See [Helm: install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 5: Kustomize overlay for production">
+
+Namespace: `prod`. The base in `/opt/kustomize/base` holds a Deployment and a Service named `api`.
+
+Setup:
+
+```bash
+mkdir -p /opt/kustomize/base /opt/kustomize/overlays/prod
+cd /opt/kustomize/base
+kubectl create deployment api --image=nginx:1.27 --port=80 --dry-run=client -o yaml > deployment.yaml
+kubectl create service clusterip api --tcp=80:80 --dry-run=client -o yaml > service.yaml
+printf 'resources:\n- deployment.yaml\n- service.yaml\n' > kustomization.yaml
+```
+
+Create the overlay in `/opt/kustomize/overlays/prod` and apply it. The overlay must:
+
+- Put all objects in the namespace `prod`.
+- Add the label `env: prod` to all objects without changing the selectors.
+- Run 3 replicas of `api` with the image `nginx:1.28`.
+- Generate the ConfigMap `api-config` with `LOG_LEVEL=warn` and load it into the container of `api` as environment variables.
+
+<Solution>
+
+The generator adds a hash suffix to the ConfigMap name. Kustomize also updates the reference in the patch, so you write the short name:
+
+```yaml title="/opt/kustomize/overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+namespace: prod
+labels:
+- pairs:
+    env: prod
+replicas:
+- name: api
+  count: 3
+images:
+- name: nginx
+  newTag: "1.28"
+configMapGenerator:
+- name: api-config
+  literals:
+  - LOG_LEVEL=warn
+patches:
+- path: add-env.yaml
+```
+
+```yaml title="/opt/kustomize/overlays/prod/add-env.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        envFrom:
+        - configMapRef:
+            name: api-config
+```
+
+`kubectl create deployment` names the container after the image, so the patch uses `nginx`. Render the result before you apply it. The `namespace` field does not create the namespace:
+
+```bash
+kubectl kustomize /opt/kustomize/overlays/prod
+kubectl create namespace prod
+kubectl apply -k /opt/kustomize/overlays/prod
+kubectl -n prod get deployment,service,configmap --show-labels
+kubectl -n prod exec deploy/api -- printenv LOG_LEVEL
+```
+
+The last command prints `warn`. See [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize).
+
+</Solution>
+
+</Lab>
+
+## Application Observability and Maintenance
+
+<Lab title="Task 6: Fix a restarting Deployment and add probes">
+
+Namespace: `obs`. The Pods of the Deployment `checkout` (image `nginx:1.28`, container `web`) restart again and again.
+
+- Write the message of one event that explains the restarts to `/opt/checkout-cause.txt`.
+- Fix the cause. Do not change the image.
+- Add a readiness probe that sends `GET /` to port 80 every 5 seconds.
+
+Acceptance criteria: the Pods are `Ready` and their restart count stays the same for two minutes.
+
+<Solution>
+
+Start with the Pod status, the events, and the logs of the previous container:
+
+```bash
+kubectl -n obs get pods -l app=checkout
+kubectl -n obs describe pod -l app=checkout | tail -n 15
+POD=$(kubectl -n obs get pod -l app=checkout -o jsonpath='{.items[0].metadata.name}')
+kubectl -n obs logs "$POD" --previous | tail -n 5
+```
+
+The events show `Liveness probe failed: HTTP probe failed with statuscode: 404`, and the nginx log shows `GET /healthz` requests from the kubelet that return 404. nginx has no `/healthz` page, so the kubelet kills the container after each series of failed checks. Save one event message:
+
+```bash
+kubectl -n obs get events --field-selector reason=Unhealthy \
+  -o custom-columns=MSG:.message --no-headers | head -n 1 > /opt/checkout-cause.txt
+cat /opt/checkout-cause.txt
+```
+
+Fix the liveness probe path and add the readiness probe with `kubectl -n obs edit deployment checkout`. The full manifest after the change:
+
+```yaml title="checkout.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: obs
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.28
+        ports:
+        - containerPort: 80
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          periodSeconds: 5
+```
+
+```bash
+kubectl -n obs rollout status deployment/checkout
+kubectl -n obs get pods -l app=checkout -w
+```
+
+The new Pods become `1/1 Ready` and the `RESTARTS` column stays at 0. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks) and [Debugging Pods](/learn/kubernetes/troubleshooting/debugging-pods).
+
+Setup for practice. Apply the manifest above with `path: /healthz` in the liveness probe and without the readiness probe.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 7: Fix a manifest that uses removed API versions">
+
+Namespace: `reports`. The file `/opt/legacy/report.yaml` was written for an old cluster:
+
+```yaml title="/opt/legacy/report.yaml"
+apiVersion: batch/v1beta1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: reports
+spec:
+  schedule: "0 1 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date | tee -a /reports/run.log"]
+            volumeMounts:
+            - name: reports
+              mountPath: /reports
+          volumes:
+          - name: reports
+            persistentVolumeClaim:
+              claimName: reports
+---
+apiVersion: extensions/v1beta1
+kind: Deployment
+metadata:
+  name: report-viewer
+  namespace: reports
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: report-viewer
+    spec:
+      containers:
+      - name: viewer
+        image: nginx:1.28
+```
+
+- Write a fixed version to `/opt/legacy/report-fixed.yaml` that works on Kubernetes v1.38. The CronJob must not start a new Job while the previous one still runs.
+- Create the PersistentVolumeClaim `reports` (1Gi, `ReadWriteOnce`, default StorageClass) and apply the fixed file.
+- Start one Job from the CronJob right away, named `manual-1`, and check that it succeeds.
+
+<Solution>
+
+`kubectl apply` on the old file fails, because the API server does not serve `batch/v1beta1` CronJobs or `extensions/v1beta1` Deployments anymore. Ask the cluster which versions it serves:
+
+```bash
+kubectl api-resources | grep -E '^(cronjobs|deployments) '
+kubectl explain cronjob | head -n 3
+kubectl explain deployment.spec.selector | head -n 5
+```
+
+CronJob moved to `batch/v1` without notable changes. Deployment moved to `apps/v1`, and there `spec.selector` is required and must match the template labels:
+
+```yaml title="/opt/legacy/report-fixed.yaml"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: reports
+spec:
+  schedule: "0 1 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: busybox:1.36
+            command: ["sh", "-c", "date | tee -a /reports/run.log"]
+            volumeMounts:
+            - name: reports
+              mountPath: /reports
+          volumes:
+          - name: reports
+            persistentVolumeClaim:
+              claimName: reports
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-viewer
+  namespace: reports
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-viewer
+  template:
+    metadata:
+      labels:
+        app: report-viewer
+    spec:
+      containers:
+      - name: viewer
+        image: nginx:1.28
+```
+
+```yaml title="reports-pvc.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reports
+  namespace: reports
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl create namespace reports
+kubectl apply -f reports-pvc.yaml -f /opt/legacy/report-fixed.yaml
+kubectl -n reports create job manual-1 --from=cronjob/nightly-report
+kubectl -n reports wait --for=condition=complete job/manual-1 --timeout=90s
+kubectl -n reports logs job/manual-1
+kubectl -n reports get pvc reports
+```
+
+The Job prints the date and the claim is `Bound`. The PVC has no `storageClassName`, so the default StorageClass provisions it. The `kubectl convert` plugin can rewrite old manifests, but it is not installed by default, so be ready to fix them by hand. See [API versions and deprecations](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) and [Jobs and CronJobs](/learn/kubernetes/workloads/jobs-and-cronjobs).
+
+</Solution>
+
+</Lab>
+
+## Application Environment, Configuration and Security
+
+<Lab title="Task 8: ConfigMap and Secret in a namespace with a quota">
+
+Namespace: `config`.
+
+Setup:
+
+```bash
+kubectl create namespace config
+kubectl -n config create quota config-quota \
+  --hard=requests.cpu=1,requests.memory=1Gi,limits.cpu=2,limits.memory=2Gi,pods=5
+```
+
+- Create the ConfigMap `app-settings` with `MODE=production` and `PAGE_SIZE=50`.
+- Create the Secret `db-cred` with `username=app` and `password=changeme-123`.
+- Create the Pod `settings-reader` (`busybox:1.36`, command `sleep 3600`). It loads all keys of `app-settings` as environment variables, gets the variable `DB_USER` from the key `username` of `db-cred`, and mounts `db-cred` read only at `/etc/db` with file mode `0400`.
+- The Pod must be accepted by the quota.
+
+<Solution>
+
+```bash
+kubectl -n config create configmap app-settings --from-literal=MODE=production --from-literal=PAGE_SIZE=50
+kubectl -n config create secret generic db-cred --from-literal=username=app --from-literal=password=changeme-123
+kubectl -n config describe quota config-quota
+```
+
+The quota limits `requests.cpu`, `requests.memory`, `limits.cpu`, and `limits.memory`. When a quota tracks a compute resource, the API server rejects every new Pod that does not set it. So the container needs requests and limits for CPU and memory:
+
+```yaml title="settings-reader.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: settings-reader
+  namespace: config
+spec:
+  containers:
+  - name: reader
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    envFrom:
+    - configMapRef:
+        name: app-settings
+    env:
+    - name: DB_USER
+      valueFrom:
+        secretKeyRef:
+          name: db-cred
+          key: username
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+    volumeMounts:
+    - name: db
+      mountPath: /etc/db
+      readOnly: true
+  volumes:
+  - name: db
+    secret:
+      secretName: db-cred
+      defaultMode: 0400
+```
+
+```bash
+kubectl apply -f settings-reader.yaml
+kubectl -n config exec settings-reader -- env | grep -E 'MODE|PAGE_SIZE|DB_USER'
+kubectl -n config exec settings-reader -- ls -lL /etc/db
+kubectl -n config describe quota config-quota
+```
+
+The variables show the three values, the files `username` and `password` have mode `-r--------`, and the quota shows the requests and limits of the Pod as used. See [Secrets](/learn/kubernetes/configuration/secrets) and [LimitRanges and ResourceQuotas](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 9: ServiceAccount, RBAC, and a security context">
+
+Namespace: `secure`.
+
+- Create the ServiceAccount `pod-lister`, the Role `pod-reader` that allows `get`, `list`, and `watch` on Pods, and the RoleBinding `pod-lister-binding` that binds them.
+- Create the Pod `auditor` (`busybox:1.36`, command `sleep 3600`) that uses the ServiceAccount `pod-lister`.
+- The Pod runs as user 1000 and group 3000, must not run as root, uses the `RuntimeDefault` seccomp profile, and has a read only root file system. The container drops all capabilities and cannot gain more privileges. It gets a writable `emptyDir` at `/tmp`.
+
+<Solution>
+
+```bash
+kubectl create namespace secure
+kubectl -n secure create serviceaccount pod-lister
+kubectl -n secure create role pod-reader --verb=get,list,watch --resource=pods
+kubectl -n secure create rolebinding pod-lister-binding --role=pod-reader --serviceaccount=secure:pod-lister
+```
+
+User, group, and seccomp settings can go at the Pod level. `capabilities`, `allowPrivilegeEscalation`, and `readOnlyRootFilesystem` exist only at the container level:
+
+```yaml title="auditor.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: auditor
+  namespace: secure
+spec:
+  serviceAccountName: pod-lister
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: auditor
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  volumes:
+  - name: tmp
+    emptyDir: {}
+```
+
+```bash
+kubectl apply -f auditor.yaml
+kubectl -n secure exec auditor -- id
+kubectl -n secure exec auditor -- touch /test-file
+kubectl -n secure exec auditor -- touch /tmp/test-file
+kubectl -n secure exec auditor -- ls /var/run/secrets/kubernetes.io/serviceaccount
+kubectl auth can-i list pods -n secure --as=system:serviceaccount:secure:pod-lister
+kubectl auth can-i delete pods -n secure --as=system:serviceaccount:secure:pod-lister
+```
+
+`id` shows `uid=1000` and `gid=3000`. Writing to `/` fails with a read only file system error, writing to `/tmp` works. The token directory exists, `list` returns `yes`, and `delete` returns `no`. See [Service accounts](/learn/kubernetes/security/service-accounts) and [Security contexts](/learn/kubernetes/security/security-contexts).
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 10: Use a custom resource">
+
+Namespace: `data`. A team installed a CustomResourceDefinition for backups.
+
+Setup:
+
+```yaml title="backup-crd.yaml"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backups.demo.example.com
+spec:
+  group: demo.example.com
+  scope: Namespaced
+  names:
+    plural: backups
+    singular: backup
+    kind: Backup
+    shortNames: ["bk"]
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: ["schedule", "target"]
+            properties:
+              schedule:
+                type: string
+              target:
+                type: string
+              retentionDays:
+                type: integer
+                minimum: 1
+                default: 7
+```
+
+- Find the group, version, kind, and short name of the resource, and write the required fields of its `spec` to `/opt/backup-required.txt`, one per line.
+- Create the Backup `nightly-db` in the namespace `data` with the schedule `0 2 * * *`, the target `postgres`, and a retention of 14 days.
+
+<Solution>
+
+Discover the resource through the API, as you would with a resource from an operator:
+
+```bash
+kubectl apply -f backup-crd.yaml
+kubectl api-resources --api-group=demo.example.com
+kubectl explain backup.spec
+kubectl get crd backups.demo.example.com -o jsonpath='{.spec.versions[0].schema.openAPIV3Schema.properties.spec.required[*]}' \
+  | tr ' ' '\n' > /opt/backup-required.txt
+cat /opt/backup-required.txt
+```
+
+`api-resources` shows the short name `bk`, the API version `demo.example.com/v1`, and the kind `Backup`. The file lists `schedule` and `target`. Create the object:
+
+```yaml title="nightly-db.yaml"
+apiVersion: demo.example.com/v1
+kind: Backup
+metadata:
+  name: nightly-db
+  namespace: data
+spec:
+  schedule: "0 2 * * *"
+  target: postgres
+  retentionDays: 14
+```
+
+```bash
+kubectl create namespace data
+kubectl apply -f nightly-db.yaml
+kubectl -n data get bk
+kubectl -n data get backup nightly-db -o yaml
+```
+
+Quote the schedule. YAML reads `0 2 * * *` as a string even without quotes, but a schedule such as `*/5 * * * *` starts with `*`, which YAML treats as an alias. The API server validates the object against the schema, so `retentionDays: 0` would be rejected. Without a controller, the object only stores data. See [Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+</Solution>
+
+</Lab>
+
+## Services and Networking
+
+<Lab title="Task 11: Fix a Service and expose it with an Ingress">
+
+Namespace: `store`. The Deployment `catalog` runs `nginx:1.28` Pods with the label `app=catalog` that listen on port 80. The Service `catalog` on port 80 does not answer.
+
+- Fix the Service without changing the Deployment.
+- Create the Ingress `catalog` with the IngressClass `public`. It sends all requests for the host `catalog.example.com` to the Service `catalog` on port 80.
+
+Acceptance criteria: a request from a temporary Pod to `http://catalog.store` returns the nginx page, and a request to the Ingress controller with the header `Host: catalog.example.com` does too.
+
+<Solution>
+
+Check the chain from the Service to the Pods:
+
+```bash
+kubectl -n store get pods -l app=catalog -o wide
+kubectl -n store get endpointslices -l kubernetes.io/service-name=catalog
+kubectl -n store get service catalog -o yaml | grep -A 4 'ports:'
+```
+
+The EndpointSlice lists the Pod IPs, so the selector is correct. But the Service sends traffic to `targetPort: 8080`, and nginx listens on 80. Fix the port and test:
+
+```bash
+kubectl -n store patch service catalog -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+kubectl -n store run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://catalog.store
+```
+
+Create the Ingress. In `kubectl create ingress`, a path that ends with `*` gets the path type `Prefix`:
+
+```bash
+kubectl -n store create ingress catalog --class=public --rule="catalog.example.com/*=catalog:80"
+kubectl -n store get ingress catalog
+kubectl -n store describe ingress catalog
+```
+
+Send a request to the address of the Ingress controller with the right host header:
+
+```bash
+ING=$(kubectl -n store get ingress catalog -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl -s -H "Host: catalog.example.com" "http://$ING/" | head -n 5
+```
+
+If `ADDRESS` stays empty, check that the IngressClass exists with `kubectl get ingressclass`. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Setup for practice:
+
+```bash
+kubectl create namespace store
+kubectl -n store create deployment catalog --image=nginx:1.28 --replicas=2
+kubectl -n store create service clusterip catalog --tcp=80:8080
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Task 12: NetworkPolicy for a backend">
+
+Namespace: `team-a`. Pods with the labels `app=frontend`, `app=backend` (port 80), and `app=db` (port 5432) run behind Services with the same names.
+
+Create the NetworkPolicy `backend-policy` for the `app=backend` Pods:
+
+- Incoming traffic is allowed only from `app=frontend` Pods in the same namespace, on TCP port 80.
+- Outgoing traffic is allowed only to `app=db` Pods on TCP port 5432, and to DNS on UDP and TCP port 53.
+
+<Solution>
+
+```yaml title="backend-policy.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-policy
+  namespace: team-a
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: 80
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: db
+    ports:
+    - protocol: TCP
+      port: 5432
+  - ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+```
+
+The second egress rule has no `to`, so it allows port 53 to any destination, including the cluster DNS Pods. Without it, the backend cannot resolve the name `db`.
+
+```bash
+kubectl apply -f backend-policy.yaml
+kubectl -n team-a run t-front --rm -it --restart=Never --image=busybox:1.36 --labels=app=frontend \
+  -- wget -qO- -T 2 http://backend
+kubectl -n team-a run t-other --rm -it --restart=Never --image=busybox:1.36 --labels=app=other \
+  -- wget -qO- -T 2 http://backend
+kubectl -n team-a run t-back --rm -it --restart=Never --image=busybox:1.36 --labels=app=backend \
+  -- sh -c 'nslookup db.team-a.svc.cluster.local && wget -qO- -T 2 http://frontend'
+```
+
+The first test gets the backend page and the second ends with a timeout. In the third test, the Pod has the backend label, so the policy applies to it: `nslookup` works and the request to `frontend` times out. See [Network policies](/learn/kubernetes/services-networking/network-policies).
+
+</Solution>
+
+</Lab>
+
+<Callout type="tip">
+After each task, run one command that proves the result: `kubectl get` with `-o jsonpath`, `kubectl auth can-i`, or a request from a temporary Pod. It takes ten seconds and catches typos in names and namespaces.
+</Callout>
+
+## Summary
+
+- The twelve tasks follow the CKAD weights: two for design and build, three for deployment, two for observability, three for configuration and security, and two for networking.
+- Fast solutions start from a generator (`kubectl create ... --dry-run=client -o yaml`) and add only the fields that the generator cannot set.
+- Many tasks hide a detail that breaks the result: a quota that needs limits, a Service `targetPort`, a missing DNS egress rule, or values that a Helm upgrade resets.
+- Repeat the tasks until each one takes less than six minutes, then move on to the exam simulator.

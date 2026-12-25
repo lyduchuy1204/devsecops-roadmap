@@ -1,0 +1,285 @@
+---
+title: kubectl Speed Techniques
+description: Generate YAML instead of typing it, change objects with one command, query with jsonpath, and verify every task fast in the CKA and CKAD exams.
+---
+
+Both exams give you about 6 to 8 minutes for each task. You lose most of this time when you type YAML by hand, look for a field name, or fix indentation. This lesson shows the `kubectl` habits that remove that work: generate, edit, apply, verify.
+
+## The workflow
+
+```mermaid Generate, edit, apply, verify
+flowchart TD
+    task["Read the task"] --> gen{"Does a kubectl generator exist?"}
+    gen -->|"yes"| dry["kubectl create or run<br/>with --dry-run=client -o yaml"]
+    gen -->|"no"| docs["Copy a manifest from kubernetes.io/docs"]
+    dry --> edit["Edit the file in vim"]
+    docs --> edit
+    edit --> apply["kubectl apply -f"]
+    apply --> verify{"get, describe, logs, can-i:<br/>does it match the task?"}
+    verify -->|"no"| edit
+    verify -->|"yes"| done["exit to the base host"]
+```
+
+Simple changes skip the file: `kubectl set`, `kubectl scale`, `kubectl label`, and `kubectl patch` change a live object with one command.
+
+## Set up the shell
+
+In the exam, the task hosts already have `kubectl` with the alias `k` and Bash autocompletion. On your own machine, set them up the way the [kubectl Quick Reference](https://kubernetes.io/docs/reference/kubectl/quick-reference/) shows. The `bash-completion` package must be installed first.
+
+```bash
+source <(kubectl completion bash)
+echo "source <(kubectl completion bash)" >> ~/.bashrc
+alias k=kubectl
+complete -o default -F __start_kubectl k
+```
+
+Then add two shell variables. They are not part of `kubectl`. They only save typing, and you set them again at the start of the exam:
+
+```bash
+export do="--dry-run=client -o yaml"
+export now="--force --grace-period=0"
+```
+
+```bash
+k run web --image=nginx:1.29 $do > web-pod.yaml
+k delete pod web $now
+```
+
+Press Tab often. Completion fills in commands, flags, resource types, and the names of objects in the cluster, so you also make fewer typos.
+
+## Generate YAML
+
+`--dry-run=client` builds the object on your machine and sends nothing to the API server. With `-o yaml` you get a manifest to save, edit, and apply.
+
+| Resource | Generator |
+| --- | --- |
+| Pod | `k run web --image=nginx:1.29 --port=80 --labels=app=web $do` |
+| Deployment | `k create deployment web --image=nginx:1.29 --replicas=3 --port=80 $do` |
+| Service from an existing object | `k expose deployment web --port=80 --target-port=8080 --type=NodePort $do` |
+| Service without a workload | `k create service clusterip web --tcp=80:8080 $do` |
+| Job | `k create job backup --image=busybox:1.36 $do -- sh -c "date"` |
+| CronJob | `k create cronjob report --image=busybox:1.36 --schedule="*/5 * * * *" $do -- date` |
+| ConfigMap | `k create configmap app-config --from-literal=LOG_LEVEL=debug --from-file=app.conf $do` |
+| Secret | `k create secret generic db-pass --from-literal=password=s3cret $do` |
+| TLS Secret | `k create secret tls web-tls --cert=tls.crt --key=tls.key $do` |
+| ServiceAccount | `k create serviceaccount app-sa $do` |
+| Role | `k create role pod-reader --verb=get,list,watch --resource=pods $do` |
+| RoleBinding | `k create rolebinding pod-reader --role=pod-reader --serviceaccount=demo:app-sa $do` |
+| ClusterRole | `k create clusterrole node-reader --verb=get,list --resource=nodes $do` |
+| ClusterRoleBinding | `k create clusterrolebinding node-reader --clusterrole=node-reader --user=jane $do` |
+| Ingress | `k create ingress web --class=nginx --rule="web.example.com/*=web:80" $do` |
+| Namespace | `k create namespace demo $do` |
+| ResourceQuota | `k create quota demo-quota --hard=pods=10,requests.cpu=2,requests.memory=4Gi $do` |
+| PriorityClass | `k create priorityclass high --value=1000 --description="high priority" $do` |
+| PodDisruptionBudget | `k create poddisruptionbudget web-pdb --selector=app=web --min-available=2 $do` |
+| HorizontalPodAutoscaler | `k autoscale deployment web --min=2 --max=5 --cpu=80% $do` |
+| ServiceAccount token | `k create token app-sa --duration=1h` (prints a token, creates no object) |
+
+Two rules save many mistakes:
+
+- **Flags before `--`.** In `kubectl create job`, `kubectl create cronjob`, and `kubectl create deployment`, everything after `--` becomes the `command` of the container. In `kubectl run` it becomes `args`, or `command` if you add the `--command` flag.
+- **Namespace in the command.** Add `-n demo` to the generator, and the manifest gets `namespace: demo` in its metadata.
+
+## Resources without a generator
+
+Some kinds have no `kubectl create` subcommand. Copy a manifest from the documentation and change the names. These pages have complete examples:
+
+| Resource | Where to copy from |
+| --- | --- |
+| PersistentVolume, PersistentVolumeClaim | [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) |
+| StorageClass | [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) |
+| NetworkPolicy | [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) |
+| HPA with `behavior` or several metrics | [HorizontalPodAutoscaler Walkthrough](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/) |
+| Gateway, HTTPRoute | [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) and [HTTP routing](https://gateway-api.sigs.k8s.io/guides/http-routing/) |
+| StatefulSet | [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) |
+
+A DaemonSet is close to a Deployment, so generate a Deployment and change it:
+
+```bash
+k create deployment agent --image=busybox:1.36 $do -- sleep 3600 > agent.yaml
+vim agent.yaml
+```
+
+In the file, change `kind: Deployment` to `kind: DaemonSet`, and delete the lines `replicas`, `strategy`, and `status`. The selector and the Pod template stay as they are. See [DaemonSets](/learn/kubernetes/workloads/daemonsets).
+
+## Find a field fast
+
+`kubectl explain` reads the schema from the API server, so it matches the cluster version. With `--recursive` it prints the whole tree, and `grep` finds the field in it:
+
+```bash
+k explain pod.spec.containers.securityContext
+k explain deployment.spec.strategy --recursive
+k explain pod.spec --recursive | grep -i -A3 tolerations
+```
+
+Use the dotted path to go down one level at a time. The output also shows the type of each field, for example `<[]Object>` for a list, so you know whether you need a `-` in the YAML.
+
+## Change live objects
+
+### Set commands
+
+`kubectl set` changes one part of a workload and, for a Deployment, starts a rollout:
+
+```bash
+k set image deployment/web nginx=nginx:1.29
+k set resources deployment/web -c nginx --requests=cpu=100m,memory=128Mi --limits=cpu=200m,memory=256Mi
+k set env deployment/web LOG_LEVEL=debug
+k set env deployment/web --from=configmap/app-config
+k set serviceaccount deployment web app-sa
+```
+
+`kubectl scale --replicas=5 deployment/web` and `kubectl label pod web tier=front` are also one line each.
+
+### Patch
+
+`kubectl patch` changes a field without an editor. The default type is a strategic merge patch:
+
+```bash
+k patch pv pv-data -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+k patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"nginx:1.29"}]}}}}'
+```
+
+### Edit and replace
+
+`kubectl edit` opens the live object in an editor and saves it when you close the editor. Many fields of a running Pod cannot change, for example the volumes or the command. When an edit fails, `kubectl` keeps your changes in a temporary file and prints its path. Recreate the Pod from that file:
+
+```bash
+k replace --force -f /tmp/kubectl-edit-1234567.yaml
+```
+
+`replace --force` deletes the object and creates it again. Use it for a bare Pod. For a Deployment, edit the Pod template instead, and the Deployment replaces the Pods for you.
+
+<Callout type="warning" title="Force deletion has a risk">
+`--grace-period=0` is allowed only together with `--force`. The API object goes away at once, without a wait for the containers to stop. The processes can keep running on the node for some time. Use it in the exam for a bare Pod that you recreate. Do not use it on StatefulSet Pods or on Pods that write to shared storage.
+</Callout>
+
+## Namespace and context
+
+Set the namespace of the task once, and every command uses it:
+
+```bash
+k config set-context --current --namespace=demo
+k config view --minify | grep namespace
+```
+
+Set it again at the start of the next task. A forgotten namespace from the task before is a common reason for a lost point. See [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+## Query output
+
+`-o jsonpath` and `-o custom-columns` print exactly the fields that a task asks for. Many tasks want the answer written to a file:
+
+```bash
+# Names of all Pods in one line
+k get pods -o jsonpath='{.items[*].metadata.name}'
+
+# One Pod per line with its node
+k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'
+
+# Internal IP of every node
+k get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
+
+# Decode one key of a Secret
+k get secret db-pass -o jsonpath='{.data.password}' | base64 -d
+
+# A table with your own columns
+k get pods -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[*].image,NODE:.spec.nodeName'
+
+# Sort, then write the answer to a file
+k get pods -A --sort-by=.metadata.creationTimestamp > /opt/answer.txt
+```
+
+The [JSONPath Support](https://kubernetes.io/docs/reference/kubectl/jsonpath/) page lists the syntax. kubectl JSONPath does not support regular expressions. Use `grep` on the output instead.
+
+## vim for YAML
+
+Tabs break YAML. Put these settings in `~/.vimrc` on every host where you edit files:
+
+```bash
+echo 'set expandtab tabstop=2 shiftwidth=2' >> ~/.vimrc
+```
+
+With these settings, Tab inserts two spaces, and `>` and `<` in visual mode shift a block by two spaces. Before you paste a manifest from the docs, type `:set paste` so that vim does not add indentation. Type `:set nopaste` after the paste.
+
+Do not plan to use tmux. The exam instructions do not list it as a tool. Open more terminal windows on the desktop if you need them.
+
+<Callout type="exam">
+Search the documentation in the browser of the exam with the search box of kubernetes.io, and use the words of the kind and the task, for example "NetworkPolicy" or "configure liveness probe". The task pages under "Tasks" have complete manifests. Copy with Ctrl+C in the browser and paste with Ctrl+Shift+V in the terminal.
+</Callout>
+
+## Verify your work
+
+A task counts only when the result exists and works. Check before you leave the host:
+
+```bash
+k get deployment web -o wide
+k describe pod web | tail -20
+k logs deployment/web
+k auth can-i list pods -n demo --as=system:serviceaccount:demo:app-sa
+k run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://web.demo:80
+k apply -f web.yaml --dry-run=server
+```
+
+The last command sends the file to the API server for validation and admission but saves nothing. It finds a wrong field name or a wrong API version before you apply.
+
+## Timed drill
+
+<Lab title="Eight commands in eight minutes">
+
+You need a cluster and the namespace `demo`. Set a timer for 8 minutes. Write each command without looking at this lesson, then compare.
+
+1. Generate the manifest of a Pod `api` with the image `nginx:1.29`, the label `tier=api`, and port 80, and save it to `api.yaml`.
+2. Create a Deployment `web` with 3 replicas of `nginx:1.28`.
+3. Expose `web` as a ClusterIP Service on port 80.
+4. Change the image of `web` to `nginx:1.29` and wait until the rollout is done.
+5. Create a CronJob `ping` that runs `date` every minute with `busybox:1.36`.
+6. Allow the ServiceAccount `app-sa` (create it) to list Pods in `demo` and prove it.
+7. Print the name and the node of every Pod, one Pod per line, into `/tmp/pods.txt`.
+8. Delete the Pod `api` at once, without the grace period.
+
+<Solution>
+
+```bash
+k config set-context --current --namespace=demo
+
+# 1
+k run api --image=nginx:1.29 --labels=tier=api --port=80 --dry-run=client -o yaml > api.yaml
+k apply -f api.yaml
+
+# 2
+k create deployment web --image=nginx:1.28 --replicas=3
+
+# 3
+k expose deployment web --port=80
+
+# 4
+k set image deployment/web nginx=nginx:1.29
+k rollout status deployment/web
+
+# 5
+k create cronjob ping --image=busybox:1.36 --schedule="* * * * *" -- date
+
+# 6
+k create serviceaccount app-sa
+k create role pod-reader --verb=list --resource=pods
+k create rolebinding pod-reader --role=pod-reader --serviceaccount=demo:app-sa
+k auth can-i list pods --as=system:serviceaccount:demo:app-sa
+
+# 7
+k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}' > /tmp/pods.txt
+
+# 8
+k delete pod api --force --grace-period=0
+```
+
+The container of a Deployment that `kubectl create deployment` makes is named after the image, here `nginx`. That is why step 4 uses `nginx=nginx:1.29`. Repeat the drill until you finish in less than 8 minutes.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Generate manifests with `--dry-run=client -o yaml` and copy kinds without a generator from kubernetes.io/docs.
+- Change live objects with `kubectl set`, `scale`, `label`, and `patch`. Use `replace --force` only to recreate a bare Pod.
+- Find fields with `kubectl explain --recursive | grep`, and query output with jsonpath and custom-columns.
+- Set the namespace at the start of every task, keep vim on spaces, and verify every result before you leave the host.

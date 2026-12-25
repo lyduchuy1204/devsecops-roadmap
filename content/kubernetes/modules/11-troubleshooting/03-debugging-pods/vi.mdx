@@ -1,0 +1,398 @@
+---
+title: Debug Pod
+description: Theo một quy trình cố định để tìm ra vì sao Pod không chạy, đọc trạng thái Pod và exit code, rồi dùng kubectl exec, kubectl debug và port-forward để xem bên trong.
+---
+
+Một Pod không hoạt động luôn để lại dấu vết: một status, một event, một dòng log hoặc một exit code. Kỹ năng cần có là lần nào cũng đọc các dấu vết này theo cùng một thứ tự. Bài này đưa ra thứ tự đó, giải thích từng trạng thái của Pod và giới thiệu các công cụ dùng khi log không đủ.
+
+## Quy trình: get, describe, logs, exec, debug
+
+Đi từ lệnh ít tốn công nhất tới lệnh tốn công nhất. Dừng lại khi bạn đã biết nguyên nhân.
+
+```bash
+# 1. Trạng thái là gì? Xem STATUS, READY và RESTARTS
+kubectl get pod web -o wide
+
+# 2. Cluster đã làm gì với Pod? Đọc các event ở cuối output
+kubectl describe pod web
+
+# 3. Ứng dụng đã in ra gì?
+kubectl logs web
+kubectl logs web --previous
+
+# 4. Từ bên trong, container thấy gì?
+kubectl exec -it web -- sh
+
+# 5. Image không có shell, hoặc container cứ crash liên tục?
+kubectl debug -it web --image=busybox:1.36 --target=web
+```
+
+Status ở bước 1 cho biết bước nào trong các bước sau sẽ có ích:
+
+```mermaid Luồng quyết định cho một Pod không chạy
+flowchart TD
+    get["kubectl get pod<br/>đọc STATUS, READY, RESTARTS"] --> q1{"Pending?"}
+    q1 -->|"Có"| sched["kubectl describe pod<br/>event FailedScheduling"]
+    q1 -->|"Không"| q2{"Đang chờ trước lần start đầu tiên?<br/>ContainerCreating, ImagePullBackOff,<br/>CreateContainerConfigError"}
+    q2 -->|"Có"| events["kubectl describe pod<br/>event nêu tên image, ConfigMap,<br/>Secret hoặc volume bị thiếu"]
+    q2 -->|"Không"| q3{"Có restart?<br/>CrashLoopBackOff, OOMKilled, Error"}
+    q3 -->|"Có"| logs["kubectl logs --previous<br/>exit code và event của probe"]
+    q3 -->|"Không"| q4{"Running nhưng không Ready<br/>hoặc trả lời sai?"}
+    q4 -->|"Có"| inside["kubectl exec, kubectl debug,<br/>kubectl port-forward"]
+```
+
+Container chưa từng start thì không có log. Với hai nhánh đầu, event là nguồn thông tin duy nhất. Bài [Log](/learn/kubernetes/troubleshooting/logs) trình bày chi tiết về `kubectl logs`.
+
+## Các trạng thái của Pod và ý nghĩa
+
+Cột `STATUS` của `kubectl get pods` là một bản tóm tắt. Nó hiển thị phase của Pod (`Pending`, `Running`, `Succeeded`, `Failed`), hoặc khi một container gặp sự cố thì hiển thị reason của trạng thái container đó.
+
+| Status | Ý nghĩa | Nguyên nhân thường gặp | Cách sửa |
+| --- | --- | --- | --- |
+| `Pending` | Pod chưa có node. | Thiếu CPU hoặc memory, taint không có toleration tương ứng, selector không khớp node nào, PersistentVolumeClaim chưa bound. | Đọc event `FailedScheduling`. Giảm requests hoặc sửa selector. |
+| `ContainerCreating` | Kubelet đang chuẩn bị volume, network và image. | Một volume tham chiếu tới ConfigMap, Secret hoặc claim không tồn tại (`FailedMount`), hoặc CNI plugin lỗi (`FailedCreatePodSandBox`). | Tạo object còn thiếu hoặc sửa network plugin. |
+| `ErrImagePull`, `ImagePullBackOff` | Không pull được image. Kubelet thử lại với khoảng chờ tăng dần. | Sai tên hoặc tag của image, hoặc private registry không có `imagePullSecrets`. | `kubectl set image`, hoặc thêm pull secret. |
+| `CrashLoopBackOff` | Container start rồi thoát, lặp đi lặp lại. Trước mỗi lần restart, kubelet chờ lâu hơn, tối đa 5 phút. | Lỗi ứng dụng, sai `command` hoặc `args`, thiếu cấu hình, liveness probe thất bại. | `kubectl logs --previous`, exit code, các event. |
+| `RunContainerError` | Container runtime không start được process. | Command không có trong image hoặc không có quyền thực thi. | Sửa `command`. |
+| `CreateContainerConfigError` | Kubelet không dựng được cấu hình của container. | Một mục `env` tham chiếu tới ConfigMap, Secret hoặc key không tồn tại. | Tạo object, hoặc sửa tên hay key. |
+| `OOMKilled` | Container dùng nhiều memory hơn limit. | Limit quá thấp, hoặc ứng dụng bị rò rỉ memory. | Tăng limit hoặc sửa ứng dụng. |
+| `Completed` | Mọi container đã kết thúc với exit code 0. | Bình thường với Job. Trong Deployment, nghĩa là process chính kết thúc trong khi lẽ ra phải chạy liên tục. | Sửa command, hoặc dùng Job. |
+| `Evicted` | Kubelet dừng Pod để bảo vệ node. | Node sắp hết memory hoặc dung lượng đĩa. | Kiểm tra node condition. Xóa các Pod object đã bị evict. |
+| `Terminating` kéo dài | Pod đã được đánh dấu xóa nhưng vẫn còn. | Một finalizer không được ai gỡ, hoặc node không phản hồi. | Kiểm tra `metadata.finalizers` và node. |
+| `Init:Error`, `Init:CrashLoopBackOff` | Một init container bị lỗi. Các app container phải chờ. | Command của init container thất bại. | `kubectl logs <pod> -c <init-container>` |
+| `Running` với `0/1` ở cột `READY` | Readiness probe thất bại. Service không gửi traffic tới Pod. | Sai path hoặc port trong probe, hoặc ứng dụng chưa sẵn sàng. | Đọc các event `Unhealthy`. |
+
+Các bài khác đi sâu hơn: [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works) cho `Pending`, [Container Image](/learn/kubernetes/workloads/container-images) cho lỗi pull image, [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) cho `OOMKilled`, và [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks) cho probe.
+
+<Callout type="warning" title="Xóa cưỡng bức">
+`kubectl delete pod web --grace-period=0 --force` xóa Pod object khỏi API ngay lập tức. Lệnh này không chờ kubelet xác nhận các container đã dừng. Trên một node không phản hồi, các container có thể vẫn đang chạy. Chỉ dùng khi bạn biết vì sao Pod bị kẹt.
+</Callout>
+
+## Đọc các field trong status
+
+`kubectl describe` in status ở dạng dễ đọc. Nguồn dữ liệu là khối `status` của Pod object:
+
+```yaml
+# kubectl get pod web -o yaml (một phần của khối status)
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: "False"
+    reason: ContainersNotReady
+  containerStatuses:
+  - name: app
+    ready: false
+    restartCount: 4
+    state:
+      waiting:
+        reason: CrashLoopBackOff
+    lastState:
+      terminated:
+        exitCode: 137
+        reason: OOMKilled
+```
+
+`state` cho biết container đang làm gì lúc này. `lastState` cho biết lần chạy trước kết thúc ra sao. Với container đang restart, câu trả lời thường nằm trong `lastState`. In một field bằng JSONPath:
+
+```bash
+kubectl get pod web -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}'
+kubectl get pod web -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+```
+
+### Exit code
+
+Exit code là con số mà process chính của container trả về. Code lớn hơn 128 nghĩa là process bị một signal kết thúc: code bằng 128 cộng số hiệu của signal.
+
+| Exit code | Ý nghĩa | Nguyên nhân thường gặp trong Pod |
+| --- | --- | --- |
+| `0` | Process kết thúc không lỗi. | Một command chạy xong rồi dừng, ví dụ một script chứ không phải server. |
+| `1` | Lỗi chung của ứng dụng. | Đọc log của lần chạy trước. |
+| `126` | Tìm thấy command nhưng không thực thi được. | File không có quyền thực thi. |
+| `127` | Không tìm thấy command. | Gõ sai lệnh shell, hoặc tool không có trong image. |
+| `137` | Bị kill bằng `SIGKILL` (128 + 9). | Hết memory (`OOMKilled`), hoặc kubelet kill container sau grace period. |
+| `143` | Kết thúc bằng `SIGTERM` (128 + 15). | Yêu cầu dừng bình thường: Pod bị xóa hoặc container được restart. |
+
+Code 126 và 127 do shell bên trong container trả về. Khi chính entrypoint bị thiếu, runtime không start được container và Pod hiển thị `RunContainerError`.
+
+## Xem bên trong bằng kubectl exec
+
+`kubectl exec` chạy một command trong container đang chạy:
+
+```bash
+# Một command
+kubectl exec web -- env
+kubectl exec web -c app -- cat /etc/app/config.yaml
+
+# Một shell tương tác
+kubectl exec -it web -c app -- sh
+```
+
+Dùng lệnh này để kiểm tra container thực sự thấy gì: environment variable, file được mount, DNS và kết nối tới các service khác. Lệnh có hai giới hạn. Container phải đang chạy, và image phải có sẵn tool cần dùng. Các image tối giản thường không có cả shell.
+
+## kubectl debug
+
+`kubectl debug` xử lý những trường hợp mà `kubectl exec` không làm được. Lệnh này có ba chế độ.
+
+### Thêm một ephemeral container
+
+Ephemeral container là container tạm thời mà bạn thêm vào một Pod đang chạy. Pod không bị restart. Bạn tự chọn image có sẵn các tool cần dùng:
+
+```bash
+kubectl debug -it web --image=busybox:1.36 --target=app
+```
+
+- `--image` là image của debug container.
+- Debug container dùng chung network với Pod, nên `wget -qO- http://localhost:8080` tới được ứng dụng.
+- `--target=app` đặt debug container vào process namespace của container `app`. Khi đó `ps` hiển thị các process của ứng dụng. Container runtime phải hỗ trợ tùy chọn này.
+
+Ephemeral container không bao giờ được restart, và bạn không thể sửa hay xóa nó. Nó tồn tại cho tới khi Pod bị xóa. Nó không có port, không có probe và không có resource requests. Static Pod không hỗ trợ ephemeral container. Muốn thêm ephemeral container, bạn cần quyền trên subresource `pods/ephemeralcontainers`. Quyền này không nằm trong các role mặc định `edit` và `admin`.
+
+**Profile** quyết định các thiết lập bảo mật của debug container:
+
+| `--profile` | Tác dụng |
+| --- | --- |
+| `general` | Mặc định. Một bộ thuộc tính hợp lý cho mọi kiểu debug. |
+| `baseline` | Tương thích với Pod Security Standard `baseline`. |
+| `restricted` | Tương thích với Pod Security Standard `restricted`. Dùng trong namespace áp dụng chuẩn này. |
+| `netadmin` | Thêm quyền quản trị network. |
+| `sysadmin` | Thêm quyền quản trị hệ thống (root). Debug container chạy ở chế độ privileged. |
+
+```bash
+kubectl debug -it web --image=busybox:1.36 --target=app --profile=restricted
+```
+
+`--custom` nhận một file chứa một phần container spec (JSON hoặc YAML) để điều chỉnh profile. Bài [Admission Control](/learn/kubernetes/security/admission-control) giải thích các Pod Security Standard.
+
+### Debug một bản sao của Pod
+
+Khi container crash ngay lúc start, không có gì để attach vào. Hãy tạo một bản sao của Pod với một thay đổi giúp nó tiếp tục chạy:
+
+```bash
+# Bản sao có thêm debug container thấy được mọi process
+kubectl debug web -it --image=busybox:1.36 --copy-to=web-debug --share-processes
+
+# Bản sao trong đó container app start một shell thay cho command bình thường
+kubectl debug web -it --copy-to=web-debug --container=app -- sh
+
+# Bản sao trong đó container app chạy một image khác
+kubectl debug web --copy-to=web-debug --set-image=app=nginx:1.27-alpine
+```
+
+Pod gốc không bị động tới. Mặc định bản sao không giữ label và probe của Pod gốc, nên không Service nào gửi traffic tới nó và không probe nào restart nó. Các flag như `--keep-labels` và `--keep-liveness` thay đổi hành vi này. Xóa bản sao khi bạn xong việc:
+
+```bash
+kubectl delete pod web-debug
+```
+
+### Debug một node
+
+Khi target là một node, `kubectl debug` tạo một Pod trên node đó:
+
+```bash
+kubectl debug node/worker1 -it --image=busybox:1.36
+```
+
+Container chạy trong các namespace network, PID và IPC của host, còn root file system của node được mount tại `/host`. Pod này không privileged, nên `chroot /host` có thể thất bại. Thêm `--profile=sysadmin` khi bạn cần toàn quyền. Sau phiên làm việc, hãy xóa Pod có tên `node-debugger-worker1-` kèm một hậu tố ngẫu nhiên. Bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes) tiếp tục từ đây.
+
+## Kiểm tra ứng dụng bằng port-forward
+
+`kubectl port-forward` mở một port trên máy của bạn và chuyển tiếp port đó tới một port của Pod thông qua API server. Lệnh này không cần Service hay Ingress:
+
+```bash
+kubectl port-forward pod/web 8080:80
+```
+
+Ở terminal thứ hai:
+
+```bash
+curl -i http://localhost:8080/
+```
+
+Nếu Pod trả lời ở đây nhưng không trả lời qua Service, ứng dụng vẫn ổn và sự cố nằm trên đường đi của network. Hãy tiếp tục với bài [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+## Event của một object
+
+`kubectl events` lọc event theo object và có thể theo dõi trực tiếp:
+
+```bash
+kubectl events --for pod/web
+kubectl events --for pod/web --watch
+kubectl events --for deployment/web --types=Warning
+```
+
+Khi một Deployment không tạo ra Pod nào, sẽ không có Pod để describe. Hãy xem event của ReplicaSet bằng `kubectl describe rs`. Nếu một ResourceQuota từ chối các Pod, lý do sẽ nằm ở đó.
+
+<Callout type="exam">
+Phần lớn field của một Pod đang chạy không sửa được. `kubectl edit pod` chấp nhận image mới, nhưng từ chối thay đổi `command`, `env`, probe và volume. Cách nhanh là export, sửa rồi tạo lại: `kubectl get pod web -o yaml > web.yaml`, sửa file, sau đó chạy `kubectl replace --force -f web.yaml`. Với Pod thuộc một Deployment, hãy sửa Deployment chứ không sửa Pod. Luôn kết thúc bằng `kubectl get pod` để xác nhận `Running` và số ở cột `READY`.
+</Callout>
+
+## Thực hành
+
+<Lab title="Sửa ba Pod bị hỏng">
+
+Tạo namespace và các object:
+
+```bash
+kubectl create namespace debug-lab
+```
+
+```yaml title="debug-lab.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: debug-lab
+data:
+  APP_MODE: production
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-image
+  namespace: debug-lab
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27-alpne
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-config
+  namespace: debug-lab
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "echo mode=$APP_MODE; sleep 3600"]
+    env:
+    - name: APP_MODE
+      valueFrom:
+        configMapKeyRef:
+          name: app-config
+          key: APP_MOD
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-probe
+  namespace: debug-lab
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27-alpine
+    ports:
+    - containerPort: 80
+    livenessProbe:
+      httpGet:
+        path: /
+        port: 8080
+      initialDelaySeconds: 5
+      periodSeconds: 5
+```
+
+```bash
+kubectl apply -f debug-lab.yaml
+```
+
+Task: cả ba Pod trong namespace `debug-lab` phải ở trạng thái `Running`, `1/1` Ready, và giữ nguyên như vậy mà không restart thêm. Giữ nguyên tên Pod. Không sửa ConfigMap `app-config`. Với mỗi Pod, hãy tìm ra nguyên nhân trước khi thay đổi bất cứ thứ gì.
+
+<Solution>
+
+Bắt đầu bằng cái nhìn tổng quan. Output có dạng như sau:
+
+```bash
+kubectl get pods -n debug-lab
+```
+
+```text
+NAME            READY   STATUS                       RESTARTS      AGE
+broken-config   0/1     CreateContainerConfigError   0             60s
+broken-image    0/1     ImagePullBackOff             0             60s
+broken-probe    1/1     Running                      2 (10s ago)   60s
+```
+
+**Pod 1: `broken-image`.** Container chưa từng start, nên hãy đọc event:
+
+```bash
+kubectl events -n debug-lab --for pod/broken-image --types=Warning
+```
+
+Các event `Failed` cho biết không pull được image `nginx:1.27-alpne`. Tag bị gõ sai. Image là một trong số ít field bạn sửa được trên Pod đang chạy:
+
+```bash
+kubectl set image pod/broken-image web=nginx:1.27-alpine -n debug-lab
+```
+
+**Pod 2: `broken-config`.** Đọc các event ở cuối output của `describe`. Một event nêu rõ nguyên nhân:
+
+```bash
+kubectl describe pod broken-config -n debug-lab
+```
+
+```text
+Warning  Failed  kubelet  Error: couldn't find key APP_MOD in ConfigMap debug-lab/app-config
+```
+
+Pod yêu cầu key `APP_MOD`, nhưng ConfigMap lại có `APP_MODE`. Field `env` không sửa được trên Pod đang chạy, vì vậy hãy tạo lại Pod với key đúng:
+
+```bash
+kubectl get pod broken-config -n debug-lab -o yaml \
+  | sed 's/key: APP_MOD$/key: APP_MODE/' \
+  | kubectl replace --force -f -
+kubectl logs broken-config -n debug-lab
+```
+
+```text
+mode=production
+```
+
+**Pod 3: `broken-probe`.** Pod đang `Running`, nhưng số lần restart cứ tăng. Log của nginx không có lỗi. Event cho biết nguyên nhân:
+
+```bash
+kubectl events -n debug-lab --for pod/broken-probe --types=Warning
+```
+
+```text
+Warning  Unhealthy  Pod/broken-probe  Liveness probe failed: Get "http://10.244.1.7:8080/": dial tcp 10.244.1.7:8080: connect: connection refused
+```
+
+nginx lắng nghe trên port 80, còn probe lại gọi tới port 8080. Kubelet liên tục restart một container đang healthy. Probe không sửa được trên Pod đang chạy, vì vậy hãy tạo lại Pod:
+
+```bash
+kubectl get pod broken-probe -n debug-lab -o yaml \
+  | sed 's/port: 8080/port: 80/' \
+  | kubectl replace --force -f -
+```
+
+Kiểm tra kết quả. Chờ một phút rồi kiểm tra lại để chắc chắn `RESTARTS` vẫn là 0:
+
+```bash
+kubectl get pods -n debug-lab
+```
+
+```text
+NAME            READY   STATUS    RESTARTS   AGE
+broken-config   1/1     Running   0          2m
+broken-image    1/1     Running   0          5m
+broken-probe    1/1     Running   0          90s
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete namespace debug-lab
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Luôn đi theo cùng một thứ tự: `kubectl get`, `kubectl describe` để xem event, `kubectl logs` (thêm `--previous` sau khi có restart), rồi tới `kubectl exec` hoặc `kubectl debug`.
+- `Pending` là vấn đề scheduling. `ImagePullBackOff` và `CreateContainerConfigError` xảy ra trước khi container start, nên chỉ event mới giúp được. `CrashLoopBackOff` xảy ra sau khi start, nên log và exit code sẽ giúp bạn.
+- Exit code 137 nghĩa là `SIGKILL`, thường là `OOMKilled`. Exit code 143 nghĩa là `SIGTERM`. Code 126 và 127 cho thấy command bị sai.
+- `kubectl debug` thêm ephemeral container bằng `--image` và `--target`, tạo bản sao đã chỉnh sửa bằng `--copy-to`, hoặc mở một Pod trên node bằng `node/<name>`.
+- Phần lớn field của Pod cố định sau khi tạo. Hãy export Pod, sửa YAML rồi tạo lại bằng `kubectl replace --force`.

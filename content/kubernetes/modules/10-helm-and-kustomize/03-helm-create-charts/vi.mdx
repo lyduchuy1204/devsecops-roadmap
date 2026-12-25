@@ -1,0 +1,563 @@
+---
+title: Tạo Helm chart
+description: Dựng một chart nhỏ cho ứng dụng web bằng helm create, values, template, helper, notes và values schema, rồi kiểm tra bằng lint và template.
+---
+
+Chart biến một bộ manifest thành package dùng lại được. Bạn viết manifest một lần dưới dạng template, còn người cài chart thay đổi chúng thông qua values. Bài này dựng từng bước một chart cho ứng dụng web và kiểm tra nó mà không cần cluster.
+
+## Values đi vào template như thế nào
+
+Helm render chart theo một thứ tự cố định. Đầu tiên nó gộp mọi values thành một object, kiểm tra kết quả theo `values.schema.json` nếu chart có file này, rồi đưa từng file trong `templates/` qua template engine.
+
+```mermaid Values đi vào template như thế nào
+flowchart LR
+    defaults["values.yaml<br/>(giá trị mặc định của chart)"] --> merge[".Values đã gộp"]
+    files["Các file -f"] --> merge
+    sets["Các flag --set"] --> merge
+    merge --> schema["Kiểm tra theo<br/>values.schema.json"]
+    schema --> engine["Template engine"]
+    chartyaml["Chart.yaml<br/>(.Chart)"] --> engine
+    release["Tên release,<br/>namespace (.Release)"] --> engine
+    tpl["templates/*.yaml<br/>_helpers.tpl"] --> engine
+    engine --> out["Manifest thuần"]
+```
+
+Ngôn ngữ template là Go `text/template`, cộng thêm các function của thư viện Sprig và một vài function riêng của Helm. Mọi thứ nằm giữa `{{` và `}}` là một action. Phần còn lại được chép nguyên văn ra output.
+
+## Bắt đầu với helm create
+
+```bash
+helm create webapp
+```
+
+Lệnh này tạo một chart chạy được cho nginx:
+
+```text
+webapp/
+├── .helmignore            # các file mà helm package bỏ qua
+├── Chart.yaml
+├── values.yaml
+├── charts/
+└── templates/
+    ├── NOTES.txt
+    ├── _helpers.tpl
+    ├── deployment.yaml
+    ├── hpa.yaml
+    ├── httproute.yaml
+    ├── ingress.yaml
+    ├── service.yaml
+    ├── serviceaccount.yaml
+    └── tests/
+        └── test-connection.yaml
+```
+
+Chart được sinh ra là một tài liệu tham khảo tốt, nhưng nó có rất nhiều tùy chọn. Trong bài này bạn thay các template bằng những bản nhỏ hơn để thấy rõ từng phần. Khi muốn chép một pattern từ bản đầy đủ, hãy chạy lại `helm create` ở một thư mục khác.
+
+```bash
+rm -rf webapp/templates/*
+```
+
+## Chart.yaml
+
+```yaml title="webapp/Chart.yaml"
+apiVersion: v2
+name: webapp
+description: A small web application
+type: application
+version: 0.1.0
+appVersion: "1.30"
+```
+
+| Field | Ý nghĩa |
+| --- | --- |
+| `apiVersion` | Chart API version. `v2` là định dạng của Helm 3 và Helm 4. Bắt buộc. |
+| `name` | Tên chart. Hãy đặt trùng với tên thư mục. Bắt buộc. |
+| `version` | Version của chart, theo SemVer. Tăng nó mỗi khi chart thay đổi. Bắt buộc. |
+| `appVersion` | Version của ứng dụng mà chart deploy. Chỉ mang tính thông tin. Hãy đặt trong dấu nháy để YAML không đọc `1.30` thành số 1.3. |
+| `type` | `application` (mặc định) hoặc `library`. Library chart chỉ chứa helper và không cài được. |
+| `dependencies` | Các chart khác mà chart này cần. Xem bài [Advanced Helm](/learn/kubernetes/helm-and-kustomize/helm-advanced). |
+| `kubeVersion` | Tùy chọn. Dải SemVer của các version Kubernetes được hỗ trợ. Helm từ chối cài trên version khác. |
+
+Các field khác như `keywords`, `home`, `sources`, `maintainers`, `icon` và `annotations` mô tả chart. Đừng tự đặt thêm field riêng. Hãy đưa metadata bổ sung vào `annotations`.
+
+Helm 4 có thêm chart `apiVersion: v3`. Định dạng này còn ở mức thử nghiệm: bạn phải đặt environment variable `HELM_EXPERIMENTAL_CHART_V3` và chạy `helm create --chart-api-version=v3`, và các tính năng của nó vẫn có thể thay đổi. Hãy dùng `v2` cho chart thật.
+
+## values.yaml
+
+`values.yaml` chứa giá trị mặc định và cũng là tài liệu của chart. Người dùng đọc nó bằng `helm show values`.
+
+```yaml title="webapp/values.yaml"
+replicaCount: 2
+
+image:
+  repository: nginx
+  # Tag rỗng: template dùng appVersion trong Chart.yaml
+  tag: ""
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+ingress:
+  enabled: false
+  className: ""
+  hosts:
+    - webapp.example.com
+
+httpRoute:
+  enabled: false
+  gateway: ""
+  hostnames:
+    - webapp.example.com
+```
+
+Một số quy tắc giúp values dễ dùng:
+
+- Tên bắt đầu bằng chữ thường và viết theo camelCase: `replicaCount`, không phải `ReplicaCount` hay `replica-count`.
+- Ưu tiên cấu trúc phẳng, chỉ gom nhóm những thứ đi cùng nhau như `image` hoặc `service`. Lồng quá sâu làm lệnh `--set` dài ra.
+- Key nào cũng có giá trị mặc định, để chart render được mà không cần thêm input. Tính năng tùy chọn có một flag như `ingress.enabled: false`.
+- Viết comment phía trên những key có ý nghĩa không rõ ràng.
+
+## Những điều cốt lõi của ngôn ngữ template
+
+Các object sau có sẵn trong mọi template:
+
+| Object | Nội dung |
+| --- | --- |
+| `.Values` | Các values đã gộp |
+| `.Release` | `.Release.Name`, `.Release.Namespace`, `.Release.Revision`, `.Release.IsInstall`, `.Release.IsUpgrade` |
+| `.Chart` | Các field của `Chart.yaml`, ví dụ `.Chart.Name`, `.Chart.Version`, `.Chart.AppVersion` |
+| `.Capabilities` | Version Kubernetes và các API version của cluster |
+| `.Files` | Các file khác trong chart, ví dụ `.Files.Get "config.ini"` |
+
+Function nhận argument ngay sau tên, còn pipeline chuyển một giá trị từ trái sang phải bằng `|`:
+
+```yaml title="templates/settings.yaml (example)"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-settings
+  namespace: {{ .Release.Namespace }}
+data:
+  chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+  revision: {{ .Release.Revision | quote }}
+  mode: {{ .Values.mode | default "production" | quote }}
+  level: {{ .Values.logLevel | upper | quote }}
+```
+
+Với tên release `web`, `logLevel: info` và không có `mode`, kết quả render là:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-settings
+  namespace: demo
+data:
+  chart: webapp-0.1.0
+  revision: "1"
+  mode: "production"
+  level: "INFO"
+```
+
+- `quote` bọc giá trị trong dấu nháy kép. Data của ConfigMap và environment variable phải là chuỗi, nên hãy quote những giá trị trông giống số hoặc boolean.
+- `default "production"` thay thế giá trị rỗng hoặc bị thiếu.
+- `toYaml` biến một map hoặc list trong values thành YAML. `nindent 4` thêm một ký tự xuống dòng và thụt mỗi dòng vào 4 khoảng trắng.
+
+Các cấu trúc điều khiển:
+
+```yaml
+{{- if .Values.ingress.enabled }}
+# chỉ render khi giá trị là true
+{{- else }}
+# render trong trường hợp còn lại
+{{- end }}
+
+{{- with .Values.resources }}
+resources:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+
+hosts:
+{{- range .Values.ingress.hosts }}
+  - {{ . | quote }}
+{{- end }}
+```
+
+- `if` coi `false`, `0`, chuỗi rỗng, list rỗng và map rỗng là false.
+- `with` chỉ render khối của nó khi giá trị không rỗng, và bên trong khối, `.` chính là giá trị đó.
+- `range` lặp lại khối của nó cho từng phần tử, và `.` là phần tử hiện tại. Dùng `$` để truy cập cấp cao nhất từ bên trong `range` hoặc `with`, ví dụ `$.Release.Name`.
+
+### Kiểm soát khoảng trắng
+
+Dòng chứa tag template vẫn còn lại trong output. `{{-` xóa mọi khoảng trắng và ký tự xuống dòng phía trước tag, còn `-}}` xóa chúng ở phía sau tag. Pattern thường dùng cho một khối YAML là `{{-` ở đầu và `nindent` ở cuối:
+
+```yaml
+metadata:
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+```
+
+`{{-` xóa ký tự xuống dòng và các khoảng trắng phía trước tag. Sau đó `nindent 4` bắt đầu một dòng mới và thụt từng dòng của kết quả vào 4 khoảng trắng. Nếu dùng `indent` thay cho `nindent`, dòng đầu tiên nhận khoảng trắng của template cộng thêm 4 khoảng nữa, và YAML bị hỏng.
+
+## Named template trong _helpers.tpl
+
+Các file có tên bắt đầu bằng `_` không được render thành manifest. Chúng chứa các named template: `define` tạo một template, `include` chèn output của nó.
+
+```yaml title="webapp/templates/_helpers.tpl"
+{{/* Name shared by all resources of one release. */}}
+{{- define "webapp.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* Labels used in selectors. They must stay the same across upgrades. */}}
+{{- define "webapp.selectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* Labels for every resource. */}}
+{{- define "webapp.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{ include "webapp.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+```
+
+- Đặt tên chart làm tiền tố cho mọi tên template. Named template có phạm vi toàn cục, và một tên ngắn có thể trùng với tên helper của subchart.
+- Tên release nằm trong tên của mọi object, nhờ vậy hai release của cùng chart trong một namespace không đụng nhau. `trunc 63` giữ tên trong giới hạn độ dài của Kubernetes.
+- Truyền context bằng `.` làm argument cuối của `include`. Thiếu nó, helper không thấy `.Release` và `.Chart`.
+- Giữ selector label ổn định. `selector` của Deployment không đổi được sau khi tạo, nên lần upgrade nào làm thay đổi nó cũng thất bại.
+
+Hãy dùng `include` thay vì `template`. `include` trả về một chuỗi mà bạn có thể pipe vào `nindent`.
+
+## Dựng chart
+
+<Steps>
+
+### Deployment
+
+```yaml title="webapp/templates/deployment.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "webapp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "webapp.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+```
+
+Image tag lấy `appVersion` khi không được đặt. Nhờ vậy một chart version mới với `appVersion` mới sẽ cập nhật image, và người dùng vẫn ghim được tag bằng `--set image.tag=...`.
+
+### Service
+
+```yaml title="webapp/templates/service.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "webapp.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+```
+
+Service chọn Pod bằng cùng helper với Deployment, nên các label luôn khớp nhau.
+
+### Ingress và HTTPRoute tùy chọn
+
+Toàn bộ file nằm trong một khối `if`. Khi giá trị là `false`, template không render gì và Helm không tạo object nào.
+
+```yaml title="webapp/templates/ingress.yaml"
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "webapp.fullname" $ }}
+                port:
+                  name: http
+    {{- end }}
+{{- end }}
+```
+
+Bên trong `range`, `.` là một host name, nên helper nhận `$`, tức context cấp cao nhất.
+
+HTTPRoute cần tên của một Gateway đã có. `required` dừng render và in ra một thông báo rõ ràng khi người dùng quên đặt giá trị này:
+
+```yaml title="webapp/templates/httproute.yaml"
+{{- if .Values.httpRoute.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ required "httpRoute.gateway is required when httpRoute.enabled is true" .Values.httpRoute.gateway }}
+  {{- with .Values.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ include "webapp.fullname" . }}
+          port: {{ .Values.service.port }}
+{{- end }}
+```
+
+Xem bài [Ingress](/learn/kubernetes/services-networking/ingress) và bài [Gateway API](/learn/kubernetes/services-networking/gateway-api) để tìm hiểu về chính các resource này.
+
+### NOTES.txt
+
+`templates/NOTES.txt` cũng là một template. Helm in nó ra sau `helm install` và `helm upgrade`, và `helm status` hiện lại nó.
+
+```text title="webapp/templates/NOTES.txt"
+{{ .Chart.Name }} {{ .Chart.Version }} is installed as release {{ .Release.Name }} (revision {{ .Release.Revision }}).
+{{- if .Values.ingress.enabled }}
+Open http://{{ first .Values.ingress.hosts }}/
+{{- else }}
+Test the Service from your machine:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "webapp.fullname" . }} 8080:{{ .Values.service.port }}
+{{- end }}
+```
+
+### values.schema.json
+
+JSON Schema kiểm tra values đã gộp trước khi Helm render bất cứ thứ gì. `helm install`, `helm upgrade`, `helm lint` và `helm template` đều chạy bước kiểm tra này.
+
+```json title="webapp/values.schema.json"
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["replicaCount", "image"],
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string" },
+        "tag": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    }
+  }
+}
+```
+
+</Steps>
+
+## Kiểm tra chart
+
+Hãy kiểm tra lần lượt, từ các bước nhanh trên máy local tới bước chậm hơn là cài thật:
+
+```bash
+helm lint webapp
+helm template demo webapp
+helm template demo webapp --set ingress.enabled=true --show-only templates/ingress.yaml
+helm install demo webapp --dry-run=client --debug
+helm install demo webapp -n demo --create-namespace --wait
+```
+
+- `helm lint` kiểm tra cấu trúc chart, render các template rồi báo lỗi và cảnh báo. `--strict` biến cảnh báo thành lỗi.
+- `helm template` in ra các manifest. Hãy chạy nó sau mỗi thay đổi, với những values bạn muốn kiểm tra.
+- `helm install --dry-run=client --debug` hiện thêm các values đã tính toán và notes. `--dry-run=server` kiểm tra các object với API server của một cluster thật.
+- Cài thật là bước kiểm tra cuối cùng: API server vẫn có thể từ chối object dù bước render không báo lỗi.
+
+Các bước kiểm tra này giúp phát hiện lỗi sớm:
+
+```bash
+helm template demo webapp --set replicaCount=0
+```
+
+```text
+Error: values don't meet the specifications of the schema(s) in the following chart(s):
+webapp:
+- at '/replicaCount': minimum: got 0, want 1
+```
+
+```bash
+helm template demo webapp --set httpRoute.enabled=true
+```
+
+```text
+Error: execution error at (webapp/templates/httproute.yaml:10:15): httpRoute.gateway is required when httpRoute.enabled is true
+```
+
+Khi output không phải YAML hợp lệ, `helm template --debug` vẫn in ra phần text đã render, nhờ vậy bạn thấy được dòng bị hỏng.
+
+<Callout type="tip">
+Tăng `version` trong `Chart.yaml` mỗi khi chart thay đổi, dù chỉ là thay đổi nhỏ. Helm và mọi chart repository nhận diện package bằng tên và version, nên hai chart khác nhau mà cùng version sẽ gây nhầm lẫn.
+</Callout>
+
+## Thực hành
+
+<Lab title="Thêm ConfigMap và một flag bật tắt vào chart">
+
+Bắt đầu từ chart `webapp` của bài này.
+
+1. Thêm value `config.enabled` (mặc định `false`) và `config.data` (mặc định là map rỗng).
+2. Khi `config.enabled` là `true`, chart tạo một ConfigMap trùng tên với Deployment. Data của nó lấy từ `config.data`, và mọi giá trị đều là chuỗi.
+3. Container nhận mọi key của ConfigMap dưới dạng environment variable.
+4. Khi data thay đổi, `helm upgrade` phải restart các Pod.
+5. Với `config.enabled: false`, output của `helm template` không được thay đổi so với chart trước khi làm lab.
+6. Cài chart thành release `demo` trong namespace `demo` với `APP_MODE=dev`, rồi kiểm tra biến này trong container.
+
+<Solution>
+
+Thêm values vào cuối `values.yaml`:
+
+```yaml title="webapp/values.yaml (end)"
+config:
+  enabled: false
+  data: {}
+```
+
+Tạo template. `range` trên một map trả về key và value, còn `quote` biến mọi value thành chuỗi:
+
+```yaml title="webapp/templates/configmap.yaml"
+{{- if .Values.config.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.config.data }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+{{- end }}
+```
+
+Sửa Pod template trong `deployment.yaml`. Annotation chứa giá trị hash của ConfigMap đã render. Khi data thay đổi, hash đổi theo, Pod template thay đổi, và Deployment bắt đầu một rollout:
+
+```yaml title="webapp/templates/deployment.yaml (changed parts)"
+  template:
+    metadata:
+      {{- if .Values.config.enabled }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      {{- end }}
+      labels:
+        {{- include "webapp.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+        - name: web
+          # image, ports, probe và resources giữ nguyên như trước
+          {{- if .Values.config.enabled }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "webapp.fullname" . }}
+          {{- end }}
+```
+
+Kiểm tra mà không cần cluster:
+
+```bash
+cat > values-dev.yaml <<'EOF'
+config:
+  enabled: true
+  data:
+    APP_MODE: dev
+    LOG_LEVEL: debug
+EOF
+
+helm lint webapp -f values-dev.yaml
+helm template demo webapp -f values-dev.yaml --show-only templates/configmap.yaml
+helm template demo webapp | grep -c -E 'ConfigMap|envFrom|checksum'
+```
+
+Lệnh cuối in ra `0`: với values mặc định, không có gì mới được render.
+
+Cài đặt và kiểm tra:
+
+```bash
+helm upgrade --install demo ./webapp -n demo --create-namespace -f values-dev.yaml --wait
+kubectl exec -n demo deploy/demo-webapp -- printenv APP_MODE
+```
+
+```text
+dev
+```
+
+Đổi data rồi upgrade. Checksum thay đổi và Deployment thay các Pod của nó:
+
+```bash
+helm upgrade demo ./webapp -n demo -f values-dev.yaml --set config.data.APP_MODE=staging --wait
+kubectl rollout history deployment/demo-webapp -n demo
+kubectl exec -n demo deploy/demo-webapp -- printenv APP_MODE
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- `helm create` tạo sẵn một chart đầy đủ để bắt đầu. `Chart.yaml` cần `apiVersion: v2`, `name` và `version`. `appVersion` mô tả ứng dụng.
+- `values.yaml` chứa giá trị mặc định và là tài liệu của chart. Người dùng ghi đè nó bằng `-f` và `--set`, còn `values.schema.json` kiểm tra kết quả đã gộp.
+- Template dùng `.Values`, `.Release` và `.Chart`, các pipeline với `default`, `quote`, `toYaml` và `nindent`, cùng các cấu trúc `if`, `with` và `range`. `{{-` kiểm soát khoảng trắng.
+- Named template trong `_helpers.tpl` giữ tên và label ở một chỗ. Gọi chúng bằng `include` và truyền `.` hoặc `$`.
+- Kiểm tra bằng `helm lint`, `helm template` và `helm install --dry-run`, rồi bằng một lần cài thật.

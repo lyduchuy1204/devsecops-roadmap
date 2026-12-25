@@ -1,0 +1,311 @@
+---
+title: "Helm Advanced: Dependencies, Hooks, and OCI Registries"
+description: Add subcharts, run hooks and tests, publish a chart to an OCI registry, and avoid the common upgrade problems of Helm 4.
+---
+
+A chart that starts with one Deployment grows. It needs a database chart, a migration before each upgrade, and a place where other teams can download it. This lesson covers those features. It builds on [Helm concepts](/learn/kubernetes/helm-and-kustomize/helm-concepts), [Install and manage releases](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage), and [Create charts](/learn/kubernetes/helm-and-kustomize/helm-create-charts). All commands are for Helm 4.
+
+## Dependencies and subcharts
+
+A chart can depend on other charts, which Helm calls **subcharts**. You declare them in `Chart.yaml`, and Helm stores them in the `charts/` directory of the parent chart.
+
+Create two charts to work with:
+
+```bash
+mkdir helm-lab && cd helm-lab
+helm create web
+helm create api
+```
+
+Add a `dependencies` block to the parent chart:
+
+```yaml title="web/Chart.yaml" {7-11}
+apiVersion: v2
+name: web
+description: A Helm chart for Kubernetes
+type: application
+version: 0.1.0
+appVersion: "1.16.0"
+dependencies:
+  - name: api
+    version: "0.1.0"
+    repository: "file://../api"
+    condition: api.enabled
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `version` | Chart name and the version (or version range) that you need. Both are required. |
+| `repository` | The `https://` URL of a chart repository, `@name` for a repository added with `helm repo add`, an `oci://` registry path without the chart name, or a local `file://` path. |
+| `condition` | A path in the values. A boolean there turns the subchart on or off. |
+| `tags` | Group names. `--set tags.backend=false` turns off every subchart with the tag `backend`. |
+| `alias` | Another name for the subchart, so you can use the same chart twice. |
+
+A condition always wins over a tag. The `tags` key must be at the top level of the parent values.
+
+Download the dependencies:
+
+```bash
+helm dependency update web
+helm dependency list web
+```
+
+`helm dependency update` puts `api-0.1.0.tgz` into `web/charts/` and writes `Chart.lock` with the exact versions. `helm dependency build` rebuilds `charts/` from `Chart.lock` without resolving versions again.
+
+### Pass values to a subchart
+
+The parent sets subchart values under a key with the name of the subchart (or its alias). Add this to the end of the parent values file:
+
+```yaml title="web/values.yaml"
+api:
+  enabled: true
+  replicaCount: 2
+
+global:
+  env: demo
+```
+
+- Everything under `api` goes to the subchart, where a template reads it as `.Values.replicaCount`.
+- A subchart cannot read the values of its parent.
+- `global` is the exception: every chart in the tree reads it as `.Values.global.env`.
+- On the command line, use the same path: `--set api.replicaCount=3`.
+
+All objects of the parent and its subcharts go into one release. Helm sorts them by kind and then by name. It does not install one chart before another.
+
+### Library charts
+
+A chart with `type: library` in `Chart.yaml` holds only named templates (`define` blocks) that other charts share. You add it as a dependency and call its templates with `include`. It creates no objects, and `helm install` refuses it with `library charts are not installable`.
+
+## Hooks
+
+A hook is a template with the annotation `helm.sh/hook`. Helm does not apply it with the other objects of the release. It creates the hook at a fixed point of an operation and waits for it. A typical hook is a Job that migrates a database before an upgrade.
+
+| Hook | When it runs |
+| --- | --- |
+| `pre-install`, `post-install` | Before any object of the release is created, and after all objects are loaded into the cluster. |
+| `pre-upgrade`, `post-upgrade` | Before any object is updated, and after all objects are upgraded. |
+| `pre-rollback`, `post-rollback` | Before and after `helm rollback` changes the objects. |
+| `pre-delete`, `post-delete` | Before and after `helm uninstall` deletes the objects. |
+| `test` | When you run `helm test`. |
+
+```mermaid Hook order in helm upgrade
+sequenceDiagram
+    actor User
+    participant Helm as helm (client)
+    participant API as kube-apiserver
+
+    User->>Helm: helm upgrade web ./web
+    Helm->>Helm: Render templates, separate hooks from release objects
+    Helm->>API: Create pre-upgrade hooks, lowest weight first
+    API-->>Helm: Hook Job is complete
+    Helm->>API: Apply the release objects
+    Helm->>API: Create post-upgrade hooks
+    API-->>Helm: Hook Job is complete
+    Helm-->>User: Revision 2 is deployed
+```
+
+This Job runs before each upgrade of the `web` chart:
+
+```yaml title="web/templates/pre-upgrade-job.yaml" {8-10}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "web.fullname" . }}-pre-upgrade
+  labels:
+    {{- include "web.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: check
+          image: busybox:1.36
+          command: ["sh", "-c", "echo Preparing upgrade to revision {{ .Release.Revision }}; sleep 5"]
+```
+
+- `helm.sh/hook` takes one or more hook names, separated by commas.
+- `helm.sh/hook-weight` is an integer written as a string. Helm sorts hooks by weight (lowest first, default `0`), then by kind, then by name, and runs them one after another.
+- `helm.sh/hook-delete-policy` says when Helm deletes the hook object: `before-hook-creation` (the default: delete the old object before the next run), `hook-succeeded`, or `hook-failed`.
+
+Helm waits until a Job or Pod hook runs to completion, up to `--timeout` (default 5 minutes). If the hook fails, the operation fails. `--no-hooks` skips hooks. Hooks of subcharts also run, and the parent chart cannot turn them off.
+
+<Callout type="warning" title="Hook objects are not part of the release">
+Helm does not track the objects that a hook creates, and `helm uninstall` does not delete them. Set a delete policy such as `hook-succeeded`, or set `ttlSecondsAfterFinished` on the Job.
+</Callout>
+
+### Chart tests
+
+A test is a hook with `helm.sh/hook: test`, by convention in `templates/tests/`. It is usually a Pod or a Job, and it passes when the container exits with code 0. `helm create` adds `templates/tests/test-connection.yaml`, which calls the Service of the chart with `wget`.
+
+```bash
+helm test web -n demo --logs
+```
+
+`--logs` prints the logs of the test Pods. `--filter name=web-test-connection` runs only one test.
+
+## Package and publish to an OCI registry
+
+`helm package` turns a chart directory into one archive with the name `<name>-<version>.tgz`. The archive includes the subcharts in `charts/`.
+
+```bash
+helm package web
+```
+
+`--version` and `--app-version` set the versions without a change to `Chart.yaml`.
+
+Most container registries also store charts. Log in, then push the archive:
+
+```bash
+echo "$REGISTRY_TOKEN" | helm registry login registry.example.com -u "$REGISTRY_USER" --password-stdin
+helm push web-0.1.0.tgz oci://registry.example.com/charts
+helm pull oci://registry.example.com/charts/web --version 0.1.0
+helm install web oci://registry.example.com/charts/web --version 0.1.0 -n demo --create-namespace
+```
+
+- `helm registry login` takes a host (and port), not a URL with `oci://` or a path. `--password-stdin` keeps the token out of the shell history.
+- The target of `helm push` has no chart name and no tag. Helm takes both from the chart, so this push creates `registry.example.com/charts/web:0.1.0`.
+- `pull`, `show`, `template`, `install`, and `upgrade` use the full path with the chart name, and `--version` selects the tag. For a fixed artifact, use a digest: `oci://registry.example.com/charts/web@sha256:...`.
+- A chart in a registry can be a dependency: set `repository: "oci://registry.example.com/charts"`.
+
+### Signing and provenance
+
+`helm package --sign --key 'Jane Doe' --keyring ~/.gnupg/secring.gpg web` also creates `web-0.1.0.tgz.prov`. This provenance file holds a copy of `Chart.yaml`, the SHA-256 digest of the archive, and a PGP signature. `helm push` uploads it with the chart. A user checks it with `helm verify web-0.1.0.tgz`, or with `--verify` on `helm pull` and `helm install`.
+
+## CRDs in charts
+
+Put CustomResourceDefinition files in the `crds/` directory of the chart. Helm treats this directory in a special way:
+
+- The files are plain YAML, not templates.
+- `helm install` creates the CRDs before it renders the templates. It skips a CRD that already exists, and `--skip-crds` skips all of them.
+- Helm never upgrades and never deletes a CRD, because the deletion of a CRD deletes every object of that kind in the cluster.
+
+To change a CRD, apply the new file yourself with `kubectl apply`, or keep the CRDs in a separate chart that you install first. See [Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
+
+## The lookup and tpl functions
+
+`tpl` renders a string as a template. Use it when a value contains template code, for example `greeting: "Hello from {{ .Release.Name }}"` in `values.yaml`. `lookup` reads a live object from the cluster while Helm renders the chart. Its arguments are apiVersion, kind, namespace, and name.
+
+```yaml title="web/templates/info-configmap.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "web.fullname" . }}-info
+data:
+  greeting: {{ tpl .Values.greeting . | quote }}
+  {{- $ns := lookup "v1" "Namespace" "" .Release.Namespace }}
+  namespaceUid: {{ if $ns }}{{ $ns.metadata.uid | quote }}{{ else }}"unknown"{{ end }}
+```
+
+`helm template` and `--dry-run=client` do not contact the cluster, so `lookup` returns an empty value. Always handle that case, or test with `--dry-run=server`.
+
+## Upgrade pitfalls
+
+**Server-side apply conflicts.** Helm 3 updated objects with a three-way merge on the client: it compared the old manifest, the new manifest, and the live object, then sent a patch. Helm 4 installs new releases with server-side apply: the API server merges the manifest and records which fields Helm owns. `helm upgrade` and `helm rollback` use `--server-side=auto`, which keeps the method of the previous revision. A release from Helm 3 stays on the client-side method until you pass `--server-side=true`.
+
+With server-side apply, an upgrade fails with a conflict when the chart sets a field that another manager owns with a different value. Examples are `replicas` under a HorizontalPodAutoscaler, or a field that someone changed with `kubectl edit`. Remove the field from the chart, or take it back with `--force-conflicts`.
+
+**Immutable fields.** Some fields cannot change after creation, such as `spec.selector` of a Deployment or the Pod template of a Job. The API server rejects the change and the upgrade fails. Delete the object and upgrade again, or give the object a new name.
+
+**Config changes that do not restart Pods.** A changed ConfigMap does not change the Pod template, so no rollout starts. If the chart has `templates/configmap.yaml`, add its checksum to the annotations of the Pod template in the Deployment:
+
+```yaml
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+```
+
+**Failed upgrades.** A failed upgrade leaves a revision with the status `failed`. With `--rollback-on-failure` (`--atomic` in Helm 3) Helm rolls back to the previous revision.
+
+## Plugins and GitOps
+
+Plugins add commands and features to Helm. Helm 4 has three plugin types: CLI, getter (new download protocols), and post-renderer. `helm plugin install` verifies the plugin signature by default, and it refuses a plugin from a Git URL unless you pass `--verify=false`. Follow the install steps of the plugin, for example those of [helm-diff](https://github.com/databus23/helm-diff), which shows what an upgrade would change:
+
+```bash
+helm plugin list
+helm diff upgrade web ./web -n demo --set api.replicaCount=3
+```
+
+GitOps tools keep a cluster in sync with a Git repository, and they can deploy charts. Argo CD renders the chart and applies the manifests itself, so `helm list` shows no release. Flux runs real Helm releases from a `HelmRelease` object. In both cases you change the chart version or the values in Git, and the tool runs the upgrade.
+
+## Practice
+
+<Lab title="Add a dependency and a hook, then publish the chart">
+
+You need a cluster, Helm 4, and Docker for a local registry. Work in an empty directory.
+
+1. Create the charts `web` and `api` with `helm create`. Make `api` a dependency of `web` that is on only when `api.enabled` is true. The parent chart sets 2 replicas for `api`.
+2. Install the release `web` in the namespace `demo` and run the chart tests.
+3. Add a `pre-upgrade` hook Job to `web` that prints a message.
+4. Start a registry on `localhost:5000`. Package `web` as version `0.2.0` and push it to `oci://localhost:5000/charts`.
+5. Upgrade the release from the registry and show that the hook ran.
+
+<Solution>
+
+Create the charts, then edit `web/Chart.yaml` and `web/values.yaml` as shown in the section about dependencies. `--wait` makes Helm wait until the Pods are ready, so the tests do not start too early:
+
+```bash
+mkdir helm-lab && cd helm-lab
+helm create web
+helm create api
+# edit web/Chart.yaml and web/values.yaml
+helm dependency update web
+helm install web ./web -n demo --create-namespace --wait
+kubectl get deployments -n demo
+helm test web -n demo
+```
+
+```text
+NAME      READY   UP-TO-DATE   AVAILABLE   AGE
+web       1/1     1            1           40s
+web-api   2/2     2            2           40s
+```
+
+Save the Job from the section about hooks as `web/templates/pre-upgrade-job.yaml`. Start the registry, package, and push. The local registry has no TLS, so Helm needs `--plain-http`:
+
+```bash
+docker run -d -p 5000:5000 --name registry registry:3
+helm package web --version 0.2.0
+helm push web-0.2.0.tgz oci://localhost:5000/charts --plain-http
+```
+
+```text
+Pushed: localhost:5000/charts/web:0.2.0
+Digest: sha256:...
+```
+
+Upgrade from the registry and check the hook:
+
+```bash
+helm upgrade web oci://localhost:5000/charts/web --version 0.2.0 -n demo --plain-http
+helm history web -n demo
+kubectl logs job/web-pre-upgrade -n demo
+```
+
+```text
+Preparing upgrade to revision 2
+```
+
+The Job is still there because its delete policy is `before-hook-creation`. It also stays after `helm uninstall`:
+
+```bash
+helm uninstall web -n demo
+kubectl get jobs -n demo
+kubectl delete namespace demo
+docker container stop registry && docker container rm -v registry
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Subcharts are declared in `Chart.yaml`, downloaded with `helm dependency update`, and configured from the parent values under the subchart name. `global` values reach every chart.
+- Hooks run at fixed points of install, upgrade, rollback, and uninstall. Weight sets the order, the delete policy sets the cleanup, and `helm uninstall` leaves hook objects in place.
+- `helm package` and `helm push` publish a chart to an OCI registry. Every command that reads a chart accepts an `oci://` path.
+- Helm installs CRDs from `crds/` once and never upgrades or deletes them.
+- Helm 4 uses server-side apply for new releases. Field conflicts and immutable fields are the usual reasons for a failed upgrade.
