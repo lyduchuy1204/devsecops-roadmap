@@ -509,6 +509,65 @@ kubectl delete namespace debug-lab
 
 </Lab>
 
+<Lab title="Look into a container without a shell and into a node">
+
+The image of CoreDNS contains only the program itself. Use one CoreDNS Pod of your practice cluster:
+
+1. Show that `kubectl exec` cannot start a shell in the container `coredns`.
+2. Find out on which TCP ports CoreDNS listens. Write the list to `/tmp/coredns-ports.txt`.
+3. Read the line `staticPodPath` from the file `/var/lib/kubelet/config.yaml` of a worker node. Do not log in to the node. Write the line to `/tmp/static-pod-path.txt`.
+4. Remove the debug containers and Pods that you created.
+
+<Solution>
+
+Take the name of a CoreDNS Pod and try a shell:
+
+```bash
+POD=$(kubectl get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n kube-system $POD -- sh
+```
+
+The error ends with `exec: "sh": executable file not found in $PATH`. So bring your own tools. Without `-it`, `kubectl debug` does not wait, and the output is in the log of the debug container. `-c ports` gives this container a name:
+
+```bash
+kubectl debug -n kube-system $POD --image=busybox:1.36 --target=coredns -c ports -- netstat -tln
+kubectl logs -n kube-system $POD -c ports > /tmp/coredns-ports.txt
+cat /tmp/coredns-ports.txt
+```
+
+```text
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 :::8080                 :::*                    LISTEN
+tcp        0      0 :::8181                 :::*                    LISTEN
+tcp        0      0 :::9153                 :::*                    LISTEN
+tcp        0      0 :::53                   :::*                    LISTEN
+```
+
+If `kubectl logs` reports `ContainerCreating`, wait a few seconds and run it again. CoreDNS answers DNS on port 53. The other ports serve metrics (9153) and the probes (8080 and 8181).
+
+On a node, `kubectl debug` creates a Pod and mounts the file system of the node at `/host`. The second command shows the name of this Pod. Replace `kind-worker` when your node has another name, and read the log when the Pod is `Completed`:
+
+```bash
+kubectl debug node/kind-worker --image=busybox:1.36 -- grep staticPodPath /host/var/lib/kubelet/config.yaml
+kubectl get pods
+kubectl logs <node-debugger-pod> > /tmp/static-pod-path.txt
+cat /tmp/static-pod-path.txt
+```
+
+The file contains `staticPodPath: /etc/kubernetes/manifests`.
+
+An ephemeral container stays until its Pod is deleted. Delete both Pods. The Deployment of CoreDNS creates a new Pod:
+
+```bash
+kubectl delete pod <node-debugger-pod>
+kubectl delete pod -n kube-system $POD
+```
+
+</Solution>
+
+</Lab>
+
 ## Summary
 
 - Use the same order every time: `kubectl get`, `kubectl describe` for the events, `kubectl logs` (with `--previous` after a restart), then `kubectl exec` or `kubectl debug`.
