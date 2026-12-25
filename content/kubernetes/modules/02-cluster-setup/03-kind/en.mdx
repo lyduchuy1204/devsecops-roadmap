@@ -5,17 +5,19 @@ description: Run Kubernetes clusters in Docker with kind. Create multi-node and 
 
 kind means "Kubernetes in Docker". It runs each node of a cluster as a container. A cluster with three nodes starts in a minute or two, and you delete it with one command. The Kubernetes project uses kind to test Kubernetes itself, and it is a good tool for daily practice.
 
+Your practice cluster from the lesson [What is Kubernetes](/learn/kubernetes/core-concepts/what-is-kubernetes) is a kind cluster with the name `kind`. The examples in this lesson create clusters with other names, so your practice cluster does not change.
+
 ## How kind works
 
 Each node is a container that kind starts from a **node image** (`kindest/node`). The node image contains a container runtime (containerd), the kubelet, and kubeadm. kind runs `kubeadm init` in the first control plane node and `kubeadm join` in every other node. Inside the node containers, the control plane runs as static Pods, the same as on a cluster that you build with kubeadm.
 
 <Diagram name="kind-nodes" />
 
-kind installs two things after kubeadm finishes: a simple network plugin (kindnetd) and a StorageClass for PersistentVolumeClaims. kind finds Docker, Podman, or nerdctl on your machine by itself. To force one, set `KIND_EXPERIMENTAL_PROVIDER` to `docker`, `podman`, or `nerdctl`.
+kind installs two things after kubeadm finishes: a simple network plugin (kindnet) and a StorageClass, so that Pods can ask for storage. kind finds Docker, Podman, or nerdctl on your machine by itself. To force one, set `KIND_EXPERIMENTAL_PROVIDER` to `docker`, `podman`, or `nerdctl`.
 
 ## Install kind
 
-kind needs Docker, Podman, or nerdctl. It does not need `kubectl`, but you need `kubectl` to use the cluster. See [Setup options](/learn/kubernetes/cluster-setup/setup-options).
+kind needs Docker, Podman, or nerdctl. It does not need `kubectl`, but you need `kubectl` to use the cluster. See [Setup options](/learn/kubernetes/cluster-setup/setup-options). In a WSL terminal on Windows, use the Linux tab.
 
 <Tabs labels={["Linux", "macOS", "Windows"]}>
 <Tab>
@@ -73,16 +75,16 @@ kind version
 ## Create and delete a cluster
 
 ```bash
-kind create cluster
+kind create cluster --name dev
 ```
 
-This command creates a cluster named `kind` with one node. The node is the control plane, and it also runs your Pods. kind adds a context named `kind-kind` to your kubeconfig file and makes it the current context.
+This command creates a cluster named `dev` with one node. The node is the control plane, and it also runs your Pods. kind adds a context named `kind-dev` to your kubeconfig file and makes it the current context. Without `--name`, the name of the cluster is `kind`.
 
 The most useful flags:
 
 | Flag | What it does |
 | --- | --- |
-| `--name lab` | Sets the cluster name. The context is then `kind-lab`. |
+| `--name dev` | Sets the cluster name. The context is then `kind-dev`. |
 | `--config kind.yaml` | Reads nodes and other settings from a config file |
 | `--image kindest/node:...` | Uses another node image, which sets the Kubernetes version |
 | `--wait 2m` | Waits until the control plane is ready. The value needs a time unit. |
@@ -91,11 +93,21 @@ List clusters and nodes, then delete:
 
 ```bash
 kind get clusters
-kind get nodes
-kind delete cluster
+kind get nodes --name dev
+kind delete cluster --name dev
+kubectl config use-context kind-kind
 ```
 
-Without `--name`, these commands use the cluster named `kind`. Add `--name lab` for a cluster named `lab`. Deleting a cluster that does not exist does not return an error.
+After the delete, kubectl has no current context. The last command goes back to your practice cluster.
+
+Do not forget `--name`. Without it, kind uses the cluster named `kind`, so `kind delete cluster` deletes your practice cluster. Deleting a cluster that does not exist does not return an error.
+
+The nodes are containers, so you can also stop a cluster and keep it. This frees CPU and memory, for example while you create the other clusters of this lesson. After the start, the cluster needs up to a minute:
+
+```bash
+docker stop kind-control-plane kind-worker kind-worker2
+docker start kind-control-plane kind-worker kind-worker2
+```
 
 ## Multi-node clusters with a config file
 
@@ -117,7 +129,7 @@ nodes:
 kind create cluster --config kind-3nodes.yaml
 ```
 
-The file sets the name `lab`, so the nodes are the containers `lab-control-plane`, `lab-worker`, and `lab-worker2`. The `labels` field adds node labels, which you can use with `nodeSelector`. A flag on the command line wins over the same setting in the file, so `--name test` would replace `lab`.
+The file sets the name `lab`, so the nodes are the containers `lab-control-plane`, `lab-worker`, and `lab-worker2`. The `labels` field adds labels to a node. A Pod can ask for a node with this label in its field `nodeSelector`. A flag on the command line wins over the same setting in the file, so `--name test` would replace `lab`.
 
 The worker containers share the CPU and memory of your machine. Extra workers do not add real capacity. They are useful to see scheduling, DaemonSets, drains, and rolling updates across nodes.
 
@@ -128,6 +140,7 @@ Add more control plane nodes to test a control plane with several API servers:
 ```yaml title="kind-ha.yaml"
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+name: ha
 nodes:
 - role: control-plane
 - role: control-plane
@@ -145,6 +158,7 @@ Each kind release has a default node image. For kind v0.33 it is Kubernetes v1.3
 ```yaml title="kind-version.yaml"
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+name: version
 nodes:
 - role: control-plane
   image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
@@ -167,6 +181,7 @@ This config sends port 8080 of your machine to port 30080 of the control plane n
 ```yaml title="kind-ports.yaml"
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+name: ports
 nodes:
 - role: control-plane
   extraPortMappings:
@@ -177,7 +192,7 @@ nodes:
 - role: worker
 ```
 
-For a NodePort Service, `containerPort` must be the same number as the `nodePort` of the Service:
+A **NodePort** Service opens one port on every node. In its manifest, `port` is the port of the Service, `targetPort` is the port of the container, and `nodePort` is the port on the nodes. The `containerPort` in the kind config must be the same number as `nodePort`:
 
 ```yaml title="web-nodeport.yaml"
 apiVersion: v1
@@ -208,13 +223,15 @@ The request reaches the Pods with the label `app: web`, wherever they run.
 
 ### LoadBalancer Services and Ingress
 
-For Services of type LoadBalancer, the kind project offers **Cloud Provider KIND**. It is a separate program that you install on your machine (`go install sigs.k8s.io/cloud-provider-kind@latest` or a release binary) and keep running in a terminal. It watches your kind clusters and gives each LoadBalancer Service an external IP. Since its v0.9.0 it also implements Ingress and Gateway API, so a kind cluster does not need a third-party Ingress controller. You can still install another controller with its own documentation. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api).
+A Service of the type LoadBalancer needs a load balancer outside the cluster, which gives it an external IP address. For this, the kind project offers **Cloud Provider KIND**. It is a separate program that you install on your machine (`go install sigs.k8s.io/cloud-provider-kind@latest` or a release binary) and keep running in a terminal. It watches your kind clusters and gives each LoadBalancer Service an external IP. Since its v0.9.0 it also implements Ingress and Gateway API, two ways to send HTTP requests from outside to Services. So a kind cluster does not need a third-party Ingress controller, but you can still install one with its own documentation. See [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api).
 
 The control plane node has the label `node.kubernetes.io/exclude-from-external-load-balancers`. If your Pods run on that node, as in a single-node cluster, remove the label so that load balancers can reach them:
 
 ```bash
-kubectl label node kind-control-plane node.kubernetes.io/exclude-from-external-load-balancers-
+kubectl label node ports-control-plane node.kubernetes.io/exclude-from-external-load-balancers-
 ```
+
+You do not need this cluster any more. Delete it with `kind delete cluster --name ports` to free its memory.
 
 ## Load local images
 
@@ -247,7 +264,7 @@ kind get kubeconfig --name lab
 kind export kubeconfig --name lab
 ```
 
-`kind get kubeconfig` prints the kubeconfig of the cluster. `kind export kubeconfig` writes it again into your kubeconfig file, for example after you deleted the entry by mistake. The API server listens on `127.0.0.1` and a random port by default, and the kind documentation recommends that you keep it on the loopback address. See [kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+`kind get kubeconfig` prints the kubeconfig of the cluster. It contains a private key, so do not share the output. `kind export kubeconfig` writes it again into your kubeconfig file, for example after you deleted the entry by mistake. The API server listens on `127.0.0.1` and a random port by default, and the kind documentation recommends that you keep it on the loopback address. See [kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
 
 <Callout type="tip" title="Limits of kind">
 kind is made for tests and learning, not for production. All nodes share the kernel, CPU, and memory of one machine. You cannot practice kubeadm upgrades or package installation on it, because the node image fixes the versions. The default network plugin can be replaced: set `networking.disableDefaultCNI: true` in the config and install another plugin, for example Calico.
@@ -308,12 +325,13 @@ kind get nodes --name cka-lab
 docker ps --filter name=cka-lab
 ```
 
-Delete the cluster. The last two commands delete the clusters `lab` and `kind` of the examples in this lesson. After that, kubectl has no current context until you create the next cluster:
+Delete the cluster, and also the clusters `lab` and `ports` of the examples in this lesson. Then go back to your practice cluster:
 
 ```bash
 kind delete cluster --name cka-lab
 kind delete cluster --name lab
-kind delete cluster
+kind delete cluster --name ports
+kubectl config use-context kind-kind
 ```
 
 </Solution>
