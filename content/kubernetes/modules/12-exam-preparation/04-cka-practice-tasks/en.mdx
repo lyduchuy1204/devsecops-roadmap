@@ -36,8 +36,71 @@ flowchart LR
 
 You can build this cluster with the lessons [kubeadm: prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) and [kubeadm: create the cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). The tasks use the namespaces `ops`, `shop`, `ml`, `payments`, and `infra`. Create a namespace when a task needs it and it does not exist yet.
 
+### Starting state
+
+The tasks expect some workloads that already run. Create them once from the base host. The small HTTP servers listen on port 8080 and answer with their own name:
+
+```bash
+# The tasks write files to /opt. Change the owner only on a lab machine
+sudo mkdir -p /opt
+sudo chown "$USER" /opt
+
+kubectl create namespace shop
+kubectl create namespace payments
+kubectl -n shop create deployment web --image=nginx:1.27 --replicas=3
+kubectl -n shop run client --image=busybox:1.36 -- sleep 86400
+
+# Deployments and Services: api, api-v1, api-v2, and ledger
+for app in shop/api shop/api-v1 shop/api-v2 payments/ledger; do
+  ns=${app%/*}
+  name=${app#*/}
+  kubectl -n "$ns" create deployment "$name" --image=busybox:1.36 --port=8080 -- \
+    sh -c "mkdir -p /www && echo $name | tee /www/index.html > /www/api && httpd -f -p 8080 -h /www"
+  kubectl -n "$ns" expose deployment "$name" --port=8080
+done
+```
+
+```yaml title="batch-pods.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: import-orders
+  namespace: shop
+  labels:
+    tier: batch
+spec:
+  containers:
+  - name: worker
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO start; echo ERROR order 17 has no price; while true; do :; done"]
+    resources:
+      limits:
+        cpu: 200m
+        memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: export-orders
+  namespace: shop
+  labels:
+    tier: batch
+spec:
+  containers:
+  - name: worker
+    image: busybox:1.36
+    command: ["sh", "-c", "echo INFO start; sleep 86400"]
+```
+
+```bash
+kubectl apply -f batch-pods.yaml
+ssh -t worker1 sudo mkdir -p /srv/data
+```
+
+Task 7 has its own setup block. The setup of Task 3 is at the end of its solution, because it shows a part of the answer.
+
 <Callout type="exam">
-Every exam task starts with a host name. Run the `ssh` command from the task, check `kubectl config current-context` when the task gives a context, and `exit` back to the base host before the next task. Nested SSH is not supported, so you cannot jump from `cp1` to `worker1`.
+Every exam task starts with a host name. Run the `ssh` command from the task, check `kubectl config current-context` when the task gives a context, and `exit` back to the base host before the next task. Nested SSH is not supported, so you cannot jump from `cp1` to `worker1`. The base host of the real exam has no `kubectl`. There you also use `ssh` for the tasks that this lab solves from the base host.
 </Callout>
 
 ## Cluster Architecture, Installation and Configuration
@@ -114,6 +177,7 @@ Connect and become root, so that you do not need `sudo` for every command and fi
 ```bash
 ssh cp1
 sudo -i
+export KUBECONFIG=/etc/kubernetes/admin.conf
 ```
 
 Point the package repository at v1.38 and find the newest patch version:
@@ -148,7 +212,7 @@ systemctl restart kubelet
 kubectl uncordon cp1
 ```
 
-The root shell on a kubeadm control plane node may not have a kubeconfig. If `kubectl` fails, run `export KUBECONFIG=/etc/kubernetes/admin.conf` first.
+The root shell on a kubeadm control plane node often has no kubeconfig. That is why the first block sets `KUBECONFIG`. Without it, `kubectl` fails with a refused connection to `localhost:8080`.
 
 Create a new bootstrap token and save the join command:
 
@@ -174,7 +238,7 @@ kubectl get nodes
 Host: `cp1`. etcd runs as a static Pod that kubeadm created.
 
 - Save a snapshot of etcd to `/opt/backup/etcd-now.db`.
-- A snapshot from last week is at `/opt/backup/etcd-golden.db`. Restore it into the new data directory `/var/lib/etcd-restore` and make etcd use that directory.
+- An older snapshot is at `/opt/backup/etcd-golden.db`. Restore it into the new data directory `/var/lib/etcd-restore` and make etcd use that directory.
 
 Acceptance criteria: the API server works after the restore, and the Deployment `golden-check` in the namespace `default`, which exists only in the old snapshot, is back.
 
@@ -185,6 +249,7 @@ Read the endpoint and certificate paths from the etcd manifest instead of guessi
 ```bash
 ssh cp1
 sudo -i
+export KUBECONFIG=/etc/kubernetes/admin.conf
 grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file)=' /etc/kubernetes/manifests/etcd.yaml
 ```
 
@@ -200,11 +265,12 @@ etcdctl --endpoints=https://127.0.0.1:2379 \
 etcdutl --write-out=table snapshot status /opt/backup/etcd-now.db
 ```
 
-Stop the API server before you restore, as the Kubernetes documentation advises. Moving its manifest out of the static Pod directory stops it:
+Stop the API server before you restore, as the Kubernetes documentation advises. Stop the controller manager and the scheduler too, so that they start again without stale data. A static Pod stops when its manifest leaves the static Pod directory. Repeat the `crictl` command until it lists no container, then restore:
 
 ```bash
-mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
-etcdutl --data-dir /var/lib/etcd-restore snapshot restore /opt/backup/etcd-golden.db
+mv /etc/kubernetes/manifests/kube-{apiserver,controller-manager,scheduler}.yaml /root/
+crictl ps --name kube-apiserver
+etcdutl snapshot restore /opt/backup/etcd-golden.db --data-dir /var/lib/etcd-restore
 ```
 
 Edit `/etc/kubernetes/manifests/etcd.yaml`. Change only the `hostPath` of the volume named `etcd-data`. The path inside the container stays `/var/lib/etcd`:
@@ -217,22 +283,36 @@ Edit `/etc/kubernetes/manifests/etcd.yaml`. Change only the `hostPath` of the vo
     name: etcd-data
 ```
 
-The kubelet recreates the etcd Pod. When etcd runs, bring the API server back and restart the kubelet so that the other components drop stale data:
+The kubelet recreates the etcd Pod. When `crictl` shows a new etcd container, bring the other components back and restart the kubelet, so that it drops its stale data too:
 
 ```bash
 crictl ps --name etcd
-mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+mv /root/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests/
 systemctl restart kubelet
 ```
 
-Verify:
+The API server needs a minute or two to answer. Then verify:
 
 ```bash
 kubectl get pods -n kube-system
 kubectl get deployment golden-check -n default
 ```
 
-On a kubeadm cluster, also set `etcd.local.dataDir` to `/var/lib/etcd-restore` in the `kubeadm-config` ConfigMap, so that a later `kubeadm upgrade` keeps the new path. In etcd 3.6, `etcdctl` takes snapshots and `etcdutl` restores them and shows their status. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+On a kubeadm cluster, also set `etcd.local.dataDir` to `/var/lib/etcd-restore` in the `kubeadm-config` ConfigMap, so that a later `kubeadm upgrade` keeps the new path. Since etcd 3.6, only `etcdutl` restores snapshots and shows their status. `etcdctl` takes them. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+Setup for practice. Run this as root on `cp1` right before you start the task. It needs `etcdctl` and `etcdutl` on the node, and kubeadm does not install them. [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) shows how to download them:
+
+```bash
+export KUBECONFIG=/etc/kubernetes/admin.conf
+kubectl -n default create deployment golden-check --image=nginx:1.28
+mkdir -p /opt/backup
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /opt/backup/etcd-golden.db
+kubectl -n default delete deployment golden-check
+```
 
 </Solution>
 
@@ -265,7 +345,7 @@ kubectl -n shop rollout status deployment/web --timeout=60s
 kubectl -n shop rollout history deployment/web
 ```
 
-Find the revision with `nginx:1.28` and roll back to it. In a fresh lab it is revision 2:
+Find the revision with `nginx:1.28` and roll back to it. In a fresh lab it is revision 2. Do not trust the change cause alone: the annotation stays on the Deployment, so the bad revision 3 shows the same text. Look at the image:
 
 ```bash
 kubectl -n shop rollout history deployment/web --revision=2
@@ -287,7 +367,7 @@ kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[
 kubectl -n shop get hpa web
 ```
 
-The image must be `nginx:1.28`. The `TARGETS` column of the HPA shows `<unknown>` until metrics-server runs. Task 12 installs it. If the task asks for a manifest, write an `autoscaling/v2` HorizontalPodAutoscaler. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
+The image must be `nginx:1.28`. The `TARGETS` column of the HPA shows `cpu: <unknown>/60%` until metrics-server runs. Task 12 installs it. If the task asks for a manifest, write an `autoscaling/v2` HorizontalPodAutoscaler. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
 
 </Solution>
 
@@ -301,13 +381,13 @@ Part A. `worker2` is reserved for the machine learning team.
 
 - Label `worker2` with `accelerator=gpu` and taint it with `dedicated=gpu:NoSchedule`.
 - Create the Deployment `trainer` in the namespace `ml` with 2 replicas of `busybox:1.36` that run `sleep 3600`.
-- Both replicas must run on `worker2`, and only Pods that tolerate the taint may run there.
+- Both replicas must run on `worker2`, and the scheduler must not place new Pods without a matching toleration there.
 
 Part B. Create a static Pod named `node-probe` on `worker1`. It runs `busybox:1.36` with the command `sleep 3600` in the namespace `default`.
 
 <Solution>
 
-Part A. A taint keeps other Pods away, and a required node affinity rule pulls `trainer` to the node. You need both:
+Part A. A `NoSchedule` taint keeps new Pods away and does not evict Pods that already run on the node. The toleration only allows `trainer` on the node, and a required node affinity rule pulls `trainer` to the node. You need both:
 
 ```bash
 kubectl label node worker2 accelerator=gpu
@@ -455,9 +535,11 @@ kubectl -n shop run t-api --rm -it --restart=Never --image=busybox:1.36 --labels
   -- wget -qO- -T 2 http://ledger.payments:8080
 kubectl -n shop run t-web --rm -it --restart=Never --image=busybox:1.36 --labels=app=web \
   -- wget -qO- -T 2 http://ledger.payments:8080
+kubectl -n default run t-other --rm -it --restart=Never --image=busybox:1.36 --labels=app=api \
+  -- wget -qO- -T 2 http://ledger.payments:8080
 ```
 
-The first test prints the response of the ledger. The second test ends with a timeout. See [Network policies](/learn/kubernetes/services-networking/network-policies).
+The first test prints the response of the ledger. The second and the third test end with a timeout. See [Network policies](/learn/kubernetes/services-networking/network-policies).
 
 </Solution>
 
@@ -466,6 +548,30 @@ The first test prints the response of the ledger. The second test ends with a ti
 <Lab title="Task 7: Route traffic with Gateway API and inspect the CRDs">
 
 Host: base host. The Gateway API CRDs from the standard channel and a Gateway controller are installed. The Gateway `main-gw` in the namespace `infra` has a listener named `http` on port 80 that accepts routes from all namespaces. The Services `api-v1` and `api-v2` in the namespace `shop` listen on port 8080.
+
+Setup. Install the CRDs, a Gateway controller, and its GatewayClass as in [Gateway API](/learn/kubernetes/services-networking/gateway-api). Then create the Gateway. Replace `eg` with your GatewayClass:
+
+```yaml title="main-gw.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: main-gw
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: All
+```
+
+```bash
+kubectl create namespace infra
+kubectl apply -f main-gw.yaml
+```
 
 - Write the names of all CRDs in the API group `gateway.networking.k8s.io` to `/opt/gw-crds.txt`, one per line.
 - Write the controller name of the GatewayClass that `main-gw` uses to `/opt/gw-controller.txt`.
@@ -524,6 +630,8 @@ kubectl -n shop get httproute api-route -o jsonpath='{range .status.parents[*].c
 GW=$(kubectl -n infra get gateway main-gw -o jsonpath='{.status.addresses[0].value}')
 for i in 1 2 3 4 5; do curl -s -H "Host: shop.example.com" "http://$GW/api"; echo; done
 ```
+
+If the Gateway has no address because the lab has no load balancer, use `kubectl port-forward` to the Service that the controller created for the Gateway, and send the requests to that local port.
 
 See [Gateway API](/learn/kubernetes/services-networking/gateway-api) and [Custom resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
 
@@ -628,16 +736,17 @@ Host: `worker2`. `kubectl get nodes` shows `worker2` as `NotReady`. Find the cau
 
 <Solution>
 
-A node becomes `NotReady` when its kubelet stops posting status. Start on the node:
+A node shows `NotReady` when its kubelet stops posting status, or when the kubelet reports a problem with the container runtime or the Pod network. Start on the node:
 
 ```bash
 ssh worker2
 sudo -i
 systemctl status kubelet
+systemctl start kubelet
 journalctl -u kubelet -n 50 --no-pager
 ```
 
-In this scenario the kubelet is stopped and disabled. When you start it, it fails at once, and the journal says that it cannot load its config file at `/var/lib/kubelet/config.yml`. The real file is `/var/lib/kubelet/config.yaml`. Find where the wrong path comes from:
+In this scenario `systemctl status` shows that the kubelet is stopped and disabled. After the start it fails at once, and the journal says that it cannot load its config file at `/var/lib/kubelet/config.yml`. The real file is `/var/lib/kubelet/config.yaml`. Find where the wrong path comes from:
 
 ```bash
 systemctl cat kubelet
@@ -726,7 +835,7 @@ sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1
 </Lab>
 
 <Callout type="warning" title="Backups of static Pod manifests">
-The kubelet runs every manifest file in `/etc/kubernetes/manifests`. A copy such as `kube-apiserver.yaml.bak` in that directory can start a second API server Pod or block the real one. Keep backups in another directory, for example `/root`.
+The kubelet runs every manifest file in `/etc/kubernetes/manifests`. A copy such as `kube-apiserver.yaml.bak` in that directory has the same Pod name, so the old copy can run instead of your edit. Keep backups in another directory, for example `/root`.
 </Callout>
 
 <Lab title="Task 11: Fix name resolution and a Service">
@@ -800,7 +909,7 @@ Host: base host.
 
 <Solution>
 
-Pass the argument through the chart value `args`:
+Pass the argument through the chart value `args`. If you installed metrics-server with its manifest in an earlier lesson, delete those objects first, because by default Helm does not take over objects that it did not create:
 
 ```yaml title="metrics-values.yaml"
 args:
@@ -833,7 +942,7 @@ kubectl -n "$NS" logs "$POD" -c worker | grep ERROR > /opt/batch-errors.txt
 wc -l /opt/batch-errors.txt
 ```
 
-If the container restarted and the task asks about the crashed run, add `--previous`. In Helm 4, a release is marked as deployed without waiting for the Pods unless you pass `--wait`. See [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Logs](/learn/kubernetes/troubleshooting/logs), and [Helm: install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
+If the container restarted and the task asks about the crashed run, add `--previous`. Helm marks a release as deployed without waiting for the Pods unless you pass `--wait`. The flag `--kubelet-insecure-tls` turns off a certificate check, so use it only in a lab. See [Monitoring with metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server), [Logs](/learn/kubernetes/troubleshooting/logs), and [Helm: install and manage](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
 
 </Solution>
 
