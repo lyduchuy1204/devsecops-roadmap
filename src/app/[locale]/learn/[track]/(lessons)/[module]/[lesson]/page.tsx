@@ -1,11 +1,10 @@
-import { ArrowLeft, ArrowRight, ChevronRight, Clock, ExternalLink, Menu, Pencil } from "lucide-react"
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Clock, ExternalLink, Pencil } from "lucide-react"
 import type { Metadata } from "next"
 import Link from "next/link"
 import { notFound } from "next/navigation"
 
-import { CourseSidebar } from "@/components/lesson/CourseSidebar"
+import { CompleteLesson } from "@/components/lesson/CompleteLesson"
 import { LessonQuiz } from "@/components/lesson/LessonQuiz"
-import { CompleteButton } from "@/components/lesson/Progress"
 import { Toc } from "@/components/lesson/Toc"
 import { ExamBadge } from "@/components/ui/Badge"
 import { editUrl } from "@/config/site"
@@ -91,24 +90,12 @@ export default async function LessonPage({ params }: Props) {
   const { previous, next } = getNeighbors(track, lesson)
   const courseModule = track.modules.find((item) => item.slug === lesson.moduleSlug)
   const quiz = getLessonQuestions(track, lesson).map((question) => toQuizItem(question, locale))
-  const sidebar = <CourseSidebar track={track} locale={locale} activeLessonId={lesson.id} />
+  const nextLesson = next ? { href: `/${locale}${lessonPath(next)}`, title: next.title[locale] } : null
 
   return (
-    <div className="container-wide lg:grid lg:grid-cols-[16rem_minmax(0,1fr)] lg:gap-8 xl:grid-cols-[16rem_minmax(0,1fr)_13rem] xl:gap-10">
-      <aside className="thin-scrollbar hidden lg:sticky lg:top-16 lg:block lg:h-[calc(100vh-4rem)] lg:overflow-y-auto lg:border-r lg:border-border lg:py-8 lg:pr-4">
-        {sidebar}
-      </aside>
-
-      <div className="min-w-0 py-8">
-        <details className="mb-6 rounded-xl border border-border bg-surface lg:hidden">
-          <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm font-bold [&::-webkit-details-marker]:hidden">
-            <Menu className="size-4" />
-            {dict.lesson.courseMenu}
-          </summary>
-          <div className="border-t border-border p-3">{sidebar}</div>
-        </details>
-
-        <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1 text-sm text-muted">
+    <div className="min-w-0 xl:grid xl:grid-cols-[minmax(0,1fr)_13rem] xl:gap-10">
+      <div className="min-w-0 pt-6 pb-8 lg:pt-8">
+        <nav aria-label={dict.lesson.breadcrumb} className="flex flex-wrap items-center gap-1 text-sm text-muted">
           <Link href={`/${locale}/learn/${track.id}`} className="font-medium hover:text-fg hover:underline">
             {track.title[locale]}
           </Link>
@@ -121,7 +108,7 @@ export default async function LessonPage({ params }: Props) {
           </Link>
         </nav>
 
-        <article>
+        <article id="lesson" tabIndex={-1} className="outline-none">
           <header className="mt-3 border-b border-border pb-6">
             <h1 className="text-3xl leading-tight font-extrabold tracking-tight wrap-anywhere text-balance sm:text-4xl">
               {lesson.title[locale]}
@@ -133,12 +120,24 @@ export default async function LessonPage({ params }: Props) {
                 {format(dict.course.minutes, { minutes: lesson.minutes })}
               </span>
               {lesson.exams.map((exam) => (
-                <Link key={exam} href={`/${locale}/exams/${exam}`}>
+                <Link key={exam} href={`/${locale}/exams/${exam}`} className="rounded-md">
                   <ExamBadge exam={exam} />
                 </Link>
               ))}
             </div>
           </header>
+
+          {toc.length > 0 ? (
+            <details className="group mt-6 rounded-xl border border-border bg-surface xl:hidden">
+              <summary className="flex h-12 cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 text-sm font-bold [&::-webkit-details-marker]:hidden">
+                {dict.lesson.onThisPage}
+                <ChevronDown className="size-4 text-muted transition-transform group-open:rotate-180" />
+              </summary>
+              <div className="border-t border-border p-4">
+                <Toc items={toc} title={dict.lesson.onThisPage} showTitle={false} />
+              </div>
+            </details>
+          ) : null}
 
           <div className="prose-lesson mt-8">{content}</div>
         </article>
@@ -171,19 +170,19 @@ export default async function LessonPage({ params }: Props) {
         </section>
 
         <div className="mt-8 flex flex-wrap items-center justify-between gap-4">
-          <CompleteButton lessonId={lesson.id} labels={dict.lesson} />
+          <CompleteLesson lessonId={lesson.id} next={nextLesson} labels={dict.lesson} />
           <a
             href={editUrl(`${lesson.dir}/${locale}.mdx`)}
             target="_blank"
             rel="noopener noreferrer"
-            className="flex items-center gap-1.5 text-sm font-semibold text-muted hover:text-fg hover:underline"
+            className="flex min-h-10 items-center gap-1.5 rounded-lg text-sm font-semibold text-muted hover:text-fg hover:underline"
           >
             <Pencil className="size-3.5" />
             {dict.lesson.edit}
           </a>
         </div>
 
-        <nav aria-label="Lessons" className="mt-8 grid gap-3 sm:grid-cols-2">
+        <nav aria-label={dict.lesson.neighbors} className="mt-8 grid gap-3 sm:grid-cols-2">
           {previous ? (
             <NeighborLink lesson={previous} locale={locale} label={dict.lesson.previous} direction="previous" />
           ) : null}
@@ -192,7 +191,7 @@ export default async function LessonPage({ params }: Props) {
       </div>
 
       <aside className="thin-scrollbar hidden xl:sticky xl:top-16 xl:block xl:h-[calc(100vh-4rem)] xl:overflow-y-auto xl:py-10">
-        <Toc items={toc} title={dict.lesson.onThisPage} />
+        {toc.length > 0 ? <Toc items={toc} title={dict.lesson.onThisPage} /> : null}
       </aside>
     </div>
   )

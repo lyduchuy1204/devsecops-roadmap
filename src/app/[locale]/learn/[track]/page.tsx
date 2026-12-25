@@ -3,8 +3,8 @@ import type { Metadata } from "next"
 import Link from "next/link"
 import { notFound } from "next/navigation"
 
+import { CourseProgress } from "@/components/course/CourseProgress"
 import { ModuleList } from "@/components/course/ModuleList"
-import { CourseProgress } from "@/components/lesson/Progress"
 import { Badge, ExamBadge } from "@/components/ui/Badge"
 import { PageHeader } from "@/components/ui/PageHeader"
 import { getExams, getTrack, getTracks, lessonPath } from "@/lib/content"
@@ -78,16 +78,17 @@ export default async function CoursePage({ params }: Props) {
         </div>
       </PageHeader>
 
-      <div className="container-page grid gap-10 py-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
-        <ModuleList modules={modules} labels={dict.course} />
+      <div className="container-page grid grid-cols-1 gap-x-10 gap-y-8 py-10 lg:grid-cols-[minmax(0,1fr)_20rem] lg:grid-rows-[auto_1fr] lg:gap-y-5">
+        <CourseProgress
+          trackId={track.id}
+          lessons={modules.flatMap((courseModule) => courseModule.lessons)}
+          practiceHref={`/${locale}/practice`}
+          labels={dict.course}
+        />
 
-        <aside className="space-y-5 lg:sticky lg:top-24 lg:self-start">
-          <CourseProgress
-            trackId={track.id}
-            lessons={modules.flatMap((courseModule) => courseModule.lessons)}
-            labels={dict.course}
-          />
+        <ModuleList modules={modules} completedLabel={dict.lesson.completed} labels={dict.course} />
 
+        <aside className="space-y-5 lg:sticky lg:top-24 lg:col-start-2 lg:row-start-2 lg:self-start">
           {exams.length > 0 ? (
             <div className="rounded-2xl border border-border bg-surface p-5">
               <h2 className="text-sm font-bold">{dict.course.examsTitle}</h2>
