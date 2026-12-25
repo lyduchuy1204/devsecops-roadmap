@@ -10,7 +10,7 @@ Gateway API là thế hệ kế tiếp của [Ingress](/learn/kubernetes/service
 Ingress dồn mọi thứ vào một object và đẩy phần lớn tính năng vào annotation, mà annotation lại khác nhau giữa các controller. Gateway API giải quyết vấn đề này bằng bốn ý tưởng thiết kế:
 
 - **Theo vai trò.** Infrastructure provider định nghĩa GatewayClass, cluster operator vận hành Gateway, còn application developer viết Route.
-- **Dùng chung cho mọi implementation.** API giống nhau ở mọi implementation. Một bộ test chung, gọi là conformance test, kiểm tra từng implementation.
+- **Dùng chung cho mọi implementation.** Implementation là phần mềm hiện thực API này, ví dụ Envoy Gateway hoặc Traefik. Dù bạn dùng implementation nào, API vẫn giống nhau. Một bộ test chung, gọi là conformance test, kiểm tra từng implementation.
 - **Có sẵn field cho các tính năng thường dùng.** Header matching, chia traffic theo weight, redirect và rewrite là field trong API chứ không phải annotation.
 - **Mở rộng được.** Implementation có thể gắn resource riêng của mình vào những điểm đã định sẵn, ví dụ một filter tùy biến.
 
@@ -341,7 +341,7 @@ web-gw   eg      203.0.113.20   True         5m
 | --- | --- | --- | --- |
 | GatewayClass | `Accepted` | `Unknown`: chưa có controller nào nhận class. `False`: controller từ chối class | `Pending` khi sai `controllerName` hoặc controller không chạy, `InvalidParameters` |
 | Gateway | `Accepted` | Cấu hình không hợp lệ | `ListenersNotValid`, `InvalidParameters` |
-| Gateway | `Programmed` | Data plane chưa sẵn sàng hoặc chưa có address | `AddressNotAssigned`, `NoResources` |
+| Gateway | `Programmed` | Data plane, tức proxy xử lý traffic, chưa sẵn sàng hoặc Gateway chưa có address | `AddressNotAssigned`, `NoResources` |
 | Listener | `ResolvedRefs` | Không dùng được Secret chứa certificate | `InvalidCertificateRef`, `RefNotPermitted` |
 | HTTPRoute | `Accepted` | Route chưa gắn được vào parent | `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent` |
 | HTTPRoute | `ResolvedRefs` | Không dùng được một backend reference | `BackendNotFound`, `RefNotPermitted`, `InvalidKind` |
@@ -351,6 +351,23 @@ Condition của route nằm trong `status.parents[]`, mỗi Gateway cha có mộ
 <Callout type="exam">
 Kỳ thi CKA cho phép dùng tài liệu Gateway API tại gateway-api.sigs.k8s.io. Hãy nhớ vị trí các ví dụ HTTPRoute để copy rồi chỉnh sửa. Một task điển hình cho sẵn một Gateway: chạy `kubectl get gateway -A` và `kubectl describe gateway`, ghi lại namespace, tên các listener và `allowedRoutes`, rồi viết HTTPRoute và kiểm tra hai condition `Accepted` và `ResolvedRefs` đều là `True`.
 </Callout>
+
+### Gọi Gateway khi không có load balancer
+
+Cluster kind và cluster kubeadm của khóa học không có load balancer. Khi đó `ADDRESS` luôn rỗng, còn `PROGRAMMED` là `False` với reason `AddressNotAssigned`. Đây không phải là lỗi, và các route vẫn hoạt động. Envoy Gateway chạy cho mỗi Gateway một proxy và một Service đứng trước proxy đó. Cả hai nằm trong namespace `envoy-gateway-system` và có label chứa tên của Gateway. Hãy forward một port local tới Service này:
+
+```bash
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Gửi request từ terminal thứ hai, với host name trong header `Host`:
+
+```bash
+curl -H "Host: shop.example.com" http://127.0.0.1:8888/
+```
+
+Với implementation khác, hãy tìm Service của nó bằng `kubectl get services -A`.
 
 ## Chuyển từ Ingress sang Gateway API
 
@@ -481,7 +498,7 @@ NAME     CLASS   ADDRESS   PROGRAMMED   AGE
 web-gw   eg                False        3s
 ```
 
-Ở đây `ADDRESS` rỗng, vì cluster kubeadm hoặc kind không có load balancer. Khi đó `PROGRAMMED` là `False` với reason `AddressNotAssigned`, nhưng route vẫn hoạt động. Envoy Gateway chạy một proxy cho Gateway và một Service đứng trước proxy đó. Hãy chờ proxy chạy rồi forward một port local tới Service này. Chạy các lệnh sau ở terminal thứ hai:
+Ở đây `ADDRESS` rỗng, vì cluster không có load balancer. Hãy chờ proxy chạy rồi forward một port local tới Service của nó. Chạy các lệnh sau ở terminal thứ hai:
 
 ```bash
 kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
@@ -569,6 +586,119 @@ curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.c
 Nếu listener hiển thị `https=0` hoặc request thất bại, hãy chạy `kubectl describe gateway web-gw -n infra`. Khi thiếu Secret, listener có condition `ResolvedRefs=False` với reason `InvalidCertificateRef`.
 
 Dọn dẹp bằng `kubectl delete namespace shop infra`, rồi xóa hai file `tls.key` và `tls.crt`.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Chuyển một Ingress có TLS sang Gateway API">
+
+Ingress `books` publish hai Service qua HTTPS. Hãy tạo trạng thái ban đầu. Cluster không cần có Ingress controller:
+
+```bash
+kubectl create namespace books
+for app in web api; do
+  kubectl create deployment $app -n books \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n books --port=80 --target-port=8080
+done
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout books.key -out books.crt \
+  -subj "/CN=books.example.com" -addext "subjectAltName=DNS:books.example.com"
+kubectl create secret tls books-tls -n books --cert=books.crt --key=books.key
+kubectl create ingress books -n books \
+  --rule="books.example.com/api*=api:80,tls=books-tls" \
+  --rule="books.example.com/*=web:80,tls=books-tls"
+```
+
+Task:
+
+1. Tạo Gateway `books-gw` trong namespace `books`. Gateway có một listener `https` trên port 443, dùng host name và certificate của Ingress.
+2. Tạo HTTPRoute `books` gửi các path giống như trong Ingress tới đúng các Service đó.
+3. Dùng request HTTPS để chứng minh `/` tới một Pod của `web` và `/api/list` tới một Pod của `api`.
+4. Xóa Ingress.
+
+<Solution>
+
+Đọc Ingress trước. Bạn cần host name, Secret, các path kèm `pathType`, và các Service kèm port:
+
+```bash
+kubectl get ingress books -n books -o yaml
+```
+
+Secret chuyển vào listener, host name chuyển vào cả listener lẫn route, còn mỗi path trở thành một rule. Gateway, Secret và route nằm chung một namespace, nên bạn không cần `allowedRoutes` hay ReferenceGrant:
+
+```yaml title="books-gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: books-gw
+  namespace: books
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: books.example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: books-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: books
+  namespace: books
+spec:
+  parentRefs:
+  - name: books-gw
+    sectionName: https
+  hostnames:
+  - books.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: web
+      port: 80
+```
+
+Apply file, kiểm tra các condition, rồi forward một port local tới proxy mới:
+
+```bash
+kubectl apply -f books-gateway.yaml
+kubectl get httproute books -n books -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=books-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=books-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+```
+
+Thử cả hai path ở terminal thứ hai:
+
+```bash
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/api/list
+```
+
+Câu trả lời đầu là tên Pod bắt đầu bằng `web-`, câu thứ hai bắt đầu bằng `api-`. Giờ bạn xóa được Ingress:
+
+```bash
+kubectl delete ingress books -n books
+kubectl get gateway,httproute,ingress -n books
+```
+
+Dọn dẹp bằng `kubectl delete namespace books`, rồi xóa hai file `books.key` và `books.crt`. Envoy Gateway có thể ở lại trong cluster, nó không ảnh hưởng tới các bài sau. Muốn gỡ, hãy chạy `helm uninstall eg -n envoy-gateway-system`.
 
 </Solution>
 

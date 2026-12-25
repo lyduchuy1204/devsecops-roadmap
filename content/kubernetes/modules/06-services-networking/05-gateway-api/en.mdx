@@ -10,7 +10,7 @@ Gateway API is the successor of [Ingress](/learn/kubernetes/services-networking/
 Ingress has one object for everything and puts most features into annotations that differ between controllers. Gateway API fixes this with four design ideas:
 
 - **Role oriented.** An infrastructure provider defines GatewayClasses, a cluster operator runs Gateways, and application developers write Routes.
-- **Portable.** The API is the same for every implementation. A shared set of tests, the conformance tests, checks each implementation.
+- **Portable.** An implementation is the software that makes this API work, for example Envoy Gateway or Traefik. The API is the same for every implementation. A shared set of tests, the conformance tests, checks each implementation.
 - **Expressive.** Header matching, weighted traffic splitting, redirects, and rewrites are fields in the API, not annotations.
 - **Extensible.** Implementations can link their own resources at defined points, for example a custom filter.
 
@@ -341,7 +341,7 @@ web-gw   eg      203.0.113.20   True         5m
 | --- | --- | --- | --- |
 | GatewayClass | `Accepted` | `Unknown`: no controller took the class. `False`: the controller rejected it | `Pending` when `controllerName` is wrong or the controller does not run, `InvalidParameters` |
 | Gateway | `Accepted` | The configuration is not valid | `ListenersNotValid`, `InvalidParameters` |
-| Gateway | `Programmed` | The data plane is not ready or has no address | `AddressNotAssigned`, `NoResources` |
+| Gateway | `Programmed` | The data plane, the proxy that handles the traffic, is not ready, or the Gateway has no address | `AddressNotAssigned`, `NoResources` |
 | Listener | `ResolvedRefs` | A certificate Secret cannot be used | `InvalidCertificateRef`, `RefNotPermitted` |
 | HTTPRoute | `Accepted` | The route is not attached to the parent | `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent` |
 | HTTPRoute | `ResolvedRefs` | A backend reference cannot be used | `BackendNotFound`, `RefNotPermitted`, `InvalidKind` |
@@ -351,6 +351,23 @@ Route conditions are in `status.parents[]`, one entry per parent Gateway. The st
 <Callout type="exam">
 The CKA allows the Gateway API documentation at gateway-api.sigs.k8s.io. Learn where the HTTPRoute examples are, so you can copy one and edit it. A typical task gives you an existing Gateway: run `kubectl get gateway -A` and `kubectl describe gateway`, note the namespace, the listener names, and `allowedRoutes`, then write the HTTPRoute and check that its `Accepted` and `ResolvedRefs` conditions are `True`.
 </Callout>
+
+### Call a Gateway without a load balancer
+
+A kind cluster and the kubeadm cluster of this course have no load balancer. `ADDRESS` then stays empty, and `PROGRAMMED` is `False` with the reason `AddressNotAssigned`. This is not a mistake, and the routes still work. Envoy Gateway runs a proxy for each Gateway and a Service in front of it, both in the namespace `envoy-gateway-system` and with the name of the Gateway in a label. Forward a local port to this Service:
+
+```bash
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Send requests from a second terminal, with the host name in the header `Host`:
+
+```bash
+curl -H "Host: shop.example.com" http://127.0.0.1:8888/
+```
+
+With another implementation, look for its Service with `kubectl get services -A`.
 
 ## Migrate from Ingress
 
@@ -481,7 +498,7 @@ NAME     CLASS   ADDRESS   PROGRAMMED   AGE
 web-gw   eg                False        3s
 ```
 
-Here `ADDRESS` is empty, because a kubeadm or kind cluster has no load balancer. `PROGRAMMED` is then `False` with the reason `AddressNotAssigned`, but the route still works. Envoy Gateway runs a proxy for the Gateway and a Service in front of it. Wait for the proxy, then forward a local port to this Service. Run this in a second terminal:
+Here `ADDRESS` is empty, because the cluster has no load balancer. Wait for the proxy, then forward a local port to its Service. Run this in a second terminal:
 
 ```bash
 kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
@@ -569,6 +586,119 @@ curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.c
 If the listener shows `https=0` or the request fails, run `kubectl describe gateway web-gw -n infra`. With a missing Secret, the listener has the condition `ResolvedRefs=False` with the reason `InvalidCertificateRef`.
 
 Clean up with `kubectl delete namespace shop infra`, and delete the files `tls.key` and `tls.crt`.
+
+</Solution>
+
+</Lab>
+
+<Lab title="Move an Ingress with TLS to the Gateway API">
+
+The Ingress `books` publishes two Services over HTTPS. Create the start state. No Ingress controller has to run:
+
+```bash
+kubectl create namespace books
+for app in web api; do
+  kubectl create deployment $app -n books \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n books --port=80 --target-port=8080
+done
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout books.key -out books.crt \
+  -subj "/CN=books.example.com" -addext "subjectAltName=DNS:books.example.com"
+kubectl create secret tls books-tls -n books --cert=books.crt --key=books.key
+kubectl create ingress books -n books \
+  --rule="books.example.com/api*=api:80,tls=books-tls" \
+  --rule="books.example.com/*=web:80,tls=books-tls"
+```
+
+Task:
+
+1. Create a Gateway `books-gw` in the namespace `books`. It has one listener `https` on port 443 with the host name and the certificate of the Ingress.
+2. Create an HTTPRoute `books` that sends the same paths to the same Services as the Ingress.
+3. Prove with HTTPS requests that `/` reaches a Pod of `web` and `/api/list` reaches a Pod of `api`.
+4. Delete the Ingress.
+
+<Solution>
+
+Read the Ingress first. You need the host name, the Secret, the paths with their `pathType`, and the Services with their ports:
+
+```bash
+kubectl get ingress books -n books -o yaml
+```
+
+The Secret goes to the listener, the host name goes to the listener and to the route, and each path becomes one rule. Gateway, Secret, and route are in the same namespace, so no `allowedRoutes` and no ReferenceGrant is needed:
+
+```yaml title="books-gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: books-gw
+  namespace: books
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: books.example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: books-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: books
+  namespace: books
+spec:
+  parentRefs:
+  - name: books-gw
+    sectionName: https
+  hostnames:
+  - books.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: web
+      port: 80
+```
+
+Apply the file, check the conditions, and forward a local port to the new proxy:
+
+```bash
+kubectl apply -f books-gateway.yaml
+kubectl get httproute books -n books -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=books-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=books-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+```
+
+Test both paths in a second terminal:
+
+```bash
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/api/list
+```
+
+The first answer is a Pod name that starts with `web-`, the second one starts with `api-`. Now the Ingress can go:
+
+```bash
+kubectl delete ingress books -n books
+kubectl get gateway,httproute,ingress -n books
+```
+
+Clean up with `kubectl delete namespace books`, and delete the files `books.key` and `books.crt`. Envoy Gateway can stay in the cluster, it disturbs no later lesson. To remove it, run `helm uninstall eg -n envoy-gateway-system`.
 
 </Solution>
 
