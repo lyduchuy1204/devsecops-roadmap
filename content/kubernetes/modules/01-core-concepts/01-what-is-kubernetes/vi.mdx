@@ -1,0 +1,204 @@
+---
+title: Kubernetes là gì
+description: Hiểu vì sao container cần một orchestrator, Kubernetes làm gì và không làm gì, rồi học cách mô tả state mong muốn để cluster tự duy trì state đó cho bạn.
+---
+
+Kubernetes là một nền tảng open source dùng để chạy container trên một nhóm máy. Bạn mô tả những gì cần chạy, còn Kubernetes giữ cho chúng luôn chạy. Bài này giải thích bài toán mà Kubernetes giải quyết và ý tưởng làm nền cho toàn bộ phần còn lại của khóa học: desired state, tức state mong muốn.
+
+## Từ server vật lý tới container
+
+<Figure
+  src="/images/kubernetes/official/container-evolution.svg"
+  alt="Ba mô hình đặt cạnh nhau. Traditional deployment: các ứng dụng chạy trực tiếp trên một hệ điều hành cài trên phần cứng. Virtualized deployment: một hypervisor chạy nhiều máy ảo, mỗi máy ảo có hệ điều hành và ứng dụng riêng. Container deployment: một container runtime trên một hệ điều hành chạy nhiều container, mỗi container chứa ứng dụng và thư viện riêng."
+  caption="Ba thời kỳ triển khai: traditional, virtualized và container"
+  source="Kubernetes documentation: Overview"
+  sourceUrl="https://kubernetes.io/docs/concepts/overview/"
+/>
+
+Đọc diagram từ trái sang phải. Mỗi bước khắc phục một nhược điểm của bước trước.
+
+- **Traditional deployment**: ứng dụng chạy trực tiếp trên server vật lý. Giữa các ứng dụng không có ranh giới tài nguyên, nên một ứng dụng có thể chiếm gần hết CPU hoặc memory và làm các ứng dụng khác chậm đi. Dành riêng một server cho mỗi ứng dụng thì giải quyết được vấn đề này, nhưng tốn kém và phần lớn tài nguyên phần cứng không được dùng tới.
+- **Virtualized deployment**: một hypervisor chạy nhiều máy ảo (VM) trên một server. Mỗi VM được cô lập và có một hệ điều hành đầy đủ của riêng nó. Phần cứng được tận dụng tốt hơn, nhưng VM nào cũng phải gánh cả một hệ điều hành.
+- **Container deployment**: các container dùng chung kernel hệ điều hành của máy host. Mỗi container vẫn có file system, process space và phần CPU, memory riêng. Container khởi động trong vài giây và nhỏ hơn VM rất nhiều.
+
+Container được tạo ra từ một **image**. Image chứa ứng dụng và mọi thứ ứng dụng cần, nên cùng một image chạy giống hệt nhau trên laptop, trên server test và trên production.
+
+## Container orchestrator làm những việc gì
+
+Chạy một container trên một máy thì dễ. Production thì khác: có nhiều container, nằm trên nhiều máy, và chúng phải luôn sẵn sàng. Phải có ai đó quyết định mỗi container chạy ở đâu, khởi động lại khi nó lỗi và đưa traffic tới nó. Container orchestrator tự động hóa những việc này.
+
+Kubernetes chạy container bên trong **Pod**. Pod là đơn vị nhỏ nhất mà Kubernetes quản lý: một hoặc nhiều container chạy cùng nhau trên một máy. Mỗi máy của cluster được gọi là một **node**.
+
+| Việc | Kubernetes làm gì | Bài học |
+| --- | --- | --- |
+| Scheduling | Chọn node cho từng Pod, dựa trên lượng CPU và memory mà Pod yêu cầu. | [Scheduling hoạt động như thế nào](/learn/kubernetes/scheduling/how-scheduling-works) |
+| Self-healing | Restart container bị lỗi, thay Pod khi một node chết, và không gửi traffic tới Pod chưa sẵn sàng. | [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks) |
+| Scaling | Đổi số bản sao bằng một lệnh, hoặc tự động theo mức dùng CPU. | [Autoscaling](/learn/kubernetes/scheduling/autoscaling) |
+| Service discovery và load balancing | Cấp cho một nhóm Pod một DNS name và một IP address ổn định, rồi chia traffic cho các Pod đó. | [Service](/learn/kubernetes/services-networking/services) |
+| Rollout và rollback | Thay dần Pod cũ bằng Pod mới, và quay về phiên bản cũ khi bạn yêu cầu. | [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets) |
+| Cấu hình và secret | Lưu thiết lập và mật khẩu bên ngoài image, nên bạn đổi chúng mà không cần build lại. | [ConfigMap](/learn/kubernetes/configuration/configmaps), [Secret](/learn/kubernetes/configuration/secrets) |
+| Storage | Gắn storage mà bạn yêu cầu vào Pod, lấy từ đĩa local hoặc từ cloud provider. | [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+
+<Callout type="note" title="Về cái tên">
+Kubernetes là một từ Hy Lạp, nghĩa là người cầm lái hoặc hoa tiêu. Trong cách viết tắt **K8s**, số 8 là tám chữ cái nằm giữa "K" và "s". Google công bố dự án dưới dạng open source vào năm 2014.
+</Callout>
+
+## Desired state: mô hình declarative
+
+Có hai cách để cho một hệ thống biết nó phải làm gì.
+
+- **Imperative**: bạn ra lệnh, từng bước một. "Start một container. Start thêm một container nữa. Nếu một container dừng thì start lại."
+- **Declarative**: bạn mô tả kết quả mình muốn. "Luôn phải có ba bản sao của container này đang chạy." Hệ thống tự tìm ra các bước.
+
+Kubernetes theo mô hình declarative. Bạn ghi kết quả mình muốn vào một **object** rồi gửi nó cho cluster. Object ghi lại ý định của bạn. Phần lớn object có hai phần:
+
+- `spec`: **desired state**, tức state mong muốn. Bạn là người viết phần này.
+- `status`: **current state**, tức state hiện tại. Kubernetes ghi phần này.
+
+Các chương trình gọi là **controller** theo dõi những object đó. Khi `status` khác `spec`, một controller sẽ hành động cho tới khi hai phần lại khớp nhau. Đó là control loop, và vòng lặp này không bao giờ dừng.
+
+```mermaid Control loop giữ cho state hiện tại luôn khớp với state mong muốn
+flowchart LR
+    you["Bạn<br/>kubectl apply"] --> desired["State mong muốn<br/>spec: 3 replica"]
+    desired --> controller["Controller<br/>so sánh hai state"]
+    current["State hiện tại<br/>status: 2 Pod đang chạy"] --> controller
+    controller -- "tạo 1 Pod" --> current
+```
+
+### Một ví dụ nhỏ
+
+File dưới đây được gọi là một **manifest**. Nó mô tả một Deployment. Deployment là object giữ cho một số lượng Pod giống hệt nhau luôn chạy.
+
+```yaml title="web.yaml" {6,17}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+```
+
+Hai dòng được tô sáng là phần cốt lõi của state mong muốn: ba replica, mỗi replica chạy image `nginx:1.27`. Manifest không nói dùng node nào, cũng không nói start container ra sao. Kubernetes tự quyết định những việc đó.
+
+Bạn gửi manifest cho cluster bằng một lệnh:
+
+```bash
+kubectl apply -f web.yaml
+```
+
+Từ lúc này cluster giữ một lời hứa: lúc nào cũng có ba Pod `web` đang chạy.
+
+- Một Pod bị crash hoặc bị ai đó xóa. State hiện tại còn hai Pod, nên một controller tạo thêm một Pod mới.
+- Bạn sửa `replicas` thành `5` rồi apply lại file. Một controller tạo thêm hai Pod.
+- Bạn đổi image sang một tag mới rồi apply lại. Deployment thay các Pod cũ bằng Pod mới, mỗi lần vài Pod.
+
+Bạn không bao giờ phải viết "start một container trên node 2". Bạn đổi state mong muốn và để cluster làm phần còn lại. Bài [API Object và Manifest](/learn/kubernetes/core-concepts/api-objects-and-manifests) giải thích từng field của một manifest.
+
+## Kubernetes không phải là gì
+
+Kubernetes cung cấp các thành phần để bạn tự lắp ghép. Nó không phải một platform as a service hoàn chỉnh, và nhiều lựa chọn là do bạn quyết định.
+
+- Kubernetes không build ứng dụng và không deploy source code. Bạn cung cấp container image. Một hệ thống CI/CD do bạn chọn sẽ build image đó.
+- Kubernetes không kèm sẵn các dịch vụ ứng dụng như database, message queue hay cache. Bạn có thể chạy chúng trên Kubernetes như mọi workload khác.
+- Kubernetes không chọn sẵn tool logging, monitoring hay alerting cho bạn. Nó có cơ chế để thu thập log và metric, còn tool thì bạn tự thêm.
+- Kubernetes không giới hạn loại ứng dụng. Stateless service, stateful service và batch job đều chạy được, miễn là chúng chạy trong container.
+- Kubernetes không quản lý và không sửa chữa máy. Cài hệ điều hành và thay server hỏng là việc của bạn hoặc của cloud provider.
+
+## Khóa học được tổ chức như thế nào
+
+Bài sau dựa trên bài trước. Lần đầu học, bạn nên đi theo đúng thứ tự.
+
+| Bước | Module | Bạn học được gì |
+| --- | --- | --- |
+| 1 | Core Concepts | Các phần của một cluster, API object và `kubectl`. Bài tiếp theo: [Cluster Architecture](/learn/kubernetes/core-concepts/cluster-architecture). |
+| 2 | Cluster Setup | Một cluster trên máy của bạn, sau đó là cluster nhiều node dựng bằng kubeadm. Bắt đầu từ bài [Các cách dựng cluster](/learn/kubernetes/cluster-setup/setup-options). |
+| 3 | Workloads, Configuration, Scheduling | Chạy ứng dụng: [Pod](/learn/kubernetes/workloads/pods), Deployment, Job, cấu hình, tài nguyên và cách đặt Pod lên node. |
+| 4 | Services và Networking, Storage | Kết nối các ứng dụng và giữ dữ liệu của chúng. |
+| 5 | Security, Mở rộng Kubernetes, Helm và Kustomize | Kiểm soát truy cập, custom resource và các tool đóng gói. |
+| 6 | Observability và Troubleshooting, Luyện thi | Tìm và sửa lỗi, rồi luyện tập có bấm giờ. |
+
+### CKA và CKAD
+
+Khóa học này bao quát nội dung của hai kỳ thi do The Linux Foundation và CNCF tổ chức:
+
+- **CKA** (Certified Kubernetes Administrator) kiểm tra những công việc của một cluster administrator: cài đặt và upgrade cluster, cấu hình networking và storage, và troubleshooting. Troubleshooting là phần chiếm tỷ trọng lớn nhất.
+- **CKAD** (Certified Kubernetes Application Developer) kiểm tra những công việc của một application developer: thiết kế, build, deploy và cấu hình ứng dụng trên một cluster có sẵn.
+
+Cả hai kỳ thi đều kéo dài hai giờ. Bạn không trả lời câu hỏi trắc nghiệm mà giải các task thực hành trên dòng lệnh Linux, trong những cluster thật. Vì vậy tốc độ thao tác với `kubectl` quan trọng ngang với kiến thức.
+
+Mỗi bài học đều ghi rõ nó phục vụ kỳ thi nào. Hai bài hướng dẫn liệt kê các domain của kỳ thi và những bài học tương ứng: [Hướng dẫn thi CKA](/learn/kubernetes/exam-preparation/cka-exam-guide) và [Hướng dẫn thi CKAD](/learn/kubernetes/exam-preparation/ckad-exam-guide).
+
+<Callout type="tip">
+Hãy tự tay gõ lệnh của mọi bài lab. Kỳ thi kiểm tra những gì đôi tay bạn làm được dưới áp lực thời gian, và công việc vận hành thực tế cũng vậy.
+</Callout>
+
+## Thực hành
+
+<Lab title="Đọc một manifest và dự đoán cluster sẽ làm gì">
+
+Bài lab này không cần cluster. Hãy đọc manifest và trả lời các câu hỏi trước khi mở lời giải.
+
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27
+```
+
+Một user chạy `kubectl apply -f api.yaml` trên một cluster có ba node.
+
+1. Sau một lúc có bao nhiêu Pod đang chạy? Ai quyết định chúng chạy trên node nào?
+2. Có người tự tay xóa một Pod. Chuyện gì xảy ra?
+3. Một node bị mất điện. Trên node đó đang có hai Pod `api`. Chuyện gì xảy ra?
+4. Một đồng nghiệp chạy `kubectl scale deployment api --replicas=1`. Sau đó bạn chạy lại `kubectl apply -f api.yaml` với file không thay đổi. Cuối cùng có bao nhiêu Pod đang chạy?
+5. Phần nào của object chứa state mong muốn của bạn, và Kubernetes ghi state hiện tại vào đâu?
+
+<Solution>
+
+1. Có bốn Pod đang chạy, vì `spec.replicas` là `4`. Manifest không nêu tên node nào. Scheduler của cluster chọn node cho từng Pod.
+2. State hiện tại là ba Pod, còn state mong muốn là bốn. Một controller thấy chênh lệch và tạo một Pod mới. Pod mới có tên mới. Kubernetes không khôi phục Pod cũ.
+3. Trước tiên control plane đánh dấu node đó là không liên lạc được. Mặc định nó chờ khoảng năm phút rồi mới gỡ các Pod của node này. Sau đó các controller tạo hai Pod mới trên những node còn hoạt động. Số Pod quay về bốn mà bạn không phải làm gì.
+4. Lệnh `scale` đổi state mong muốn trong cluster thành một replica, nên ba Pod bị xóa. File của bạn vẫn ghi `replicas: 4`. Khi bạn apply lại, state mong muốn trở lại là bốn và cluster tạo thêm ba Pod. File chỉ là nguồn thông tin chuẩn khi mọi người đều sửa trên file.
+5. `spec` chứa state mong muốn. Kubernetes ghi state hiện tại vào `status`. Khi đã có cluster, bạn xem được cả hai bằng lệnh sau:
+
+```bash
+kubectl get deployment api -o yaml
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Container dùng chung kernel của host, khởi động nhanh và đóng gói ứng dụng cùng mọi thứ nó cần.
+- Orchestrator đặt container lên các máy, restart, scale, kết nối và cập nhật chúng.
+- Kubernetes theo mô hình declarative: bạn viết state mong muốn vào `spec`, còn các controller làm việc cho tới khi `status` khớp với nó.
+- Kubernetes không build image, không kèm sẵn database hay tool monitoring, và không quản lý máy.
+- Khóa học đi từ khái niệm tới setup, workload, networking, storage, security và troubleshooting, đồng thời bao quát nội dung của hai kỳ thi CKA và CKAD.

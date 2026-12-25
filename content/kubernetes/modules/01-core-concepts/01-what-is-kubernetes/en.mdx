@@ -1,0 +1,204 @@
+---
+title: What Is Kubernetes
+description: Learn why containers need an orchestrator, what Kubernetes does and does not do, and how you describe a desired state that the cluster keeps for you.
+---
+
+Kubernetes is an open source platform that runs containers on a group of machines. You describe what must run, and Kubernetes keeps it running. This lesson explains the problem it solves and the one idea behind everything else in the course: desired state.
+
+## From physical servers to containers
+
+<Figure
+  src="/images/kubernetes/official/container-evolution.svg"
+  alt="Three stacks side by side. Traditional deployment: apps run directly on one operating system on the hardware. Virtualized deployment: a hypervisor runs several virtual machines, each with its own operating system and apps. Container deployment: a container runtime on one operating system runs several containers, each with its own app and libraries."
+  caption="Deployment eras: traditional, virtualized, and container"
+  source="Kubernetes documentation: Overview"
+  sourceUrl="https://kubernetes.io/docs/concepts/overview/"
+/>
+
+Read the diagram from left to right. Each step fixes a problem of the step before.
+
+- **Traditional deployment**: applications run directly on a physical server. Nothing sets a resource boundary between them, so one application can take most of the CPU or memory and slow down the others. One server for each application fixes that, but it is expensive and most of the hardware stays unused.
+- **Virtualized deployment**: a hypervisor runs several virtual machines (VMs) on one server. Each VM is isolated and has its own full operating system. The hardware is used better, but every VM carries the weight of a complete OS.
+- **Container deployment**: containers share the operating system kernel of the host. Each container still has its own file system, process space, and share of CPU and memory. A container starts in seconds and is much smaller than a VM.
+
+A container is built from an **image**. The image holds the application and everything it needs, so the same image runs the same way on a laptop, on a test server, and in production.
+
+## What a container orchestrator does
+
+Running one container on one machine is easy. Production is different: many containers, on many machines, that must stay available. Someone has to decide where each container runs, restart it when it fails, and send traffic to it. A container orchestrator automates this work.
+
+Kubernetes runs containers inside **Pods**. A Pod is the smallest unit Kubernetes manages: one or more containers that run together on one machine. A machine of the cluster is called a **node**.
+
+| Job | What Kubernetes does | Lesson |
+| --- | --- | --- |
+| Scheduling | Picks a node for each Pod, based on the CPU and memory the Pod asks for. | [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) |
+| Self-healing | Restarts containers that fail, replaces Pods when a node dies, and sends no traffic to a Pod until it is ready. | [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks) |
+| Scaling | Changes the number of copies with one command, or automatically from CPU usage. | [Autoscaling](/learn/kubernetes/scheduling/autoscaling) |
+| Service discovery and load balancing | Gives a group of Pods one stable DNS name and IP address, and spreads traffic across them. | [Services](/learn/kubernetes/services-networking/services) |
+| Rollouts and rollbacks | Replaces old Pods with new ones step by step, and goes back to the old version when you ask. | [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets) |
+| Configuration and secrets | Stores settings and passwords outside the image, so you change them without a new build. | [ConfigMaps](/learn/kubernetes/configuration/configmaps), [Secrets](/learn/kubernetes/configuration/secrets) |
+| Storage | Attaches the storage you ask for to a Pod, from a local disk or a cloud provider. | [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims) |
+
+<Callout type="note" title="The name">
+Kubernetes is a Greek word for helmsman or pilot. The short form **K8s** counts the eight letters between "K" and "s". Google released the project as open source in 2014.
+</Callout>
+
+## Desired state: the declarative model
+
+There are two ways to tell a system what to do.
+
+- **Imperative**: you give commands, one step after another. "Start a container. Start a second one. If one stops, start it again."
+- **Declarative**: you describe the result you want. "Three copies of this container must always run." The system works out the steps.
+
+Kubernetes is declarative. You write the result you want into an **object** and send it to the cluster. The object is a record of your intent. Most objects have two parts:
+
+- `spec`: the **desired state**. You write it.
+- `status`: the **current state**. Kubernetes writes it.
+
+Programs called **controllers** watch the objects. When `status` is different from `spec`, a controller acts until the two match again. This is the control loop, and it never stops.
+
+```mermaid The control loop keeps the current state equal to the desired state
+flowchart LR
+    you["You<br/>kubectl apply"] --> desired["Desired state<br/>spec: 3 replicas"]
+    desired --> controller["Controller<br/>compares the two states"]
+    current["Current state<br/>status: 2 Pods running"] --> controller
+    controller -- "creates 1 Pod" --> current
+```
+
+### A small example
+
+This file, called a **manifest**, describes a Deployment. A Deployment is an object that keeps a number of identical Pods running.
+
+```yaml title="web.yaml" {6,17}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+```
+
+The two highlighted lines are the core of the desired state: three replicas, each running the image `nginx:1.27`. The manifest does not say which node to use or how to start a container. Kubernetes decides that.
+
+You send the manifest to the cluster with one command:
+
+```bash
+kubectl apply -f web.yaml
+```
+
+After this, the cluster holds a promise: three `web` Pods run at all times.
+
+- A Pod crashes or someone deletes it. The current state is two Pods, so a controller creates a new one.
+- You change `replicas` to `5` and apply the file again. A controller creates two more Pods.
+- You change the image to a new tag and apply again. The Deployment replaces the old Pods with new ones, a few at a time.
+
+You never write "start a container on node 2". You change the desired state and let the cluster do the work. The lesson [API objects and manifests](/learn/kubernetes/core-concepts/api-objects-and-manifests) explains every field of a manifest.
+
+## What Kubernetes is not
+
+Kubernetes gives you building blocks. It is not a complete platform as a service, and it leaves many choices to you.
+
+- It does not build your application and does not deploy source code. You bring a container image. A CI/CD system of your choice builds it.
+- It does not include application services such as databases, message queues, or caches. You can run them on Kubernetes like any other workload.
+- It does not choose a logging, monitoring, or alerting tool for you. It offers ways to collect logs and metrics, and you add the tools.
+- It does not limit the kind of application. Stateless services, stateful services, and batch jobs all work if they run in a container.
+- It does not manage or repair the machines. Installing the OS and replacing broken servers is a job for you or your cloud provider.
+
+## How this course is organized
+
+The lessons build on each other. Follow them in order the first time.
+
+| Step | Modules | What you learn |
+| --- | --- | --- |
+| 1 | Core Concepts | The parts of a cluster, API objects, and `kubectl`. Next lesson: [Cluster architecture](/learn/kubernetes/core-concepts/cluster-architecture). |
+| 2 | Cluster Setup | A cluster on your own machine, then a multi-node cluster with kubeadm. Start with [Setup options](/learn/kubernetes/cluster-setup/setup-options). |
+| 3 | Workloads, Configuration, Scheduling | Running applications: [Pods](/learn/kubernetes/workloads/pods), Deployments, Jobs, settings, resources, and placement on nodes. |
+| 4 | Services and Networking, Storage | Connecting applications and keeping their data. |
+| 5 | Security, Extending Kubernetes, Helm and Kustomize | Access control, custom resources, and packaging tools. |
+| 6 | Observability and Troubleshooting, Exam Preparation | Finding and fixing problems, then timed practice. |
+
+### CKA and CKAD
+
+The Linux Foundation and the CNCF offer two exams that this course covers:
+
+- **CKA** (Certified Kubernetes Administrator) tests the work of a cluster administrator: install and upgrade a cluster, configure networking and storage, and troubleshoot. Troubleshooting has the largest weight.
+- **CKAD** (Certified Kubernetes Application Developer) tests the work of an application developer: design, build, deploy, and configure applications on an existing cluster.
+
+Both exams last two hours. You do not answer multiple-choice questions. You solve hands-on tasks on a Linux command line, in real clusters. So speed with `kubectl` matters as much as knowledge.
+
+Each lesson shows the exams it helps with. The two guides list the exam domains and the lessons for each one: [CKA exam guide](/learn/kubernetes/exam-preparation/cka-exam-guide) and [CKAD exam guide](/learn/kubernetes/exam-preparation/ckad-exam-guide).
+
+<Callout type="tip">
+Type the commands of every lab yourself. The exams test what your hands can do under time pressure, and so does real operations work.
+</Callout>
+
+## Practice
+
+<Lab title="Read a manifest and predict what the cluster does">
+
+You do not need a cluster for this lab. Read the manifest and answer the questions before you open the solution.
+
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27
+```
+
+A user runs `kubectl apply -f api.yaml` on a cluster with three nodes.
+
+1. How many Pods run after a short time? Who decides on which nodes they run?
+2. Someone deletes one of the Pods by hand. What happens?
+3. One node loses power. Two `api` Pods were running on it. What happens?
+4. A colleague runs `kubectl scale deployment api --replicas=1`. Later you run `kubectl apply -f api.yaml` again, with the file unchanged. How many Pods run at the end?
+5. Which part of the object holds your desired state, and where does Kubernetes record the current state?
+
+<Solution>
+
+1. Four Pods run, because `spec.replicas` is `4`. The manifest names no node. The scheduler of the cluster picks a node for each Pod.
+2. The current state is three Pods and the desired state is four. A controller sees the difference and creates one new Pod. The new Pod has a new name. Kubernetes does not bring the old Pod back.
+3. The control plane first marks the node as unreachable. By default it waits about five minutes before it removes the Pods of that node. Then the controllers create two new Pods on the nodes that still work. The count returns to four without any action from you.
+4. The `scale` command changes the desired state in the cluster to one replica, so three Pods are removed. Your file still says `replicas: 4`. When you apply it again, the desired state is four again and the cluster creates three Pods. The file is the source of truth only if everyone changes the file.
+5. `spec` holds the desired state. Kubernetes writes the current state to `status`. When you have a cluster, you can see both with this command:
+
+```bash
+kubectl get deployment api -o yaml
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Containers share the host kernel, start fast, and package an application with everything it needs.
+- An orchestrator places containers on machines, restarts them, scales them, connects them, and updates them.
+- Kubernetes is declarative: you write the desired state in `spec`, and controllers work until `status` matches it.
+- Kubernetes does not build images, does not ship databases or monitoring tools, and does not manage the machines.
+- The course goes from concepts to setup, workloads, networking, storage, security, and troubleshooting, and covers the CKA and CKAD exams.

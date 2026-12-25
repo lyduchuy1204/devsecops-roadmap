@@ -1,0 +1,363 @@
+---
+title: kubectl Basics
+description: Use kubectl to read, create, change, and delete objects, pick the right output format, and generate manifests with a dry run.
+---
+
+`kubectl` is the command line tool for the Kubernetes API. It reads a kubeconfig file, sends HTTPS requests to `kube-apiserver`, and prints the answer. You solve almost every task of the CKA and CKAD exams with it.
+
+## How kubectl talks to the cluster
+
+```mermaid What happens when you run a kubectl command
+flowchart LR
+    user["You<br/>kubectl get pods"] --> kubectl["kubectl"]
+    config["kubeconfig<br/>~/.kube/config"] -->|"server address, credentials, namespace"| kubectl
+    kubectl -->|"HTTPS request"| api["kube-apiserver"]
+    api -->|"JSON answer"| kubectl
+    kubectl --> out["Table, YAML, or JSON<br/>in your terminal"]
+```
+
+kubectl does not talk to the nodes or to `etcd`. A command that works with the cluster becomes one or more REST calls to the API server. Add `-v=6` to a command to see these calls. The kubeconfig file says which cluster, user, and namespace kubectl uses: see [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+## Install and version skew
+
+[Setup options](/learn/kubernetes/cluster-setup/setup-options) shows how to install kubectl on Linux, macOS, and Windows. Check the versions:
+
+```bash
+kubectl version
+kubectl version --client
+```
+
+The first command prints the version of the client and of the server. kubectl is supported within one minor version of `kube-apiserver`, older or newer. A v1.38 kubectl works with v1.37, v1.38, and v1.39 control planes.
+
+## Command syntax
+
+```text
+kubectl [command] [TYPE] [NAME] [flags]
+```
+
+- `command`: what to do, for example `get`, `describe`, `create`, `apply`, `delete`.
+- `TYPE`: the resource type. Singular, plural, and short names all work: `pod`, `pods`, `po`.
+- `NAME`: the name of one object. Without a name, `get` and `describe` work on all objects of the type. `delete` needs a name, a label selector, or `--all`.
+- `flags`: options such as `-n demo` or `-o yaml`.
+
+```bash
+kubectl get pods
+kubectl get pod web
+kubectl get deployments,services -n demo
+kubectl get deployment/api service/api
+kubectl get -f web.yaml
+```
+
+Every command has built-in help with examples, for example `kubectl create deployment --help`. `kubectl api-resources` lists all types with their short names, and `kubectl explain` documents the fields. [API Objects and Manifests](/learn/kubernetes/core-concepts/api-objects-and-manifests) shows both commands.
+
+## Three ways to manage objects
+
+| Technique | Example | Good for |
+| --- | --- | --- |
+| Imperative commands | `kubectl create deployment api --image=nginx:1.28` | Quick work and exams. Nothing is saved in a file. |
+| Imperative object configuration | `kubectl create -f api.yaml`, `kubectl replace -f api.yaml` | Files in Git. You still choose the operation. |
+| Declarative object configuration | `kubectl apply -f api.yaml` | Files or whole directories. kubectl finds out what to create or change. |
+
+`kubectl create` fails with `AlreadyExists` when the object is already there. `kubectl apply` creates the object or updates it, so you can run it many times. `apply` also keeps changes that others made to the live object, while `replace` overwrites the whole object. Manage each object with one technique only.
+
+## Read objects
+
+```bash
+kubectl get pods
+kubectl get pods -n kube-system
+kubectl get pods -A
+kubectl get pods --watch
+kubectl describe pod web
+```
+
+`get` prints a table with one line for each object. `describe` prints the details of an object in a readable form, with its recent events at the end. Read the events first when something does not work.
+
+### Output formats
+
+The `-o` flag changes the output of `get`:
+
+| Flag | Output |
+| --- | --- |
+| `-o wide` | The table with more columns. For Pods: IP address and node. |
+| `-o yaml`, `-o json` | The full object, with `status`. |
+| `-o name` | Only type and name, such as `pod/web`. Useful in scripts. |
+| `-o jsonpath='...'` | Only the fields that a JSONPath expression selects. |
+| `-o custom-columns=...` | Your own table: a title and a field path for each column. |
+
+```bash
+kubectl get pods -o wide
+kubectl get pod web -o yaml
+kubectl get pod web -o jsonpath='{.status.podIP}'
+kubectl get pods -o jsonpath='{.items[*].metadata.name}'
+kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'
+kubectl get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
+kubectl get pods -o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,IMAGE:.spec.containers[*].image'
+```
+
+How to read a JSONPath expression:
+
+- The expression is inside `{}` and follows the field names from the top of the object: `.status.podIP`.
+- `get` without a name returns a list. The objects are in `.items`: `[*]` means all of them, `[0]` the first one.
+- `range` and `end` make a loop, so you can print one line for each object.
+- `?(...)` is a filter. It keeps only the list elements that match.
+- A dot inside a key needs a backslash: `.metadata.labels.kubernetes\.io/hostname`.
+
+<Callout type="tip">
+To build a JSONPath expression, look at the object with `-o yaml` first. Then follow the indentation from the top to the field that you need.
+</Callout>
+
+### Filter and sort
+
+```bash
+kubectl get pods -l app=web
+kubectl get pods -l 'env in (dev,qa)' --show-labels
+kubectl get pods -A --field-selector spec.nodeName=worker1
+kubectl get pods --field-selector status.phase!=Running
+kubectl get pods --sort-by=.metadata.creationTimestamp
+kubectl get pv --sort-by=.spec.capacity.storage
+kubectl get pods --no-headers | wc -l
+```
+
+`-l` filters by label, and `--field-selector` filters by field. `--sort-by` takes a JSONPath expression and sorts by that field. `--no-headers` removes the title line, so you can count the lines.
+
+## Create and change objects
+
+### Imperative commands
+
+```bash
+kubectl run web --image=nginx:1.28 --port=80
+kubectl create deployment api --image=nginx:1.28 --replicas=3
+kubectl expose deployment api --port=80
+kubectl create configmap app-config --from-literal=MODE=dev
+```
+
+`kubectl run` creates one Pod. `kubectl create` has a subcommand for many kinds: `deployment`, `job`, `cronjob`, `namespace`, `configmap`, `secret`, `service`, `serviceaccount`, `role`, `rolebinding`, `ingress`, `quota`, and more. `kubectl expose` creates a Service for an existing Pod or Deployment.
+
+### Generate a manifest with a dry run
+
+Many settings have no flag, for example probes and volumes. Do not start from an empty file. Let kubectl write the first version of the manifest:
+
+```bash
+kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
+kubectl run web --image=nginx:1.28 --port=80 --dry-run=client -o yaml > web.yaml
+```
+
+`--dry-run=client` builds the object and prints it. Nothing is sent to the cluster. `--dry-run=server` sends the request, and the API server runs all its checks but saves nothing.
+
+The generated file looks similar to this:
+
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: api
+  name: api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - image: nginx:1.28
+        name: nginx
+        resources: {}
+status: {}
+```
+
+Depending on the kubectl version, the output has some empty fields, such as `strategy: {}`, `resources: {}`, and `status: {}`. You can delete them. Add what is missing, then apply the file.
+
+<Callout type="exam">
+Generate with `--dry-run=client -o yaml`, edit the file, and apply it. This is faster and safer than YAML copied from the docs. On the exam hosts, the alias `k` and Bash completion are already set up.
+</Callout>
+
+### Apply and diff
+
+```bash
+kubectl diff -f api.yaml
+kubectl apply -f api.yaml
+kubectl apply -f manifests/
+```
+
+`kubectl diff` shows what `apply` would change in the cluster. Its exit code is 0 when there is no difference and 1 when there are differences. `apply` accepts a file, a directory, a URL, or `-` for standard input. Add `--server-side` to use server-side apply.
+
+### Edit, patch, and replace
+
+```bash
+kubectl edit deployment api
+kubectl patch deployment api -p '{"spec":{"replicas":2}}'
+kubectl patch deployment api --type=json -p='[{"op":"replace","path":"/spec/replicas","value":4}]'
+kubectl replace -f api.yaml
+kubectl replace --force -f web.yaml
+```
+
+- `edit` opens the live object in an editor and sends your change when you save. The editor comes from `KUBE_EDITOR` or `EDITOR`. On Linux the default is `vi`.
+- `patch` changes a few fields without an editor. The default type is `strategic`. The other types are `merge` and `json`.
+- `replace` sends the full object from a file. `replace --force` deletes the object and creates it again.
+
+Most fields of a running Pod cannot be changed. When the API server rejects your `edit`, kubectl keeps your version in a temporary file and prints the path. Give this file to `kubectl replace --force -f` to create the Pod again with the change.
+
+### Label and annotate
+
+```bash
+kubectl label pod web tier=frontend
+kubectl label pod web tier=backend --overwrite
+kubectl label pod web tier-
+kubectl annotate pod web description='public web site'
+```
+
+A second value for the same key needs `--overwrite`. A key with a minus sign at the end removes the label or the annotation.
+
+### Delete
+
+```bash
+kubectl delete pod web
+kubectl delete -f api.yaml
+kubectl delete pods -l app=web
+kubectl delete pod web --grace-period=0 --force
+```
+
+`delete` waits until the object is gone. A Pod gets time to stop in a clean way: see [Pods](/learn/kubernetes/workloads/pods).
+
+<Callout type="warning" title="Force delete">
+`--grace-period=0 --force` removes the Pod from the API at once. kubectl does not wait for the node to confirm that the containers have stopped, so they can keep running for a while. Use it only for a Pod that is stuck.
+</Callout>
+
+## Work with running containers
+
+```bash
+kubectl logs web
+kubectl logs -f deployment/api
+kubectl exec web -- ls /usr/share/nginx/html
+kubectl exec -it web -- sh
+kubectl port-forward pod/web 8080:80
+kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
+```
+
+| Command | What it does |
+| --- | --- |
+| `logs` | Prints the output of a container. `-f` follows new lines, `-c` picks a container, `--previous` shows the container before the last restart. See [Logs](/learn/kubernetes/troubleshooting/logs). |
+| `exec` | Runs a command in a container. Everything after `--` belongs to that command. `-it` gives you an interactive shell. |
+| `port-forward` | Listens on a local port (8080) and forwards it to a port of the Pod (80) until you press Ctrl+C. It also accepts `service/api` or `deployment/api`. |
+| `cp` | Copies files between your machine and a container. The container image must have the `tar` program. |
+
+## Completion and alias
+
+```bash
+source <(kubectl completion bash)
+echo "source <(kubectl completion bash)" >> ~/.bashrc
+alias k=kubectl
+complete -o default -F __start_kubectl k
+```
+
+Completion fills in commands, resource types, and object names when you press Tab. In Bash it needs the `bash-completion` package. For zsh, use `kubectl completion zsh`. Put the two alias lines in `~/.bashrc` to keep them.
+
+kubectl also reads its own preferences file, `~/.kube/kuberc`, which is stable since v1.38. It holds your command aliases and default flags, and no cluster data. See [Kubectl user preferences (kuberc)](https://kubernetes.io/docs/reference/kubectl/kuberc/).
+
+## Practice
+
+<Lab title="Generate manifests with a dry run and query with JSONPath">
+
+You need a running cluster and `kubectl`. Work in a new namespace named `lab-kubectl`.
+
+1. Do not write YAML by hand. Generate a file `shop.yaml` for a Deployment named `shop` with the image `nginx:1.28` and 3 replicas. Add the label `tier: frontend` to the Pod template in the file, then create the Deployment from the file.
+2. Change the image in the file to `nginx:1.29`. Show the difference between the file and the cluster, then apply the file.
+3. Write the name and the IP address of each `shop` Pod to `/tmp/shop-pods.txt`: one Pod on each line, the oldest Pod first.
+4. Print only the image of the Deployment.
+5. Generate a file `shop-svc.yaml` for a Service that exposes the Deployment on port 80. Create the Service and send one HTTP request to it through `kubectl port-forward`.
+6. Delete the namespace.
+
+<Solution>
+
+Create the namespace, make it the default of the context, and generate the manifest:
+
+```bash
+kubectl create namespace lab-kubectl
+kubectl config set-context --current --namespace=lab-kubectl
+kubectl create deployment shop --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > shop.yaml
+```
+
+Open `shop.yaml`, delete any empty fields, and add the label under `spec.template.metadata.labels`:
+
+```yaml title="shop.yaml" {16}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: shop
+  name: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: shop
+  template:
+    metadata:
+      labels:
+        app: shop
+        tier: frontend
+    spec:
+      containers:
+      - image: nginx:1.28
+        name: nginx
+```
+
+```bash
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+```
+
+Change `nginx:1.28` to `nginx:1.29` in the file. Then compare and apply:
+
+```bash
+kubectl diff -f shop.yaml
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+```
+
+The diff shows one changed line with the new image. Query the Pods and the Deployment:
+
+```bash
+kubectl get pods -l app=shop --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\n"}{end}' > /tmp/shop-pods.txt
+cat /tmp/shop-pods.txt
+kubectl get deployment shop -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+
+Generate and create the Service. `expose` reads the selector from the Deployment in the cluster, so the Deployment must exist, also for a dry run:
+
+```bash
+kubectl expose deployment shop --port=80 --dry-run=client -o yaml > shop-svc.yaml
+kubectl apply -f shop-svc.yaml
+kubectl port-forward service/shop 8080:80
+```
+
+`port-forward` keeps running. Open a second terminal and send the request:
+
+```bash
+curl -I http://localhost:8080
+```
+
+The answer starts with `HTTP/1.1 200 OK`. Stop `port-forward` with Ctrl+C and clean up:
+
+```bash
+kubectl delete namespace lab-kubectl
+kubectl config set-context --current --namespace=default
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- kubectl turns each command into REST calls to `kube-apiserver`. It is supported within one minor version of the server.
+- `get` with `-o`, `-l`, `--field-selector`, and `--sort-by` answers most questions about the state of the cluster. `describe` adds the events.
+- Imperative commands are fast. `--dry-run=client -o yaml` turns them into manifests that you edit and `apply`.
+- `diff` shows a change before you apply it. `edit`, `patch`, and `replace` change live objects, and `replace --force` creates the object again.
+- `logs`, `exec`, `port-forward`, and `cp` work with running containers.

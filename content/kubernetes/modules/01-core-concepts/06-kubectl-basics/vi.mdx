@@ -1,0 +1,363 @@
+---
+title: kubectl cơ bản
+description: Dùng kubectl để đọc, tạo, thay đổi và xóa object, chọn đúng output format và sinh manifest bằng dry run.
+---
+
+`kubectl` là công cụ dòng lệnh của Kubernetes API. Nó đọc một file kubeconfig, gửi HTTPS request tới `kube-apiserver` rồi in kết quả. Bạn giải gần như mọi task của kỳ thi CKA và CKAD bằng công cụ này.
+
+## kubectl nói chuyện với cluster như thế nào
+
+```mermaid Điều gì xảy ra khi bạn chạy một lệnh kubectl
+flowchart LR
+    user["Bạn<br/>kubectl get pods"] --> kubectl["kubectl"]
+    config["kubeconfig<br/>~/.kube/config"] -->|"địa chỉ server, credential, namespace"| kubectl
+    kubectl -->|"HTTPS request"| api["kube-apiserver"]
+    api -->|"Kết quả dạng JSON"| kubectl
+    kubectl --> out["Bảng, YAML hoặc JSON<br/>trên terminal của bạn"]
+```
+
+kubectl không nói chuyện với node hay với `etcd`. Mỗi lệnh làm việc với cluster trở thành một hoặc nhiều REST call tới API server. Thêm `-v=6` vào một lệnh để thấy các call này. File kubeconfig cho biết kubectl dùng cluster, user và namespace nào: xem bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
+
+## Cài đặt và version skew
+
+Bài [Các cách dựng cluster](/learn/kubernetes/cluster-setup/setup-options) hướng dẫn cài kubectl trên Linux, macOS và Windows. Kiểm tra phiên bản:
+
+```bash
+kubectl version
+kubectl version --client
+```
+
+Lệnh đầu tiên in phiên bản của client và của server. kubectl được hỗ trợ khi lệch tối đa một minor version so với `kube-apiserver`, cũ hơn hoặc mới hơn đều được. kubectl v1.38 làm việc được với control plane v1.37, v1.38 và v1.39.
+
+## Cú pháp lệnh
+
+```text
+kubectl [command] [TYPE] [NAME] [flags]
+```
+
+- `command`: việc cần làm, ví dụ `get`, `describe`, `create`, `apply`, `delete`.
+- `TYPE`: loại resource. Dạng số ít, số nhiều và short name đều dùng được: `pod`, `pods`, `po`.
+- `NAME`: tên của một object. Nếu không có tên, `get` và `describe` áp dụng cho mọi object thuộc loại đó. `delete` cần có tên, label selector hoặc `--all`.
+- `flags`: các tùy chọn như `-n demo` hoặc `-o yaml`.
+
+```bash
+kubectl get pods
+kubectl get pod web
+kubectl get deployments,services -n demo
+kubectl get deployment/api service/api
+kubectl get -f web.yaml
+```
+
+Lệnh nào cũng có sẵn phần trợ giúp kèm ví dụ, chẳng hạn `kubectl create deployment --help`. `kubectl api-resources` liệt kê mọi loại resource cùng short name, còn `kubectl explain` mô tả các field. Bài [API Object và Manifest](/learn/kubernetes/core-concepts/api-objects-and-manifests) trình bày cả hai lệnh.
+
+## Ba cách quản lý object
+
+| Kỹ thuật | Ví dụ | Phù hợp với |
+| --- | --- | --- |
+| Imperative command | `kubectl create deployment api --image=nginx:1.28` | Việc cần làm nhanh và kỳ thi. Không có gì được lưu vào file. |
+| Imperative object configuration | `kubectl create -f api.yaml`, `kubectl replace -f api.yaml` | File lưu trong Git. Bạn vẫn tự chọn thao tác. |
+| Declarative object configuration | `kubectl apply -f api.yaml` | File hoặc cả thư mục. kubectl tự xác định cần tạo hay cần thay đổi gì. |
+
+`kubectl create` thất bại với lỗi `AlreadyExists` khi object đã tồn tại. `kubectl apply` tạo object hoặc cập nhật nó, nên bạn chạy lại bao nhiêu lần cũng được. `apply` còn giữ lại những thay đổi mà người khác đã thực hiện trên object đang có trong cluster, trong khi `replace` ghi đè toàn bộ object. Mỗi object chỉ nên được quản lý bằng một kỹ thuật.
+
+## Đọc object
+
+```bash
+kubectl get pods
+kubectl get pods -n kube-system
+kubectl get pods -A
+kubectl get pods --watch
+kubectl describe pod web
+```
+
+`get` in một bảng, mỗi object một dòng. `describe` in chi tiết của một object ở dạng dễ đọc, cuối output là các event gần đây. Khi có gì đó không chạy, hãy đọc event trước tiên.
+
+### Output format
+
+Flag `-o` thay đổi output của `get`:
+
+| Flag | Output |
+| --- | --- |
+| `-o wide` | Bảng có thêm cột. Với Pod: IP address và node. |
+| `-o yaml`, `-o json` | Object đầy đủ, gồm cả `status`. |
+| `-o name` | Chỉ có loại và tên, ví dụ `pod/web`. Hữu ích trong script. |
+| `-o jsonpath='...'` | Chỉ những field mà một biểu thức JSONPath chọn ra. |
+| `-o custom-columns=...` | Bảng do bạn tự định nghĩa: mỗi cột có một tiêu đề và một đường dẫn tới field. |
+
+```bash
+kubectl get pods -o wide
+kubectl get pod web -o yaml
+kubectl get pod web -o jsonpath='{.status.podIP}'
+kubectl get pods -o jsonpath='{.items[*].metadata.name}'
+kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'
+kubectl get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
+kubectl get pods -o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,IMAGE:.spec.containers[*].image'
+```
+
+Cách đọc một biểu thức JSONPath:
+
+- Biểu thức nằm trong `{}` và đi theo tên field từ gốc của object: `.status.podIP`.
+- `get` không kèm tên trả về một danh sách. Các object nằm trong `.items`: `[*]` là tất cả, `[0]` là object đầu tiên.
+- `range` và `end` tạo vòng lặp, nhờ vậy bạn in được mỗi object trên một dòng.
+- `?(...)` là bộ lọc. Nó chỉ giữ lại những phần tử khớp điều kiện trong danh sách.
+- Dấu chấm nằm trong một key cần có dấu gạch chéo ngược đứng trước: `.metadata.labels.kubernetes\.io/hostname`.
+
+<Callout type="tip">
+Để viết một biểu thức JSONPath, hãy xem object bằng `-o yaml` trước. Sau đó lần theo các mức thụt lề từ gốc tới field bạn cần.
+</Callout>
+
+### Lọc và sắp xếp
+
+```bash
+kubectl get pods -l app=web
+kubectl get pods -l 'env in (dev,qa)' --show-labels
+kubectl get pods -A --field-selector spec.nodeName=worker1
+kubectl get pods --field-selector status.phase!=Running
+kubectl get pods --sort-by=.metadata.creationTimestamp
+kubectl get pv --sort-by=.spec.capacity.storage
+kubectl get pods --no-headers | wc -l
+```
+
+`-l` lọc theo label, còn `--field-selector` lọc theo field. `--sort-by` nhận một biểu thức JSONPath và sắp xếp theo field đó. `--no-headers` bỏ dòng tiêu đề, nhờ vậy bạn đếm được số dòng.
+
+## Tạo và thay đổi object
+
+### Imperative command
+
+```bash
+kubectl run web --image=nginx:1.28 --port=80
+kubectl create deployment api --image=nginx:1.28 --replicas=3
+kubectl expose deployment api --port=80
+kubectl create configmap app-config --from-literal=MODE=dev
+```
+
+`kubectl run` tạo một Pod. `kubectl create` có subcommand cho nhiều kind: `deployment`, `job`, `cronjob`, `namespace`, `configmap`, `secret`, `service`, `serviceaccount`, `role`, `rolebinding`, `ingress`, `quota` và nhiều kind khác. `kubectl expose` tạo một Service cho một Pod hoặc Deployment đã tồn tại.
+
+### Sinh manifest bằng dry run
+
+Nhiều thiết lập không có flag tương ứng, ví dụ probe và volume. Đừng bắt đầu từ một file trống. Hãy để kubectl viết phiên bản đầu tiên của manifest:
+
+```bash
+kubectl create deployment api --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > api.yaml
+kubectl run web --image=nginx:1.28 --port=80 --dry-run=client -o yaml > web.yaml
+```
+
+`--dry-run=client` dựng object rồi in ra. Không có gì được gửi tới cluster. `--dry-run=server` gửi request đi, API server chạy đủ mọi bước kiểm tra nhưng không lưu gì.
+
+File được sinh ra trông tương tự như sau:
+
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: api
+  name: api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - image: nginx:1.28
+        name: nginx
+        resources: {}
+status: {}
+```
+
+Tùy phiên bản kubectl, output có một số field rỗng như `strategy: {}`, `resources: {}` và `status: {}`. Bạn có thể xóa chúng. Hãy bổ sung phần còn thiếu rồi apply file.
+
+<Callout type="exam">
+Hãy sinh manifest bằng `--dry-run=client -o yaml`, sửa file rồi apply. Cách này nhanh và an toàn hơn so với copy YAML từ docs. Trên các host của kỳ thi, alias `k` và Bash completion đã được cài sẵn.
+</Callout>
+
+### Apply và diff
+
+```bash
+kubectl diff -f api.yaml
+kubectl apply -f api.yaml
+kubectl apply -f manifests/
+```
+
+`kubectl diff` cho thấy `apply` sẽ thay đổi gì trong cluster. Exit code của nó là 0 khi không có khác biệt và là 1 khi có khác biệt. `apply` nhận một file, một thư mục, một URL, hoặc `-` để đọc từ standard input. Thêm `--server-side` để dùng server-side apply.
+
+### Edit, patch và replace
+
+```bash
+kubectl edit deployment api
+kubectl patch deployment api -p '{"spec":{"replicas":2}}'
+kubectl patch deployment api --type=json -p='[{"op":"replace","path":"/spec/replicas","value":4}]'
+kubectl replace -f api.yaml
+kubectl replace --force -f web.yaml
+```
+
+- `edit` mở object đang có trong cluster bằng một editor và gửi thay đổi khi bạn lưu. Editor được lấy từ `KUBE_EDITOR` hoặc `EDITOR`. Trên Linux, mặc định là `vi`.
+- `patch` thay đổi một vài field mà không cần editor. Type mặc định là `strategic`. Hai type còn lại là `merge` và `json`.
+- `replace` gửi toàn bộ object từ một file. `replace --force` xóa object rồi tạo lại.
+
+Hầu hết field của một Pod đang chạy không thể thay đổi. Khi API server từ chối thao tác `edit`, kubectl lưu bản bạn vừa sửa vào một file tạm và in ra đường dẫn. Hãy dùng file này với `kubectl replace --force -f` để tạo lại Pod cùng với thay đổi đó.
+
+### Label và annotate
+
+```bash
+kubectl label pod web tier=frontend
+kubectl label pod web tier=backend --overwrite
+kubectl label pod web tier-
+kubectl annotate pod web description='public web site'
+```
+
+Muốn đặt giá trị mới cho một key đã có, bạn cần `--overwrite`. Để xóa label hoặc annotation, hãy thêm dấu trừ vào cuối key.
+
+### Delete
+
+```bash
+kubectl delete pod web
+kubectl delete -f api.yaml
+kubectl delete pods -l app=web
+kubectl delete pod web --grace-period=0 --force
+```
+
+`delete` chờ cho tới khi object biến mất. Pod có một khoảng thời gian để dừng gọn gàng: xem bài [Pod](/learn/kubernetes/workloads/pods).
+
+<Callout type="warning" title="Force delete">
+`--grace-period=0 --force` xóa Pod khỏi API ngay lập tức. kubectl không chờ node xác nhận các container đã dừng, nên chúng có thể còn chạy thêm một lúc. Chỉ dùng cách này cho Pod bị kẹt.
+</Callout>
+
+## Làm việc với container đang chạy
+
+```bash
+kubectl logs web
+kubectl logs -f deployment/api
+kubectl exec web -- ls /usr/share/nginx/html
+kubectl exec -it web -- sh
+kubectl port-forward pod/web 8080:80
+kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
+```
+
+| Lệnh | Tác dụng |
+| --- | --- |
+| `logs` | In output của một container. `-f` theo dõi các dòng mới, `-c` chọn container, `--previous` xem container trước lần restart gần nhất. Xem bài [Log](/learn/kubernetes/troubleshooting/logs). |
+| `exec` | Chạy một lệnh trong container. Mọi thứ đứng sau `--` thuộc về lệnh đó. `-it` cho bạn một shell tương tác. |
+| `port-forward` | Lắng nghe trên một port local (8080) và chuyển tiếp tới một port của Pod (80) cho tới khi bạn nhấn Ctrl+C. Lệnh này cũng nhận `service/api` hoặc `deployment/api`. |
+| `cp` | Copy file giữa máy của bạn và một container. Container image phải có chương trình `tar`. |
+
+## Completion và alias
+
+```bash
+source <(kubectl completion bash)
+echo "source <(kubectl completion bash)" >> ~/.bashrc
+alias k=kubectl
+complete -o default -F __start_kubectl k
+```
+
+Completion tự điền lệnh, loại resource và tên object khi bạn nhấn Tab. Với Bash, tính năng này cần package `bash-completion`. Với zsh, hãy dùng `kubectl completion zsh`. Đặt hai dòng alias vào `~/.bashrc` để giữ chúng lâu dài.
+
+kubectl còn đọc một file preference riêng là `~/.kube/kuberc`, tính năng này stable từ v1.38. File này chứa các alias lệnh và flag mặc định của bạn, không chứa dữ liệu về cluster. Xem trang [Kubectl user preferences (kuberc)](https://kubernetes.io/docs/reference/kubectl/kuberc/).
+
+## Thực hành
+
+<Lab title="Sinh manifest bằng dry run và truy vấn bằng JSONPath">
+
+Bạn cần một cluster đang chạy và `kubectl`. Hãy làm việc trong một namespace mới tên `lab-kubectl`.
+
+1. Đừng viết YAML bằng tay. Hãy sinh file `shop.yaml` cho một Deployment tên `shop` dùng image `nginx:1.28` và có 3 replica. Thêm label `tier: frontend` vào Pod template trong file, rồi tạo Deployment từ file.
+2. Đổi image trong file thành `nginx:1.29`. Hiển thị phần khác biệt giữa file và cluster, rồi apply file.
+3. Ghi tên và IP address của từng Pod `shop` vào `/tmp/shop-pods.txt`: mỗi Pod một dòng, Pod cũ nhất đứng đầu.
+4. Chỉ in ra image của Deployment.
+5. Sinh file `shop-svc.yaml` cho một Service expose Deployment trên port 80. Tạo Service rồi gửi một HTTP request tới nó qua `kubectl port-forward`.
+6. Xóa namespace.
+
+<Solution>
+
+Tạo namespace, đặt nó làm namespace mặc định của context rồi sinh manifest:
+
+```bash
+kubectl create namespace lab-kubectl
+kubectl config set-context --current --namespace=lab-kubectl
+kubectl create deployment shop --image=nginx:1.28 --replicas=3 --dry-run=client -o yaml > shop.yaml
+```
+
+Mở `shop.yaml`, xóa các field rỗng nếu có, rồi thêm label dưới `spec.template.metadata.labels`:
+
+```yaml title="shop.yaml" {16}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: shop
+  name: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: shop
+  template:
+    metadata:
+      labels:
+        app: shop
+        tier: frontend
+    spec:
+      containers:
+      - image: nginx:1.28
+        name: nginx
+```
+
+```bash
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+```
+
+Đổi `nginx:1.28` thành `nginx:1.29` trong file. Sau đó so sánh và apply:
+
+```bash
+kubectl diff -f shop.yaml
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+```
+
+Diff cho thấy một dòng thay đổi với image mới. Truy vấn các Pod và Deployment:
+
+```bash
+kubectl get pods -l app=shop --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\n"}{end}' > /tmp/shop-pods.txt
+cat /tmp/shop-pods.txt
+kubectl get deployment shop -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+
+Sinh manifest và tạo Service. `expose` đọc selector từ Deployment trong cluster, nên Deployment phải tồn tại, kể cả khi bạn chỉ chạy dry run:
+
+```bash
+kubectl expose deployment shop --port=80 --dry-run=client -o yaml > shop-svc.yaml
+kubectl apply -f shop-svc.yaml
+kubectl port-forward service/shop 8080:80
+```
+
+`port-forward` tiếp tục chạy. Hãy mở terminal thứ hai và gửi request:
+
+```bash
+curl -I http://localhost:8080
+```
+
+Kết quả bắt đầu bằng `HTTP/1.1 200 OK`. Dừng `port-forward` bằng Ctrl+C rồi dọn dẹp:
+
+```bash
+kubectl delete namespace lab-kubectl
+kubectl config set-context --current --namespace=default
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- kubectl biến mỗi lệnh thành các REST call tới `kube-apiserver`. Nó được hỗ trợ khi lệch tối đa một minor version so với server.
+- `get` kèm `-o`, `-l`, `--field-selector` và `--sort-by` trả lời được hầu hết câu hỏi về state của cluster. `describe` cho biết thêm các event.
+- Imperative command giúp bạn làm nhanh. `--dry-run=client -o yaml` biến chúng thành manifest để bạn sửa rồi `apply`.
+- `diff` cho thấy thay đổi trước khi bạn apply. `edit`, `patch` và `replace` thay đổi object đang có trong cluster, còn `replace --force` tạo lại object.
+- `logs`, `exec`, `port-forward` và `cp` làm việc với container đang chạy.

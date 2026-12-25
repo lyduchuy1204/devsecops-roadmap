@@ -1,0 +1,157 @@
+---
+title: Cluster Architecture
+description: Tìm hiểu hai phần của một cluster là control plane và node, rồi lần theo một request từ kubectl cho tới khi container chạy.
+---
+
+Một Kubernetes cluster gồm hai phần. **Control plane** đưa ra quyết định cho cả cluster. Các **node** chạy container của bạn. Bài này cho thấy mỗi phần chạy những gì và các phần nói chuyện với nhau ra sao.
+
+## Bức tranh tổng thể
+
+<Figure
+  src="/images/kubernetes/official/kubernetes-cluster-architecture.svg"
+  alt="Một Kubernetes cluster gồm control plane và ba node. Control plane chạy kube-apiserver, etcd, kube-scheduler, kube-controller-manager và cloud-controller-manager. Mỗi node chạy kubelet, kube-proxy và các Pod."
+  caption="Architecture của một Kubernetes cluster"
+  source="Kubernetes documentation: Cluster Architecture"
+  sourceUrl="https://kubernetes.io/docs/concepts/architecture/"
+/>
+
+Đọc diagram từ trái sang phải:
+
+- **Control plane** lưu state của cluster và quyết định cần thay đổi điều gì.
+- Mỗi **node** là một máy (ảo hoặc vật lý) chạy các Pod. Pod là một nhóm gồm một hoặc nhiều container.
+- Mọi component đều nói chuyện với **kube-apiserver**. Các component không gọi trực tiếp lẫn nhau.
+
+Một cluster cần ít nhất một node để chạy Pod. Cluster production chạy control plane trên nhiều máy, nhờ vậy cluster vẫn hoạt động khi một máy hỏng.
+
+## Các component của control plane
+
+| Component | Nhiệm vụ |
+| --- | --- |
+| `kube-apiserver` | Phục vụ Kubernetes API qua HTTPS. Đây là cửa vào của cluster. |
+| `etcd` | Key-value store lưu toàn bộ dữ liệu của cluster. |
+| `kube-scheduler` | Chọn node cho mỗi Pod mới. |
+| `kube-controller-manager` | Chạy các controller. Mỗi controller theo dõi object và làm cho state thực tế khớp với state mong muốn. |
+| `cloud-controller-manager` | Nối cluster với API của cloud provider. Component này không bắt buộc, và cluster đặt trên server riêng của bạn không chạy nó. |
+
+Chỉ `kube-apiserver` đọc và ghi `etcd`. Mọi component khác đọc và thay đổi state thông qua API.
+
+## Các component của node
+
+| Component | Nhiệm vụ |
+| --- | --- |
+| `kubelet` | Agent trên mỗi node. Nó bảo đảm các container của từng Pod đang chạy. |
+| `kube-proxy` | Duy trì network rule trên node để hiện thực Service. Component này không bắt buộc nếu network plugin đã làm việc đó. |
+| Container runtime | Phần mềm chạy container, ví dụ containerd hoặc CRI-O. Kubelet nói chuyện với nó qua Container Runtime Interface (CRI). |
+
+Máy chạy control plane cũng là node. Chúng chạy kubelet và container runtime, vì các tool như kubeadm chạy những component của control plane dưới dạng Pod.
+
+## Addon
+
+Addon là các Pod bổ sung tính năng cho cluster. Hầu hết cluster cần những addon sau:
+
+- **DNS**: CoreDNS cấp DNS name cho mọi Service.
+- **Network plugin**: một CNI plugin cấp IP address cho từng Pod và kết nối các Pod nằm trên những node khác nhau.
+- **Metrics Server**: thu thập mức dùng CPU và memory cho `kubectl top` và autoscaling.
+
+## Workflow: từ kubectl tới container đang chạy
+
+Cluster hoạt động theo cơ chế **reconciliation**. Bạn khai báo state mong muốn. Các controller so sánh nó với state thực tế rồi sửa phần chênh lệch. Vòng lặp này không bao giờ dừng.
+
+Đây là những gì xảy ra khi bạn tạo một Deployment có ba replica:
+
+```mermaid Điều gì xảy ra sau kubectl apply
+sequenceDiagram
+    actor User
+    participant API as kube-apiserver
+    participant ETCD as etcd
+    participant CM as kube-controller-manager
+    participant SCH as kube-scheduler
+    participant KUBELET as kubelet (node)
+    participant CRI as container runtime
+
+    User->>API: kubectl apply -f deployment.yaml
+    API->>ETCD: Lưu Deployment
+    CM->>API: Watch: có Deployment mới
+    CM->>API: Tạo ReplicaSet, rồi 3 Pod
+    SCH->>API: Watch: Pod chưa có node
+    SCH->>API: Bind từng Pod vào một node
+    KUBELET->>API: Watch: Pod của node này
+    KUBELET->>CRI: Pull image, start container
+    KUBELET->>API: Báo Pod status: Running
+```
+
+<Steps>
+
+### API server kiểm tra và lưu object
+
+`kube-apiserver` authenticate request, kiểm tra user có quyền thực hiện request đó hay không, chạy admission control rồi lưu Deployment vào `etcd`.
+
+### Controller tạo Pod
+
+Deployment controller thấy Deployment mới và tạo một ReplicaSet. ReplicaSet controller tạo ba Pod object. Các Pod này chưa có node nên status của chúng là `Pending`.
+
+### Scheduler chọn node
+
+`kube-scheduler` thấy các Pod có `spec.nodeName` rỗng. Với từng Pod, nó lọc ra các node chạy được Pod đó, chấm điểm rồi ghi node được chọn vào API.
+
+### Kubelet start container
+
+`kubelet` trên mỗi node được chọn thấy Pod mới của mình. Nó yêu cầu container runtime pull image và start container, sau đó báo status của Pod cho API server.
+
+</Steps>
+
+Trong flow này không component nào gọi component khác. Mỗi component **watch** API server và phản ứng khi có thay đổi. Nhờ vậy cluster tự sửa được: khi một node hỏng, các controller thấy thiếu Pod và tạo Pod mới.
+
+## Quan sát một cluster thật
+
+<Lab title="Tìm các component trong cluster của bạn">
+
+Bạn cần một cluster đang chạy và `kubectl`. Xem bài [Các cách dựng cluster](/learn/kubernetes/cluster-setup/setup-options) nếu bạn chưa có cluster.
+
+Liệt kê các node và role của chúng:
+
+```bash
+kubectl get nodes -o wide
+```
+
+Liệt kê các system Pod. Trên cluster dựng bằng kubeadm, kind hoặc minikube, những component của control plane chạy ở đây:
+
+```bash
+kubectl get pods -n kube-system -o wide
+```
+
+Kiểm tra API server có healthy hay không:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+```
+
+Hãy thử trả lời trước khi mở lời giải: Pod nào chạy trên mọi node, Pod nào chỉ chạy trên control plane node?
+
+<Solution>
+
+`kube-proxy` và network plugin chạy trên mọi node, vì chúng do DaemonSet quản lý.
+
+`kube-apiserver`, `etcd`, `kube-scheduler` và `kube-controller-manager` chỉ chạy trên control plane node. Tên Pod của chúng kết thúc bằng tên node, ví dụ `kube-apiserver-cp1`. Đây là các static Pod mà kubelet start từ những file trong `/etc/kubernetes/manifests`.
+
+Bạn không thấy `kubelet` và container runtime trong danh sách này. Chúng chạy dưới dạng systemd service trên node chứ không phải Pod:
+
+```bash
+systemctl status kubelet
+systemctl status containerd
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Trong kỳ thi CKA, nhiều task troubleshooting bắt đầu từ đây. Hãy nhớ mỗi component chạy ở đâu: static Pod manifest nằm trong `/etc/kubernetes/manifests`, còn kubelet là một systemd service mà bạn kiểm tra bằng `systemctl status kubelet` và `journalctl -u kubelet`.
+</Callout>
+
+## Tóm tắt
+
+- Control plane ra quyết định, node chạy container.
+- `kube-apiserver` là component duy nhất nói chuyện với `etcd`, còn mọi component khác nói chuyện với `kube-apiserver`.
+- Các controller, scheduler và kubelet watch API rồi reconcile state thực tế với state mong muốn.
+- Hai bài tiếp theo đi sâu vào từng component của control plane và của node.

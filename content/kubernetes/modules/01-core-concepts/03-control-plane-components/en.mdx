@@ -1,0 +1,264 @@
+---
+title: Control Plane Components
+description: Look inside kube-apiserver, etcd, kube-scheduler, and the controller managers, and see how kubeadm runs them as static Pods with ports, Leases, and health checks.
+---
+
+The control plane is the set of components that store the state of the cluster and decide what must change. The lesson [Cluster architecture](/learn/kubernetes/core-concepts/cluster-architecture) named them. This lesson shows what each one does, how kubeadm runs them, and how you check that they work.
+
+## The components and how they connect
+
+```mermaid Every component talks to kube-apiserver, and only kube-apiserver talks to etcd
+flowchart TD
+    clients["kubectl and other clients"] --> api["kube-apiserver<br/>port 6443"]
+    sched["kube-scheduler"] --> api
+    kcm["kube-controller-manager"] --> api
+    ccm["cloud-controller-manager"] --> api
+    kubelet["kubelet on every node"] --> api
+    api --> etcd["etcd<br/>ports 2379-2380"]
+    ccm --> cloud["Cloud provider API"]
+```
+
+No component calls another component directly. Each one reads and writes objects through the API and **watches** for changes. This design makes the components easy to replace and to run in several copies.
+
+## kube-apiserver
+
+`kube-apiserver` serves the Kubernetes API over HTTPS. It is the only component that reads and writes `etcd`. It keeps no state of its own, so you can run several instances behind a load balancer.
+
+### The path of a request
+
+Every request passes the same checks before anything is saved.
+
+```mermaid The path of a write request through kube-apiserver
+flowchart LR
+    client["Client<br/>kubectl, kubelet, controller"] --> authn["Authentication<br/>Who are you?"]
+    authn --> authz["Authorization<br/>May you do this?"]
+    authz --> adm["Admission control<br/>change or reject"]
+    adm --> val["Validation<br/>Are the fields valid?"]
+    val --> etcd["etcd<br/>the object is saved"]
+```
+
+1. **Authentication** finds out who sends the request: a client certificate, a ServiceAccount token, or another method. If no method accepts the request, the answer is `401`. See [Authentication](/learn/kubernetes/security/authentication).
+2. **Authorization** checks that this user may do this action on this resource. Most clusters use RBAC for this. A denied request gets `403`. See [RBAC](/learn/kubernetes/security/rbac).
+3. **Admission control** runs only for requests that create, change, delete, or connect to an object. Admission plugins can change the object, for example add default values, or reject it. Read requests skip this step. See [Admission control](/learn/kubernetes/security/admission-control).
+4. **Validation** checks the object against the rules of its kind. Then the API server writes it to `etcd`.
+
+After the write, the API server sends the change to every component that watches this kind of object.
+
+### API aggregation
+
+The API server can also forward a part of the API to another server. You register that server with an `APIService` object, and `kube-apiserver` proxies the matching path to it. Metrics Server uses this to add the `metrics.k8s.io` API. List the registered APIs with `kubectl get apiservices`.
+
+### Health endpoints
+
+The API server reports its own state on two endpoints:
+
+- `/livez`: the process works. A failure means that it needs a restart.
+- `/readyz`: the server is ready to accept traffic. It fails while the server starts or when it cannot reach `etcd`.
+
+The older `/healthz` endpoint is deprecated. Add `?verbose` to see every single check:
+
+```bash
+kubectl get --raw='/livez'
+kubectl get --raw='/readyz?verbose'
+```
+
+```text
+[+]ping ok
+[+]log ok
+[+]etcd ok
+...
+readyz check passed
+```
+
+When `kubectl` itself does not work, ask the endpoint on the control plane node:
+
+```bash
+curl -k 'https://localhost:6443/livez?verbose'
+```
+
+## etcd
+
+`etcd` is a consistent and highly available key-value store. It holds all cluster data: every Pod, Deployment, Secret, ConfigMap, RBAC rule, and Lease. The other components keep no data that they cannot rebuild from `etcd`.
+
+Several `etcd` members form a cluster and use the **Raft** algorithm. The members elect one leader. A write is accepted only when a majority of the members, the **quorum**, agrees.
+
+| Members | Quorum | Failures the cluster survives |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+A fourth member does not add safety, so run an odd number: three or five. When `etcd` loses its quorum, the cluster cannot change its state. Pods that already run keep running, but nothing new is scheduled and nothing is repaired.
+
+<Callout type="warning" title="Protect and back up etcd">
+All objects, including Secrets, are in etcd. Access to etcd is equal to root access to the cluster, and a lost etcd without a backup is a lost cluster. Take snapshots on a schedule. See [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) and [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+</Callout>
+
+## kube-scheduler
+
+`kube-scheduler` watches for Pods that have no node. For each Pod it works in two steps:
+
+1. **Filtering**: find the nodes that can run the Pod. A node must have enough free CPU and memory for the requests of the Pod and must pass the other constraints.
+2. **Scoring**: rank the nodes that are left. The node with the highest score wins. If several nodes have the same score, the scheduler picks one at random.
+
+Then the scheduler writes the decision to the API. This is called **binding**. The scheduler does not start containers. The kubelet on the chosen node does that. If no node passes the filter, the Pod stays `Pending`. The details are in [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works).
+
+## kube-controller-manager
+
+A **controller** is a loop that never ends: watch the objects, compare the current state with the desired state, act, repeat. `kube-controller-manager` is one binary that runs many controllers in one process.
+
+| Controller | What it does |
+| --- | --- |
+| Deployment | Creates and updates ReplicaSets to roll out a Deployment. |
+| ReplicaSet | Creates and deletes Pods until the number of Pods equals `replicas`. |
+| Node | Watches the heartbeats of the nodes and reacts when a node stops answering. |
+| Job | Creates Pods that run a task to completion. |
+| EndpointSlice | Fills EndpointSlice objects, the link between a Service and its Pods. |
+| ServiceAccount | Creates the `default` ServiceAccount in each new namespace. |
+
+This list is not complete. There are also controllers for namespaces, StatefulSets, DaemonSets, CronJobs, PersistentVolumes, and more. If `kube-controller-manager` is down, the API still answers, but nothing reconciles: a deleted Pod of a Deployment is not replaced.
+
+## cloud-controller-manager
+
+`cloud-controller-manager` holds the controllers that must call the API of a cloud provider:
+
+- The **node controller** adds cloud data to Node objects and deletes the Node object when the server is deleted in the cloud.
+- The **route controller** configures routes in the cloud network so that Pods on different nodes can reach each other.
+- The **service controller** creates a cloud load balancer for a Service of type `LoadBalancer`.
+
+A cluster on your own servers, or a kind or minikube cluster, has no cloud API and does not run this component.
+
+## How kubeadm runs the control plane
+
+kubeadm runs `kube-apiserver`, `etcd`, `kube-scheduler`, and `kube-controller-manager` as **static Pods**. A static Pod is managed by the kubelet of one node, not by the API server. The kubelet reads the manifests from a directory on the disk:
+
+```bash
+sudo ls /etc/kubernetes/manifests
+```
+
+```text
+etcd.yaml  kube-apiserver.yaml  kube-controller-manager.yaml  kube-scheduler.yaml
+```
+
+Facts that matter in daily work:
+
+- The kubelet checks this directory periodically and starts one Pod for each file. When you change a file, the kubelet recreates the Pod with the new settings. When you remove a file, the kubelet stops the Pod.
+- The flags of each component are in the `command` list of its manifest. To change a flag of the API server, you edit `kube-apiserver.yaml`.
+- For each static Pod the kubelet creates a **mirror Pod** in the API, so `kubectl get pods -n kube-system` shows it. The name ends with the node name, for example `kube-apiserver-cp1`. If you delete a mirror Pod with `kubectl`, the container keeps running and the mirror Pod comes back.
+- The Pods use `hostNetwork: true`, so the components listen on the ports of the node itself. They have the labels `tier=control-plane` and `component=<name>`.
+
+Managed services such as EKS, GKE, and AKS run the control plane for you. You do not see these Pods or files there.
+
+<Callout type="exam">
+Before you edit a file in `/etc/kubernetes/manifests`, copy it to a directory outside of it, for example `/root/backup/`. The kubelet runs every file in the manifest directory, so a backup copy in the same directory starts a second, broken Pod. After you save `kube-apiserver.yaml`, `kubectl` fails for a short time while the Pod restarts. Wait, then check with `kubectl get pods -n kube-system`.
+</Callout>
+
+## Ports
+
+| Port | Component | Who connects |
+| --- | --- | --- |
+| 6443 | `kube-apiserver` | Everyone: users, nodes, all components |
+| 2379-2380 | `etcd` (client and peer traffic) | `kube-apiserver` and the other `etcd` members |
+| 10250 | kubelet API | `kube-apiserver`, for logs, `exec`, and port forwarding |
+| 10257 | `kube-controller-manager` | The component itself: health checks and metrics over HTTPS |
+| 10259 | `kube-scheduler` | The component itself: health checks and metrics over HTTPS |
+
+These are the defaults, and every one of them can be changed with a flag. A firewall between the nodes must allow 6443, 2379-2380, and 10250. On a kubeadm cluster, 10257 and 10259 listen only on `127.0.0.1`. Check what listens on a control plane node:
+
+```bash
+sudo ss -tlnp | grep -E ':(6443|2379|2380|10250|10257|10259)\s'
+```
+
+## Leader election with Leases
+
+In a cluster with several control plane nodes, each node runs its own `kube-scheduler` and `kube-controller-manager`. Only one instance of each may act, or two instances would make the same decision twice. The instances use a **Lease** object as a lock:
+
+- The active instance, the leader, writes its name to the Lease and renews it every few seconds.
+- The other instances wait. If the leader stops renewing, another instance takes over the Lease after the lease duration, 15 seconds by default.
+
+```bash
+kubectl get leases -n kube-system
+```
+
+```text
+NAME                                   HOLDER                                                                      AGE
+apiserver-07a5ea9b9b072c4a5f3d1c3702   apiserver-07a5ea9b9b072c4a5f3d1c3702_0c8914f7-0f35-440e-8676-7844977d3a05   3d
+kube-controller-manager                cp1_5a1d0b6e-3c1f-4b7e-9f0a-2d6c8e4b7a10                                    3d
+kube-scheduler                         cp1_c0f3b2a4-8d7e-4c55-b1a9-6e2f0d9c3b21                                    3d
+```
+
+The `HOLDER` column starts with the name of the node where the leader runs. `kube-apiserver` needs no leader, because all instances serve requests at the same time. Each API server only publishes its identity in a Lease named `apiserver-<hash>`. `etcd` does not use Leases. It elects its leader with Raft.
+
+## Practice
+
+<Lab title="Inspect static Pod manifests and component Leases">
+
+Use a kubeadm cluster and work on the control plane node. On a kind cluster, run the `kubectl` commands on your own machine and the other commands in a shell on the node: `docker exec -it kind-control-plane bash`. You are root in that shell, so leave out `sudo`. Use a practice cluster only, because step 5 stops the scheduler for a moment.
+
+1. Find the directory where the kubelet looks for static Pod manifests, and list the files in it.
+2. Find the `etcd` address that `kube-apiserver` uses, and the port that `kube-apiserver` listens on.
+3. Write the holder of the `kube-scheduler` Lease to the file `/tmp/scheduler-leader.txt`.
+4. Show the result of the `etcd` check in the readiness endpoint of the API server.
+5. Stop the `kube-scheduler` static Pod without `kubectl`, confirm that it is gone, and start it again.
+
+<Solution>
+
+Step 1. The kubelet configuration holds the path in `staticPodPath`:
+
+```bash
+sudo grep staticPodPath /var/lib/kubelet/config.yaml
+sudo ls /etc/kubernetes/manifests
+```
+
+Step 2. The flags are in the manifest of the API server:
+
+```bash
+sudo grep -E 'etcd-servers|secure-port' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --etcd-servers=https://127.0.0.1:2379
+    - --secure-port=6443
+```
+
+Step 3. The holder is in `spec.holderIdentity`:
+
+```bash
+kubectl get lease kube-scheduler -n kube-system -o jsonpath='{.spec.holderIdentity}' > /tmp/scheduler-leader.txt
+cat /tmp/scheduler-leader.txt
+```
+
+Step 4. Filter the verbose output:
+
+```bash
+kubectl get --raw='/readyz?verbose' | grep etcd
+```
+
+Step 5. Move the manifest out of the directory. The kubelet stops the Pod and the mirror Pod disappears:
+
+```bash
+sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/
+kubectl get pods -n kube-system -l component=kube-scheduler
+```
+
+While the scheduler is down, new Pods stay `Pending`. Move the file back and wait until the Pod is `Running` again:
+
+```bash
+sudo mv /tmp/kube-scheduler.yaml /etc/kubernetes/manifests/
+kubectl get pods -n kube-system -l component=kube-scheduler --watch
+```
+
+</Solution>
+
+</Lab>
+
+More failure cases of these components are in [Troubleshoot cluster components](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
+
+## Summary
+
+- `kube-apiserver` checks every request in order: authentication, authorization, admission control, validation. Then it writes to `etcd`.
+- `etcd` holds all cluster data and needs a quorum of its members. Back it up.
+- `kube-scheduler` filters and scores nodes and binds each Pod to one node. `kube-controller-manager` runs the control loops that reconcile objects.
+- kubeadm runs the control plane as static Pods from `/etc/kubernetes/manifests`. Edit a manifest and the kubelet recreates the Pod.
+- Default ports: 6443, 2379-2380, 10250, 10257, 10259. Leases in `kube-system` show the leader of the scheduler and the controller manager.

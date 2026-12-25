@@ -1,0 +1,157 @@
+---
+title: Cluster Architecture
+description: See the two parts of a cluster, the control plane and the nodes, and follow a request from kubectl to a running container.
+---
+
+A Kubernetes cluster has two parts. The **control plane** makes decisions about the cluster. The **nodes** run your containers. This lesson shows what runs in each part and how the parts talk to each other.
+
+## The big picture
+
+<Figure
+  src="/images/kubernetes/official/kubernetes-cluster-architecture.svg"
+  alt="A Kubernetes cluster with a control plane and three nodes. The control plane runs kube-apiserver, etcd, kube-scheduler, kube-controller-manager and cloud-controller-manager. Each node runs kubelet, kube-proxy and Pods."
+  caption="Kubernetes cluster architecture"
+  source="Kubernetes documentation: Cluster Architecture"
+  sourceUrl="https://kubernetes.io/docs/concepts/architecture/"
+/>
+
+Read the diagram from left to right:
+
+- The **control plane** stores the state of the cluster and decides what must change.
+- Each **node** is a machine (virtual or physical) that runs Pods. A Pod is a group of one or more containers.
+- Every component talks to **kube-apiserver**. Components do not talk to each other directly.
+
+A cluster needs at least one node to run Pods. Production clusters run the control plane on several machines, so the cluster keeps working when one machine fails.
+
+## Control plane components
+
+| Component | Job |
+| --- | --- |
+| `kube-apiserver` | Serves the Kubernetes API over HTTPS. It is the front door of the cluster. |
+| `etcd` | Key-value store that holds all cluster data. |
+| `kube-scheduler` | Picks a node for each new Pod. |
+| `kube-controller-manager` | Runs controllers. A controller watches objects and works to make the real state match the wanted state. |
+| `cloud-controller-manager` | Connects the cluster to a cloud provider API. It is optional, and clusters on your own servers do not run it. |
+
+Only `kube-apiserver` reads and writes `etcd`. All other components read and change state through the API.
+
+## Node components
+
+| Component | Job |
+| --- | --- |
+| `kubelet` | Agent on each node. It makes sure the containers of each Pod are running. |
+| `kube-proxy` | Maintains network rules on the node to implement Services. It is optional when the network plugin does this job. |
+| Container runtime | Software that runs containers, for example containerd or CRI-O. The kubelet talks to it through the Container Runtime Interface (CRI). |
+
+Control plane machines are also nodes. They run a kubelet and a container runtime, because tools such as kubeadm run the control plane components as Pods.
+
+## Addons
+
+Addons are Pods that add cluster features. Most clusters need these:
+
+- **DNS**: CoreDNS gives a DNS name to every Service.
+- **Network plugin**: a CNI plugin gives each Pod an IP address and connects Pods across nodes.
+- **Metrics Server**: collects CPU and memory usage for `kubectl top` and autoscaling.
+
+## Workflow: from kubectl to a running container
+
+The cluster works by **reconciliation**. You declare the state you want. Controllers compare it with the real state and fix the difference. This loop never stops.
+
+Here is what happens when you create a Deployment with three replicas:
+
+```mermaid What happens after kubectl apply
+sequenceDiagram
+    actor User
+    participant API as kube-apiserver
+    participant ETCD as etcd
+    participant CM as kube-controller-manager
+    participant SCH as kube-scheduler
+    participant KUBELET as kubelet (node)
+    participant CRI as container runtime
+
+    User->>API: kubectl apply -f deployment.yaml
+    API->>ETCD: Save Deployment
+    CM->>API: Watch: new Deployment
+    CM->>API: Create ReplicaSet, then 3 Pods
+    SCH->>API: Watch: Pods with no node
+    SCH->>API: Bind each Pod to a node
+    KUBELET->>API: Watch: Pods for this node
+    KUBELET->>CRI: Pull image, start containers
+    KUBELET->>API: Report Pod status: Running
+```
+
+<Steps>
+
+### The API server checks and saves the object
+
+`kube-apiserver` authenticates the request, checks that the user is allowed to do it, runs admission control, and saves the Deployment in `etcd`.
+
+### Controllers create the Pods
+
+The Deployment controller sees the new Deployment and creates a ReplicaSet. The ReplicaSet controller creates three Pod objects. The Pods have no node yet, so their status is `Pending`.
+
+### The scheduler picks nodes
+
+`kube-scheduler` sees Pods with an empty `spec.nodeName`. For each Pod it filters the nodes that can run it, scores them, and writes the chosen node to the API.
+
+### The kubelet starts the containers
+
+The `kubelet` on each chosen node sees its new Pod. It asks the container runtime to pull the image and start the containers, then reports the Pod status to the API server.
+
+</Steps>
+
+No component calls another component in this flow. Each one **watches** the API server and reacts to changes. This is why the cluster can repair itself: if a node fails, the controllers see that Pods are missing and create new ones.
+
+## Look at a real cluster
+
+<Lab title="Find the components in your cluster">
+
+You need a running cluster and `kubectl`. See [Setup options](/learn/kubernetes/cluster-setup/setup-options) if you do not have one.
+
+List the nodes and their roles:
+
+```bash
+kubectl get nodes -o wide
+```
+
+List the system Pods. On a kubeadm, kind, or minikube cluster, the control plane components run here:
+
+```bash
+kubectl get pods -n kube-system -o wide
+```
+
+Check that the API server is healthy:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+```
+
+Try to answer before you open the solution: which Pods run on every node, and which run only on control plane nodes?
+
+<Solution>
+
+`kube-proxy` and the network plugin run on every node, because a DaemonSet manages them.
+
+`kube-apiserver`, `etcd`, `kube-scheduler`, and `kube-controller-manager` run only on control plane nodes. Their Pod names end with the node name, for example `kube-apiserver-cp1`. These are static Pods that the kubelet starts from files in `/etc/kubernetes/manifests`.
+
+You do not see the `kubelet` or the container runtime in this list. They run as systemd services on the node, not as Pods:
+
+```bash
+systemctl status kubelet
+systemctl status containerd
+```
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+In the CKA exam, many troubleshooting tasks start here. Know where each component runs: static Pod manifests are in `/etc/kubernetes/manifests`, and the kubelet is a systemd service that you check with `systemctl status kubelet` and `journalctl -u kubelet`.
+</Callout>
+
+## Summary
+
+- The control plane decides, the nodes run containers.
+- `kube-apiserver` is the only component that talks to `etcd`, and every other component talks to `kube-apiserver`.
+- Controllers, the scheduler, and the kubelet watch the API and reconcile the real state with the wanted state.
+- The next two lessons look inside the control plane and the node components.
