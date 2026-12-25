@@ -45,7 +45,7 @@ export function SearchResults({ results, activeIndex, label, onHover, onOpen }: 
               <Icon className="mt-1 size-4 shrink-0 text-muted" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-xs text-muted">{result.module}</span>
-                <span className="block truncate text-sm font-semibold">
+                <span className="line-clamp-2 text-sm leading-5 font-semibold sm:line-clamp-1">
                   {result.heading ? `${result.title} › ${result.heading}` : result.title}
                 </span>
                 <span className="line-clamp-1 text-xs leading-5 text-muted">{result.snippet}</span>

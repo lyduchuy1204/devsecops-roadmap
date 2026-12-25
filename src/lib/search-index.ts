@@ -31,7 +31,7 @@ function wordsOutside(snippet: string, text: string): string {
 }
 
 function describe(text: string): Pick<SearchDocument, "snippet" | "words"> {
-  const snippet = shorten(text)
+  const snippet = shorten(text.replace(/\s*\|\s*/g, " "))
   return { snippet, words: wordsOutside(snippet, text) }
 }
 
