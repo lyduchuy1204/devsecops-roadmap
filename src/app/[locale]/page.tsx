@@ -47,7 +47,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
 
   return (
     <>
-      <section className="relative overflow-hidden bg-navy text-white">
+      <section className="relative on-navy overflow-hidden bg-navy text-white">
         <div className="hero-grid absolute inset-0" aria-hidden="true" />
         <div className="container-page relative grid items-center gap-12 py-16 lg:grid-cols-[1.05fr_1fr] lg:py-24">
           <div>
@@ -66,7 +66,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
               </ButtonLink>
               <Link
                 href={`/${locale}/roadmap`}
-                className="inline-flex items-center justify-center rounded-lg border border-white/30 px-5 py-3 text-sm font-semibold transition-colors hover:bg-white/10"
+                className="inline-flex items-center justify-center rounded-lg border border-white/50 px-5 py-3 text-sm font-semibold transition-colors hover:bg-white/10"
               >
                 {dict.home.viewRoadmap}
               </Link>
@@ -182,7 +182,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
       </section>
 
       <section className="container-page">
-        <div className="relative overflow-hidden rounded-3xl bg-navy px-6 py-12 text-white sm:px-12">
+        <div className="relative on-navy overflow-hidden rounded-3xl bg-navy px-6 py-12 text-white sm:px-12">
           <div className="hero-grid absolute inset-0" aria-hidden="true" />
           <div className="relative max-w-2xl">
             <h2 className="text-3xl font-extrabold tracking-tight">{dict.home.communityTitle}</h2>
@@ -195,7 +195,7 @@ export default async function HomePage({ params }: PageProps<"/[locale]">) {
                 href={siteConfig.repoUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center rounded-lg border border-white/30 px-4 py-2.5 text-sm font-semibold transition-colors hover:bg-white/10"
+                className="inline-flex items-center justify-center rounded-lg border border-white/50 px-4 py-2.5 text-sm font-semibold transition-colors hover:bg-white/10"
               >
                 {dict.home.communityRepo}
               </a>
