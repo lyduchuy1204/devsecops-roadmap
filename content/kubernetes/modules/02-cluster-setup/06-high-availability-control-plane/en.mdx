@@ -3,7 +3,7 @@ title: High Availability Control Plane
 description: Run three control plane nodes behind a load balancer with kubeadm. Compare stacked and external etcd, understand quorum, join control plane nodes, and check etcd members.
 ---
 
-The cluster from [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) has one control plane node. If `cp1` fails, nobody can change the cluster, and if its disk dies without an etcd backup, the cluster is lost. A highly available (HA) control plane runs the API server, the scheduler, the controller manager, and etcd on three machines, so one machine can fail.
+The cluster from [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) has one control plane node. If the disk of `cp1` dies without an etcd backup, the cluster is lost. A highly available (HA) control plane runs the API server, the scheduler, the controller manager, and etcd on three machines, so one machine can fail.
 
 ## Why one control plane node is not enough
 
@@ -70,9 +70,11 @@ Requirements from the official guide:
 - It can reach all control plane nodes on port 6443 and accepts traffic on its own listening port.
 - Its address always matches the `controlPlaneEndpoint` of kubeadm.
 
-Common choices on your own servers are **HAProxy with keepalived** (keepalived moves a virtual IP between several HAProxy hosts) and **kube-vip** (one static Pod on each control plane node that manages a virtual IP and balances traffic). In a cloud, use the TCP load balancer of the provider. The lab uses one HAProxy host, `lb`, at `10.0.0.10`. A single load balancer is itself a single point of failure, so production setups run two or more with a virtual IP.
+The lab uses one HAProxy host, `lb`, at `10.0.0.10`. A single load balancer is itself a single point of failure. Production setups run two or more HAProxy hosts, and **keepalived** moves a virtual IP between them. Another choice is **kube-vip**, a static Pod on each control plane node that does both jobs. In a cloud, use the TCP load balancer of the provider.
 
-This HAProxy configuration follows the example of the kubeadm project. It checks `/healthz` on each API server over HTTPS:
+This lesson needs three more machines. Create `cp2` and `cp3` like `cp1`, and prepare them in the same way as in the lesson [Prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). For `lb`, 1 CPU and 1 GB of RAM are enough, and it needs no Kubernetes packages. If your addresses are different, replace `10.0.0.10` to `10.0.0.13` in every file and command of this lesson.
+
+The HAProxy configuration of `lb` is a short form of the example of the kubeadm project:
 
 ```text title="/etc/haproxy/haproxy.cfg"
 global
@@ -80,26 +82,20 @@ global
     daemon
 
 defaults
-    mode                    http
-    log                     global
-    option                  httplog
-    option                  dontlognull
-    option http-server-close
-    option forwardfor       except 127.0.0.0/8
-    option                  redispatch
-    retries                 1
-    timeout http-request    10s
-    timeout queue           20s
-    timeout connect         5s
-    timeout client          35s
-    timeout server          35s
-    timeout http-keep-alive 10s
-    timeout check           10s
+    mode tcp
+    log global
+    option tcplog
+    option dontlognull
+    option redispatch
+    retries 1
+    timeout queue 20s
+    timeout connect 5s
+    timeout client 35s
+    timeout server 35s
+    timeout check 10s
 
 frontend apiserver
     bind *:6443
-    mode tcp
-    option tcplog
     default_backend apiserverbackend
 
 backend apiserverbackend
@@ -107,14 +103,20 @@ backend apiserverbackend
     http-check connect ssl
     http-check send meth GET uri /healthz
     http-check expect status 200
-    mode tcp
     balance roundrobin
     server cp1 10.0.0.11:6443 check verify none
     server cp2 10.0.0.12:6443 check verify none
     server cp3 10.0.0.13:6443 check verify none
 ```
 
-On `lb`, install HAProxy from the distribution packages and copy this file. On RHEL-based systems, SELinux does not allow HAProxy to use port 6443, so run `sudo setsebool -P haproxy_connect_any 1` first. Then check the file and restart the service. `enable --now` is not enough, because Debian and Ubuntu start HAProxy with the default file during the installation:
+Only four places are important:
+
+- `mode tcp` forwards the TLS traffic and does not decrypt it.
+- `bind *:6443` is the port on which the load balancer listens.
+- The three `server` lines list the API servers. `check` turns on the health check for each one.
+- The `http-check` lines define this check: a request to `/healthz` over HTTPS must return the status 200.
+
+On `lb`, install HAProxy with `sudo apt-get install -y haproxy` (`sudo dnf install -y haproxy` on RHEL-based systems) and save this file. On RHEL-based systems, SELinux does not allow HAProxy to use port 6443, so run `sudo setsebool -P haproxy_connect_any 1` first. Then check the file and restart the service. `enable --now` is not enough, because Debian and Ubuntu start HAProxy with the default file during the installation:
 
 ```bash
 sudo haproxy -c -f /etc/haproxy/haproxy.cfg
@@ -122,9 +124,7 @@ sudo systemctl enable haproxy
 sudo systemctl restart haproxy
 ```
 
-The check ends with `Configuration file is valid`. It also warns that it ignores `option forwardfor`, because the frontend and the backend use TCP mode. This does not affect the load balancer.
-
-Then change `/etc/hosts` on every machine so that `k8s-api` points to the load balancer:
+The check prints `Configuration file is valid`. Then change `/etc/hosts` on every machine so that `k8s-api` points to the load balancer:
 
 ```text title="/etc/hosts"
 10.0.0.10 k8s-api
@@ -135,7 +135,7 @@ Then change `/etc/hosts` on every machine so that `k8s-api` points to the load b
 10.0.0.22 worker2
 ```
 
-`cp2` and `cp3` are prepared exactly like `cp1` in the lesson [Prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). Test the path through the load balancer from any node:
+Test the path through the load balancer from any node:
 
 ```bash
 nc -zv -w 2 k8s-api 6443
@@ -159,7 +159,8 @@ sudo kubeadm init \
   --apiserver-advertise-address=10.0.0.11 \
   --upload-certs \
   --pod-network-cidr=192.168.0.0/16 \
-  --kubernetes-version=v1.38.0
+  --service-cidr=10.96.0.0/16 \
+  --kubernetes-version=v1.37.4
 ```
 
 `--upload-certs` encrypts the certificates that all control plane nodes share (the cluster CA, the etcd CA, the front-proxy CA, and the service account keys) and stores them in the Secret `kubeadm-certs` in `kube-system`. The output prints a certificate key and two join commands:
@@ -232,7 +233,7 @@ The Secret `kubeadm-certs` and its decryption key are deleted after two hours. I
 
 ## Check etcd members and the leader
 
-Run `etcdctl` inside the etcd container on any control plane node. The paths are the same as in [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore):
+`etcdctl` is the client of etcd. Run it inside the etcd container on any control plane node. The part `$(sudo crictl ps --name etcd -q)` returns the ID of this container. etcd accepts only TLS connections, so the command needs the CA (`--cacert`), a client certificate (`--cert`), and its key (`--key`):
 
 ```bash
 sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
@@ -297,10 +298,10 @@ Make the control plane highly available:
 
 <Solution>
 
-On every machine, change the `k8s-api` line in `/etc/hosts`:
+On every machine, change the address in the `k8s-api` line of `/etc/hosts`:
 
 ```bash
-sudo sed -i 's/^10\.0\.0\.11 k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
+sudo sed -i 's/^.* k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
 getent hosts k8s-api
 ```
 
