@@ -18,6 +18,7 @@ import {
   lessonPath,
   type Lesson,
 } from "@/lib/content"
+import { loadDiagrams } from "@/lib/diagram/load"
 import { getDictionary } from "@/lib/dictionary"
 import { format } from "@/lib/format"
 import { isLocale, type Locale } from "@/lib/i18n"
