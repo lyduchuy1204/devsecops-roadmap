@@ -30,6 +30,24 @@ Read three parts of the output:
 - **Taints**: `not-ready`, `unreachable`, `unschedulable`, or a pressure taint.
 - **Events**: kubelet restarts and evictions.
 
+This is a node without a heartbeat. The output is shortened, and the two time columns are left out:
+
+```text
+Conditions:
+  Type             Status    Reason              Message
+  ----             ------    ------              -------
+  MemoryPressure   Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  DiskPressure     Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  PIDPressure      Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  Ready            Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+```
+
+`Ready` is `Unknown`, so log in to the node and check the kubelet. In the next example the kubelet runs and reports the problem itself. Only the network plugin is missing, and the other conditions are normal:
+
+```text
+  Ready            False     KubeletNotReady     container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+```
+
 ## Find the cause
 
 <Diagram name="node-not-ready" />
@@ -45,7 +63,39 @@ df -h
 free -m
 ```
 
-`systemctl status` shows `active (running)`, `inactive (dead)`, or `activating (auto-restart)`. The last one means that the service crashes in a loop. `journalctl -u kubelet -e` opens the end of the kubelet log in a pager. Press `q` to leave it before you type the next command. `crictl info` prints the runtime conditions `RuntimeReady` and `NetworkReady`.
+`journalctl -u kubelet -e` opens the end of the kubelet log in a pager. Press `q` to leave it before you type the next command. `crictl info` prints the runtime conditions `RuntimeReady` and `NetworkReady`.
+
+This is the status of a kubelet that starts and stops again and again. The output is shortened:
+
+```text
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/usr/lib/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /usr/lib/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf
+     Active: activating (auto-restart) (Result: exit-code) since Fri 2026-12-25 21:02:42 UTC; 5s ago
+   Main PID: 11324 (code=exited, status=1/FAILURE)
+```
+
+The line `Active` tells you what to do next:
+
+- **`inactive (dead)`**: the service is stopped. Start it.
+- **`activating (auto-restart)`**: the kubelet stops right after its start. The reason is in the log line with `command failed`:
+
+```bash
+journalctl -u kubelet --since "1 minute ago" --no-pager | grep "command failed" | tail -n 1
+```
+
+```text
+E1225 19:34:21.562505   12962 run.go:72] "command failed" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"
+```
+
+- **`active (running)`**, but the node is `Unknown`: the kubelet cannot reach the API server. Its log is long, so search for the address that it calls:
+
+```bash
+journalctl -u kubelet --since "1 minute ago" --no-pager | grep "dial tcp" | tail -n 1
+```
+
+- **`active (running)`**, and the node is `False`: the message of the condition `Ready` has the reason, for example a missing network plugin.
 
 ## Causes and fixes
 
@@ -55,8 +105,8 @@ free -m
 | Wrong path in the systemd drop-in | Status is `activating (auto-restart)`. The log says that the config file does not exist. `status=203/EXEC` means that the path of the `kubelet` binary is wrong. | Fix the drop-in, then `systemctl daemon-reload` and `systemctl restart kubelet`. |
 | Wrong field in `config.yaml` or wrong flag in `kubeadm-flags.env` | The log says that the config file failed to load, or `unknown flag`. | Fix the line, restart the kubelet. |
 | Wrong API server address in `/etc/kubernetes/kubelet.conf` | The kubelet runs, and the log repeats `connection refused` or a timeout between many lines that say `node "worker1" not found`. | Fix the `server:` line, restart the kubelet. |
-| Expired kubelet client certificate | The log says `x509: certificate has expired or is not yet valid`. | See [Cluster certificates](/learn/kubernetes/security/cluster-certificates). |
-| Container runtime down | `systemctl status containerd` is not active, and `crictl info` fails. | `systemctl enable --now containerd` |
+| Expired kubelet client certificate | After a restart of the kubelet, the log says `client certificate in /etc/kubernetes/kubelet.conf is expired`. | See [Cluster certificates](/learn/kubernetes/security/cluster-certificates). |
+| Container runtime down | `systemctl status containerd` is not active, and `crictl info` fails. | `systemctl enable --now containerd`. If it does not start, read `journalctl -u containerd -n 30 --no-pager`. Often `/etc/containerd/config.toml` has a syntax error. |
 | CNI plugin missing | `Ready` is `False` with `cni plugin not initialized`. `/etc/cni/net.d` is empty. | Install or repair the CNI plugin and check its Pod on this node. If you put the files back yourself, run `systemctl restart containerd`. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). |
 | Swap is on, often after a reboot | The kubelet does not start, and the log names swap. | `swapoff -a`, and remove the swap line from `/etc/fstab`. |
 | No network path to the API server | `curl -k https://<api-server>:6443/livez` gets no answer from the node. | Fix the firewall or the route for TCP port 6443. |
@@ -260,6 +310,90 @@ Only DaemonSet Pods remain, and `worker2` shows `Ready,SchedulingDisabled`. Afte
 kubectl uncordon worker2
 kubectl get nodes
 ```
+
+</Solution>
+
+</Lab>
+
+<Callout type="warning" title="Only for a practice cluster">
+The script in the next lab breaks a node on purpose. Never run it on a cluster that other people use.
+</Callout>
+
+<Lab title="Find a random fault on a worker node">
+
+In the lab above, the commands show you the fault. This script picks one of five faults and does not say which one. It changes only the files in its first lines and the services `containerd` and `kubelet`. Before that, it copies the files to `/root/break-node-backup`. Save it on `worker1`, and do not read the lines after `case`:
+
+```bash title="/root/break-node.sh"
+#!/usr/bin/env bash
+# bash break-node.sh           breaks this node at random
+# bash break-node.sh 3         repeats fault 3
+# bash break-node.sh restore   puts all files and services back
+set -eu
+kubeconfig=/etc/kubernetes/kubelet.conf
+config=/var/lib/kubelet/config.yaml
+flags=/var/lib/kubelet/kubeadm-flags.env
+cni=/etc/cni/net.d
+backup=/root/break-node-backup
+
+if [ "${1:-}" = restore ]; then
+  cp $backup/kubelet.conf $kubeconfig
+  cp $backup/config.yaml $config
+  cp $backup/kubeadm-flags.env $flags
+  cp $backup/*.conflist $cni/
+  systemctl enable containerd
+  systemctl restart containerd
+  systemctl restart kubelet
+  rm -r $backup
+  exit
+fi
+
+mkdir $backup # stops here if the last round has no "restore"
+cp $kubeconfig $config $flags $cni/*.conflist $backup/
+
+case ${1:-$((RANDOM % 5 + 1))} in
+  1) systemctl --quiet disable --now containerd ;;
+  2) sed -i 's#\(server: https://.*\):6443#\1:6553#' $kubeconfig ;;
+  3) sed -i 's#pki/ca.crt#pki/ca-old.crt#' $config ;;
+  4) sed -i 's#ARGS="#ARGS="--node-lables=zone=a #' $flags ;;
+  5) rm $cni/*.conflist ;;
+esac
+systemctl restart kubelet
+```
+
+Work as root on `worker1`. Run `kubectl` on `cp1`:
+
+1. Break the node with `bash /root/break-node.sh` and wait until `kubectl get nodes` shows `NotReady`. This takes about a minute.
+2. Find the fault and bring the node back to `Ready`. The services must also start after a reboot.
+3. Compare your repair with the backup. `diff` prints nothing when the files are the same as before, and both services must be `enabled`:
+
+   ```bash
+   diff /root/break-node-backup/kubelet.conf /etc/kubernetes/kubelet.conf
+   diff /root/break-node-backup/config.yaml /var/lib/kubelet/config.yaml
+   diff /root/break-node-backup/kubeadm-flags.env /var/lib/kubelet/kubeadm-flags.env
+   systemctl is-enabled containerd kubelet
+   ```
+
+4. End the round with `bash /root/break-node.sh restore`. This command puts everything back, so it also helps when you are stuck. Then start the next round.
+
+<Solution>
+
+Start with `kubectl describe node worker1`, then `systemctl status kubelet` on the node.
+
+| Fault | Symptom | Reason | Repair |
+| --- | --- | --- | --- |
+| 1 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `validate CRI v1 runtime API for endpoint`. `systemctl status containerd` shows `inactive (dead)` and `disabled`. | `systemctl enable --now containerd` |
+| 2 | `Ready` is `Unknown`. The kubelet is `active (running)`. | `connection refused` with the port `6553` | `server: https://k8s-api:6443` in `/etc/kubernetes/kubelet.conf`, then `systemctl restart kubelet` |
+| 3 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `open /etc/kubernetes/pki/ca-old.crt: no such file or directory` | `clientCAFile: /etc/kubernetes/pki/ca.crt` in `/var/lib/kubelet/config.yaml`, then `systemctl restart kubelet` |
+| 4 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `unknown flag: --node-lables` | Remove the flag from `/var/lib/kubelet/kubeadm-flags.env`, then `systemctl restart kubelet` |
+| 5 | `Ready` is `False` with `cni plugin not initialized`. The kubelet is `active (running)`. | `/etc/cni/net.d` has no `.conflist` file. | Create the Calico Pod of this node again, see below. |
+
+For fault 5, the Calico Pod writes the file when it starts. So delete the Pod of `worker1`, and the DaemonSet creates a new one:
+
+```bash
+kubectl -n calico-system delete pod -l k8s-app=calico-node --field-selector spec.nodeName=worker1
+```
+
+To train one fault again, give its number to the script, for example `bash /root/break-node.sh 3`.
 
 </Solution>
 
