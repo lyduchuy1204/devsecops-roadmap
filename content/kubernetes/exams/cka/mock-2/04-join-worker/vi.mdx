@@ -1,0 +1,43 @@
+---
+title: Đưa một worker vào cluster
+---
+
+Máy `ops-worker` vừa được sửa xong. Trước khi sửa, một quản trị viên đã chạy `kubeadm reset` trên máy này và xóa Node object của nó. Token cũ dùng để join node không còn nữa.
+
+1. Tạo một token mới để join node trên control plane node `ops-control-plane`.
+2. Đưa `ops-worker` vào cluster bằng kubeadm. Khi bạn làm xong, node phải ở trạng thái `Ready`.
+3. Pod của Deployment `pulse` trong namespace `kivu` đang `Pending` vì cluster không có worker nào. Pod này phải chạy trên `ops-worker`.
+
+Các node của lab này là container, nên `kubeadm join` cần flag `--ignore-preflight-errors=all`. Đừng thay đổi taint của control plane node.
+
+<Solution>
+
+Xem trạng thái hiện tại. Cluster chỉ có một node, còn Pod thì đang chờ.
+
+```bash
+kubectl get nodes
+kubectl -n kivu get pods
+```
+
+Muốn join, bạn cần ba thứ: địa chỉ của API server, một token và hash của CA certificate. `--print-join-command` tạo token rồi in ra lệnh hoàn chỉnh. Trong phòng thi, bạn copy dòng này sang worker. Ở đây lệnh được lưu trong một shell variable, nên bạn không phải copy bằng tay.
+
+```bash
+JOIN="$(docker exec ops-control-plane kubeadm token create --print-join-command)"
+docker exec ops-worker sh -c "$JOIN --ignore-preflight-errors=all"
+```
+
+Token chứng minh với cluster rằng máy này được phép join. Hash chứng minh với máy rằng nó đang nói chuyện với đúng cluster. Sau đó kubelet nhận certificate của riêng mình và tạo Node object.
+
+Node ở trạng thái `NotReady` trong vài giây, cho tới khi DaemonSet của network plugin start xong Pod trên đó.
+
+```bash
+kubectl wait --for=condition=Ready node/ops-worker --timeout=120s
+kubectl -n kivu rollout status deployment/pulse --timeout=120s
+kubectl -n kivu get pods -o wide
+```
+
+Bạn không cần đụng vào Deployment. Khi có node mới tham gia cluster, scheduler sẽ thử lại các Pod đang `Pending`.
+
+Lỗi thường gặp là chạy lệnh join ngay trên control plane node. Hãy nhìn prompt của shell trước khi nhấn Enter. Nếu lệnh join bị lỗi giữa chừng, hãy chạy `kubeadm reset` trên worker rồi làm lại.
+
+</Solution>

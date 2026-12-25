@@ -1,0 +1,53 @@
+---
+title: Gia hạn certificate của API server
+---
+
+Hệ thống monitoring báo rằng serving certificate của API server sẽ hết hạn sau vài ngày nữa. Control plane node là `ops-control-plane`. Mở shell trên node này bằng `docker exec -it ops-control-plane bash`.
+
+1. Trước khi thay đổi bất cứ thứ gì, hãy dùng kubeadm để lấy bảng ngày hết hạn của mọi certificate. Ghi bảng đó vào `~/cka-mock-2/2/expiration.txt` trên máy của bạn.
+2. Gia hạn certificate `apiserver` bằng kubeadm. Không gia hạn certificate nào khác.
+3. API server đang chạy phải dùng certificate mới. Khi bạn làm xong, cluster phải hoạt động bình thường.
+
+<Solution>
+
+kubeadm liệt kê được mọi certificate mà nó quản lý. Hãy chạy lệnh từ máy của bạn để output đi thẳng vào file.
+
+```bash
+docker exec ops-control-plane kubeadm certs check-expiration > ~/cka-mock-2/2/expiration.txt
+cat ~/cka-mock-2/2/expiration.txt
+```
+
+Dòng `apiserver` chỉ còn vài ngày ở cột `RESIDUAL TIME`. Các tên ở cột đầu tiên cũng chính là argument của `kubeadm certs renew`. `renew all` sẽ đổi mọi certificate, và đề bài không cho phép điều đó.
+
+```bash
+docker exec ops-control-plane kubeadm certs renew apiserver
+```
+
+File đã mới, nhưng API server khởi động với certificate cũ. Hãy restart nó. API server là static Pod, nên `kubectl delete pod` không restart được container. Bạn chuyển manifest ra khỏi thư mục, chờ kubelet dừng container, rồi chuyển manifest trở lại.
+
+```bash
+docker exec ops-control-plane mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+docker exec ops-control-plane sh -c 'while crictl ps -q --name kube-apiserver | grep -q .; do sleep 2; done'
+docker exec ops-control-plane mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
+```
+
+`kubectl` có thể không dùng được trong tối đa một phút. Đó là chuyện bình thường. Hãy chờ đến khi API server sẵn sàng trở lại.
+
+```bash
+until kubectl get --raw /readyz 2>/dev/null; do sleep 2; done
+kubectl wait --for=condition=Ready node/ops-control-plane --timeout=60s
+```
+
+Thật ra API server cũng tự nạp serving certificate mới sau khoảng một phút. Nhưng không phải component hay certificate nào cũng như vậy, nên tài liệu kubeadm yêu cầu restart các Pod của control plane sau khi gia hạn. Cứ restart mỗi lần, bạn sẽ không phải nhớ các trường hợp ngoại lệ.
+
+Chứng minh kết quả. Lệnh đầu đọc file, lệnh thứ hai hỏi server đang chạy. Cả hai phải hiện cùng một ngày, một năm tính từ bây giờ.
+
+```bash
+docker exec ops-control-plane openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate
+docker exec ops-control-plane sh -c 'echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate'
+kubectl get nodes
+```
+
+Lỗi thường gặp là chỉ xem `kubeadm certs check-expiration` sau khi gia hạn. Lệnh này đọc các file trên đĩa và không cho biết gì về process đang chạy.
+
+</Solution>

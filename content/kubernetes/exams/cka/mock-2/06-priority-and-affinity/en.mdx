@@ -1,0 +1,80 @@
+---
+title: Priority and placement of a Deployment
+---
+
+The application `mailer` in the namespace `volta` sends messages to customers. It is more important than other workloads, and it must survive the loss of one node. Every node has the label `volta/disk` with the type of its disk.
+
+1. Create a PriorityClass `volta-high` with the value `50000`. It is not the default of the cluster, and its Pods never preempt other Pods.
+2. Create a Deployment `mailer` in `volta` with 4 replicas, the image `busybox:1.36`, and the command `sleep 1d`. Its Pods use `volta-high`.
+3. The Pods may only run on nodes where `volta/disk` is `nvme` or `ssd`.
+4. The Pods are spread over these nodes. The number of Pods on two nodes never differs by more than 1, and a Pod that would break this rule stays `Pending`.
+5. All 4 Pods must be ready.
+
+<Solution>
+
+Look at the labels of the nodes, then create the class. `--preemption-policy=Never` puts the Pods at the front of the scheduling queue, but they never push other Pods off a node.
+
+```bash
+kubectl get nodes -L volta/disk
+kubectl create priorityclass volta-high --value=50000 --preemption-policy=Never --description="Messages to customers"
+```
+
+Generate the Deployment. The rest goes into the Pod template.
+
+```bash
+kubectl -n volta create deployment mailer --image=busybox:1.36 --replicas=4 --dry-run=client -o yaml -- sleep 1d
+```
+
+A `nodeSelector` can only ask for one value of a label. "`nvme` or `ssd`" needs node affinity with the operator `In`. "Must" is `requiredDuringSchedulingIgnoredDuringExecution`, and "stays `Pending`" is `whenUnsatisfiable: DoNotSchedule`.
+
+```yaml title="mailer.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailer
+  namespace: volta
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: mailer
+  template:
+    metadata:
+      labels:
+        app: mailer
+    spec:
+      priorityClassName: volta-high
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: volta/disk
+                    operator: In
+                    values: ["nvme", "ssd"]
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: mailer
+      containers:
+        - name: mailer
+          image: busybox:1.36
+          command: ["sleep", "1d"]
+```
+
+```bash
+kubectl apply -f mailer.yaml
+kubectl -n volta rollout status deployment/mailer --timeout=120s
+kubectl -n volta get pods -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PRIORITY:.spec.priority
+```
+
+Two Pods run on each worker, and each Pod has the priority 50000.
+
+The two rules need each other. Without the node affinity, the control plane node also counts as a place for the spread, although its taint keeps the Pods away. It always has 0 Pods, so each worker may have only 1, and two Pods stay `Pending`.
+
+A common mistake is a `labelSelector` that does not match the labels of the Pods. The scheduler then counts 0 Pods everywhere, and the rule has no effect. There is no error message.
+
+</Solution>

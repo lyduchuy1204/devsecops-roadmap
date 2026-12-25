@@ -1,0 +1,65 @@
+---
+title: Kustomize overlay cho production
+---
+
+Thư mục `~/cka-mock-2/3/base` chứa kustomization của ứng dụng `catalog`. Container của ứng dụng đọc environment variable từ ConfigMap `catalog-config`, nhưng ConfigMap này không có trong base. Đừng sửa các file trong `base`.
+
+1. Tạo một overlay trong thư mục `~/cka-mock-2/3/overlays/prod`. Overlay dùng base nói trên và đặt mọi object vào namespace `tahoe` đã có sẵn.
+2. Deployment `catalog` có 2 replica và dùng image `nginx:1.29`.
+3. Mọi object và các Pod đều có label `env=prod`.
+4. Overlay sinh ra ConfigMap `catalog-config` với `LOG_LEVEL=warn` và `CACHE_TTL=120`.
+5. Apply overlay. Cả hai Pod phải ready.
+
+<Solution>
+
+Hãy đọc base trước. Bạn cần biết tên của Deployment và tên image, vì overlay sẽ nhắc tới chúng.
+
+```bash
+kubectl kustomize base
+```
+
+Mỗi yêu cầu ứng với một field của `kustomization.yaml`, không cần patch nào. Đường dẫn tới base được tính từ thư mục của overlay.
+
+```yaml title="overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: tahoe
+resources:
+  - ../../base
+labels:
+  - pairs:
+      env: prod
+    includeTemplates: true
+images:
+  - name: nginx
+    newTag: "1.29"
+replicas:
+  - name: catalog
+    count: 2
+configMapGenerator:
+  - name: catalog-config
+    literals:
+      - LOG_LEVEL=warn
+      - CACHE_TTL=120
+```
+
+`includeTemplates: true` thêm label vào cả Pod template. Nếu thiếu dòng này, các object có label nhưng Pod thì không.
+
+Đọc kết quả trước khi apply. ConfigMap được sinh ra có một chuỗi hash ở cuối tên, và `configMapRef` trong Deployment cũng mang đúng tên đó.
+
+```bash
+kubectl kustomize overlays/prod
+kubectl apply -k overlays/prod
+kubectl -n tahoe rollout status deployment/catalog --timeout=120s
+```
+
+Kiểm tra label và environment variable của container.
+
+```bash
+kubectl -n tahoe get deployment,service,configmap,pod --show-labels
+kubectl -n tahoe exec deployment/catalog -- printenv LOG_LEVEL CACHE_TTL
+```
+
+Lỗi thường gặp là tạo ConfigMap bằng `kubectl create configmap`. Pod vẫn chạy, nhưng overlay chưa đầy đủ, và khi bạn đổi một giá trị thì không có rollout nào bắt đầu. Với generator, giá trị mới tạo ra tên mới, và Deployment sẽ thay các Pod của nó.
+
+</Solution>

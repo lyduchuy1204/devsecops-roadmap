@@ -1,0 +1,56 @@
+---
+title: Chọn đúng NetworkPolicy
+---
+
+NetworkPolicy `default-deny` chặn mọi traffic đi vào namespace `onega`. Pod `ledger` chạy trong namespace đó, phía sau Service `ledger`. Giờ có một nhóm Pod cần truy cập vào đây.
+
+1. Các Pod có label `role=checkout` trong namespace `onega-web` mở được `http://ledger.onega`.
+2. Không Pod nào khác truy cập được `ledger`, và không port nào khác của `ledger` được mở.
+3. Trong `~/cka-mock-2/8/` có ba file: `policy-1.yaml`, `policy-2.yaml` và `policy-3.yaml`. Chỉ một file cho phép đúng những truy cập nêu trên. Hãy apply file đó và giữ nguyên nội dung. Đừng thay đổi `default-deny`.
+4. Ghi tên file bạn đã apply vào `~/cka-mock-2/8/answer.txt`.
+
+Để bạn kiểm thử, Pod `checkout` và `report` chạy sẵn trong `onega-web`, còn Pod `audit` chạy trong `onega`.
+
+<Solution>
+
+Trước hết hãy thu thập thông tin: label của các Pod và port mà Pod lắng nghe.
+
+```bash
+kubectl get pods -n onega --show-labels
+kubectl get pods -n onega-web --show-labels
+kubectl -n onega get service ledger
+kubectl -n onega describe service ledger
+```
+
+Service có port 80, nhưng `TargetPort` của nó là 8080. NetworkPolicy luôn dùng port của Pod, nên file đúng phải cho phép port 8080. Pod `audit` cũng có label `role=checkout`, nhưng nằm sai namespace.
+
+Giờ hãy so sánh các file. Chúng chỉ khác nhau rất ít.
+
+```bash
+diff policy-1.yaml policy-3.yaml
+diff policy-2.yaml policy-3.yaml
+```
+
+- `policy-1.yaml` cho phép port 80. Không container nào lắng nghe ở port này, nên không ai truy cập được.
+- `policy-2.yaml` có dấu gạch đầu dòng trước `podSelector`. Vì vậy rule có hai phần tử, và chúng mang nghĩa OR: mọi Pod của `onega-web`, hoặc các Pod có `role=checkout` trong `onega`. Như vậy là quá rộng.
+- `policy-3.yaml` đặt cả hai selector trong một phần tử. Chúng mang nghĩa AND: các Pod có `role=checkout` và chạy trong `onega-web`.
+
+```bash
+kubectl apply -f policy-3.yaml
+echo policy-3.yaml > answer.txt
+kubectl -n onega describe networkpolicy ledger-access
+```
+
+Policy chỉ cộng thêm quyền truy cập, nên `default-deny` có thể giữ nguyên. Hãy đợi network plugin vài giây rồi kiểm thử bằng request thật. Request đầu tiên phải thành công. Ba request còn lại phải kết thúc bằng timeout.
+
+```bash
+sleep 5
+kubectl -n onega-web exec checkout -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega-web exec report -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega exec audit -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega-web exec checkout -- wget -qO- -T 2 http://ledger.onega:9090
+```
+
+Lỗi thường gặp là chỉ thử những request phải thành công. `policy-2.yaml` cũng qua được bước thử này. Chỉ những request phải thất bại mới cho thấy nó mở quá rộng.
+
+</Solution>

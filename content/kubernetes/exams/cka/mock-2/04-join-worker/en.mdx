@@ -1,0 +1,43 @@
+---
+title: Join a worker to the cluster
+---
+
+The machine `ops-worker` was repaired. Before the repair, an administrator ran `kubeadm reset` on it and deleted its Node object. The old token for joining nodes does not exist any more.
+
+1. Create a new token for joining nodes on the control plane node `ops-control-plane`.
+2. Join `ops-worker` to the cluster with kubeadm. At the end, the node must be `Ready`.
+3. The Pod of the Deployment `pulse` in the namespace `kivu` is `Pending`, because there is no worker. It must run on `ops-worker`.
+
+The nodes of this lab are containers, so `kubeadm join` needs the flag `--ignore-preflight-errors=all`. Do not change the taints of the control plane node.
+
+<Solution>
+
+Look at the current state. The cluster has one node, and the Pod waits.
+
+```bash
+kubectl get nodes
+kubectl -n kivu get pods
+```
+
+A join needs three things: the address of the API server, a token, and the hash of the CA certificate. `--print-join-command` creates a token and prints the complete command. In the exam you copy this line to the worker. Here a shell variable holds it, so you do not copy anything by hand.
+
+```bash
+JOIN="$(docker exec ops-control-plane kubeadm token create --print-join-command)"
+docker exec ops-worker sh -c "$JOIN --ignore-preflight-errors=all"
+```
+
+The token proves to the cluster that the machine may join. The hash proves to the machine that it talks to the right cluster. After that, the kubelet gets its own certificate and creates the Node object.
+
+The node is `NotReady` for some seconds, until the DaemonSet of the network plugin has started its Pod there.
+
+```bash
+kubectl wait --for=condition=Ready node/ops-worker --timeout=120s
+kubectl -n kivu rollout status deployment/pulse --timeout=120s
+kubectl -n kivu get pods -o wide
+```
+
+You do not have to touch the Deployment. The scheduler tries a `Pending` Pod again when a new node joins.
+
+A common mistake is to run the join command on the control plane node. Read the prompt of your shell before you press Enter. If a join fails halfway, run `kubeadm reset` on the worker and start again.
+
+</Solution>

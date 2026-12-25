@@ -1,0 +1,56 @@
+---
+title: Choose the right NetworkPolicy
+---
+
+The NetworkPolicy `default-deny` blocks all incoming traffic in the namespace `onega`. The Pod `ledger` runs there behind the Service `ledger`. Now one group of Pods needs access.
+
+1. Pods with the label `role=checkout` in the namespace `onega-web` can open `http://ledger.onega`.
+2. No other Pod gets access to `ledger`, and no other port of `ledger` is open.
+3. Three files are in `~/cka-mock-2/8/`: `policy-1.yaml`, `policy-2.yaml`, and `policy-3.yaml`. Only one of them gives exactly this access. Apply it without changes. Do not change `default-deny`.
+4. Write the name of the file that you applied to `~/cka-mock-2/8/answer.txt`.
+
+For tests, the Pods `checkout` and `report` run in `onega-web`, and the Pod `audit` runs in `onega`.
+
+<Solution>
+
+Collect the facts first: the labels of the Pods, and the port on which the Pod listens.
+
+```bash
+kubectl get pods -n onega --show-labels
+kubectl get pods -n onega-web --show-labels
+kubectl -n onega get service ledger
+kubectl -n onega describe service ledger
+```
+
+The Service has the port 80, but its `TargetPort` is 8080. A NetworkPolicy always uses the port of the Pod, so the right file must allow 8080. The Pod `audit` also has the label `role=checkout`, but in the wrong namespace.
+
+Now compare the files. The differences are small.
+
+```bash
+diff policy-1.yaml policy-3.yaml
+diff policy-2.yaml policy-3.yaml
+```
+
+- `policy-1.yaml` allows the port 80. No container listens there, so nobody gets access.
+- `policy-2.yaml` has a dash before `podSelector`. This makes two entries, and they mean OR: all Pods of `onega-web`, or Pods with `role=checkout` in `onega`. This is too much.
+- `policy-3.yaml` has both selectors in one entry. They mean AND: Pods with `role=checkout` that run in `onega-web`.
+
+```bash
+kubectl apply -f policy-3.yaml
+echo policy-3.yaml > answer.txt
+kubectl -n onega describe networkpolicy ledger-access
+```
+
+Policies only add access, so `default-deny` can stay as it is. Give the network plugin some seconds, then test with real requests. The first request must work. The other three must end with a timeout.
+
+```bash
+sleep 5
+kubectl -n onega-web exec checkout -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega-web exec report -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega exec audit -- wget -qO- -T 2 http://ledger.onega
+kubectl -n onega-web exec checkout -- wget -qO- -T 2 http://ledger.onega:9090
+```
+
+A common mistake is to test only the access that must work. `policy-2.yaml` passes this test too. Only the requests that must fail show that it opens too much.
+
+</Solution>
