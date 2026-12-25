@@ -26,21 +26,22 @@ No component calls another component directly. Each one reads and writes objects
 
 ### The path of a request
 
-Every request passes the same checks before anything is saved.
+Every write request passes these checks before anything is saved.
 
 ```mermaid The path of a write request through kube-apiserver
 flowchart LR
     client["Client<br/>kubectl, kubelet, controller"] --> authn["Authentication<br/>Who are you?"]
     authn --> authz["Authorization<br/>May you do this?"]
-    authz --> adm["Admission control<br/>change or reject"]
-    adm --> val["Validation<br/>Are the fields valid?"]
-    val --> etcd["etcd<br/>the object is saved"]
+    authz --> mut["Mutating admission<br/>change the object"]
+    mut --> val["Validation<br/>Are the fields valid?"]
+    val --> vadm["Validating admission<br/>allow or reject"]
+    vadm --> etcd["etcd<br/>the object is saved"]
 ```
 
 1. **Authentication** finds out who sends the request: a client certificate, a ServiceAccount token, or another method. If no method accepts the request, the answer is `401`. See [Authentication](/learn/kubernetes/security/authentication).
 2. **Authorization** checks that this user may do this action on this resource. Most clusters use RBAC for this. A denied request gets `403`. See [RBAC](/learn/kubernetes/security/rbac).
-3. **Admission control** runs only for requests that create, change, delete, or connect to an object. Admission plugins can change the object, for example add default values, or reject it. Read requests skip this step. See [Admission control](/learn/kubernetes/security/admission-control).
-4. **Validation** checks the object against the rules of its kind. Then the API server writes it to `etcd`.
+3. **Admission control** runs only for requests that create, change, delete, or connect to an object. Read requests skip this step. It has two phases. In the mutating phase, plugins can change the object, for example add default values. In the validating phase, plugins can only allow or reject it. See [Admission control](/learn/kubernetes/security/admission-control).
+4. **Validation** checks the object against the rules of its kind. It runs between the two admission phases, so it sees the changes of the mutating plugins. When every check passes, the API server writes the object to `etcd`.
 
 After the write, the API server sends the change to every component that watches this kind of object.
 
@@ -235,7 +236,7 @@ Step 4. Filter the verbose output:
 kubectl get --raw='/readyz?verbose' | grep etcd
 ```
 
-Step 5. Move the manifest out of the directory. The kubelet stops the Pod and the mirror Pod disappears:
+Step 5. Move the manifest out of the directory. The kubelet stops the Pod and the mirror Pod disappears. This can take half a minute, so repeat the second command until it lists no Pod:
 
 ```bash
 sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/
@@ -257,7 +258,7 @@ More failure cases of these components are in [Troubleshoot cluster components](
 
 ## Summary
 
-- `kube-apiserver` checks every request in order: authentication, authorization, admission control, validation. Then it writes to `etcd`.
+- `kube-apiserver` checks every write request in order: authentication, authorization, then admission control together with validation. Then it writes to `etcd`.
 - `etcd` holds all cluster data and needs a quorum of its members. Back it up.
 - `kube-scheduler` filters and scores nodes and binds each Pod to one node. `kube-controller-manager` runs the control loops that reconcile objects.
 - kubeadm runs the control plane as static Pods from `/etc/kubernetes/manifests`. Edit a manifest and the kubelet recreates the Pod.

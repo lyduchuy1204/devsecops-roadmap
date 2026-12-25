@@ -26,21 +26,22 @@ Không component nào gọi trực tiếp component khác. Mỗi component đọ
 
 ### Đường đi của một request
 
-Mọi request đều đi qua cùng một chuỗi kiểm tra trước khi bất cứ thứ gì được lưu.
+Mọi request ghi đều đi qua chuỗi kiểm tra sau trước khi bất cứ thứ gì được lưu.
 
 ```mermaid Đường đi của một request ghi qua kube-apiserver
 flowchart LR
     client["Client<br/>kubectl, kubelet, controller"] --> authn["Authentication<br/>Bạn là ai?"]
     authn --> authz["Authorization<br/>Bạn có được phép làm việc này không?"]
-    authz --> adm["Admission control<br/>sửa hoặc từ chối"]
-    adm --> val["Validation<br/>Các field có hợp lệ không?"]
-    val --> etcd["etcd<br/>object được lưu"]
+    authz --> mut["Mutating admission<br/>sửa object"]
+    mut --> val["Validation<br/>Các field có hợp lệ không?"]
+    val --> vadm["Validating admission<br/>cho phép hoặc từ chối"]
+    vadm --> etcd["etcd<br/>object được lưu"]
 ```
 
 1. **Authentication** xác định ai gửi request, dựa vào client certificate, ServiceAccount token hoặc một phương thức khác. Nếu không phương thức nào chấp nhận request, kết quả trả về là `401`. Xem bài [Authentication](/learn/kubernetes/security/authentication).
 2. **Authorization** kiểm tra user này có được thực hiện hành động này trên resource này hay không. Phần lớn cluster dùng RBAC cho việc đó. Request bị từ chối nhận mã `403`. Xem bài [RBAC](/learn/kubernetes/security/rbac).
-3. **Admission control** chỉ chạy với những request tạo, sửa, xóa hoặc connect tới một object. Các admission plugin có thể sửa object, ví dụ thêm giá trị mặc định, hoặc từ chối nó. Request chỉ đọc thì bỏ qua bước này. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
-4. **Validation** đối chiếu object với các quy tắc của kind tương ứng. Sau đó API server ghi object vào `etcd`.
+3. **Admission control** chỉ chạy với những request tạo, sửa, xóa hoặc connect tới một object. Request chỉ đọc thì bỏ qua bước này. Bước này có hai phase. Trong mutating phase, các plugin có thể sửa object, ví dụ thêm giá trị mặc định. Trong validating phase, các plugin chỉ có thể cho phép hoặc từ chối object. Xem bài [Admission Control](/learn/kubernetes/security/admission-control).
+4. **Validation** đối chiếu object với các quy tắc của kind tương ứng. Bước này chạy giữa hai phase của admission, nên nó thấy cả những thay đổi của các mutating plugin. Khi mọi kiểm tra đều đạt, API server ghi object vào `etcd`.
 
 Ghi xong, API server gửi thay đổi tới mọi component đang watch loại object này.
 
@@ -235,7 +236,7 @@ Bước 4. Lọc output ở chế độ verbose:
 kubectl get --raw='/readyz?verbose' | grep etcd
 ```
 
-Bước 5. Chuyển manifest ra khỏi thư mục. Kubelet dừng Pod và mirror Pod biến mất:
+Bước 5. Chuyển manifest ra khỏi thư mục. Kubelet dừng Pod và mirror Pod biến mất. Việc này có thể mất khoảng nửa phút, vì vậy hãy lặp lại lệnh thứ hai cho tới khi nó không liệt kê Pod nào:
 
 ```bash
 sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/
@@ -257,7 +258,7 @@ Bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/tr
 
 ## Tóm tắt
 
-- `kube-apiserver` kiểm tra mọi request theo thứ tự: authentication, authorization, admission control, validation. Sau đó nó ghi vào `etcd`.
+- `kube-apiserver` kiểm tra mọi request ghi theo thứ tự: authentication, authorization, rồi admission control cùng với validation. Sau đó nó ghi vào `etcd`.
 - `etcd` chứa toàn bộ dữ liệu của cluster và cần quorum của các member. Hãy backup nó.
 - `kube-scheduler` lọc và chấm điểm các node rồi bind mỗi Pod vào một node. `kube-controller-manager` chạy các control loop để reconcile object.
 - kubeadm chạy control plane dưới dạng static Pod lấy từ `/etc/kubernetes/manifests`. Bạn sửa manifest thì kubelet tạo lại Pod.
