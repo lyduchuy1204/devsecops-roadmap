@@ -1,85 +1,102 @@
 import { z } from "zod"
 
-const localized = z.object({
-  en: z.string().min(1),
-  vi: z.string().min(1),
+const MIN_QUESTIONS = 3
+const TOTAL_WEIGHT = 100
+
+const text = z.string().regex(/\S/, "must not be empty")
+
+const localized = z.strictObject({
+  en: text,
+  vi: text,
 })
 
-const link = z.object({
-  title: z.string().min(1),
-  url: z.url(),
+const link = z.strictObject({
+  title: text,
+  url: z.url({ protocol: /^https$/, error: "must be a URL that starts with https://" }),
 })
 
-export const trackSchema = z.object({
-  id: z.string().min(1),
+export const trackSchema = z.strictObject({
+  id: text,
   title: localized,
   description: localized,
-  version: z.string().optional(),
+  version: text.optional(),
   officialDocs: z.array(link).default([]),
 })
 
-export const moduleSchema = z.object({
+export const moduleSchema = z.strictObject({
   title: localized,
   description: localized,
 })
 
-export const lessonMetaSchema = z.object({
+export const lessonMetaSchema = z.strictObject({
   minutes: z.number().int().positive(),
-  exams: z.array(z.string()).default([]),
-  references: z.array(link).min(1),
+  exams: z.array(z.string()),
+  references: z.array(link).min(1, "needs at least one official documentation link"),
 })
 
-export const frontmatterSchema = z.object({
-  title: z.string().min(1),
-  description: z.string().min(1),
+export const frontmatterSchema = z.strictObject({
+  title: text,
+  description: text,
 })
 
-export const questionSchema = z.object({
-  question: localized,
-  options: z.array(localized).min(2).max(6),
-  answer: z.array(z.number().int().nonnegative()).min(1),
-  explanation: localized,
-})
+export const questionSchema = z
+  .strictObject({
+    question: localized,
+    options: z.array(localized).min(2).max(6),
+    answer: z.array(z.number().int().nonnegative()).min(1),
+    explanation: localized,
+  })
+  .superRefine(({ options, answer }, context) => {
+    const report = (message: string) => context.addIssue({ code: "custom", path: ["answer"], message })
+    if (new Set(answer).size !== answer.length) report("has an index that is repeated")
+    if (answer.some((index) => index >= options.length)) report("has an index that is out of range")
+    if (new Set(answer).size === options.length) report("marks all options as correct")
+  })
 
-export const quizSchema = z.array(questionSchema)
+export const quizSchema = z.array(questionSchema).min(MIN_QUESTIONS, `needs at least ${MIN_QUESTIONS} questions`)
 
-export const examSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  shortName: z.string().min(1),
-  summary: localized,
-  facts: z.object({
-    durationMinutes: z.number().int().positive(),
-    passingScore: z.number().positive(),
-    format: localized,
-    kubernetesVersion: z.string().optional(),
-  }),
-  links: z.array(link).min(1),
-  domains: z.array(
-    z.object({
-      id: z.string().min(1),
-      name: localized,
-      weight: z.number().positive(),
-      competencies: z.array(
-        z.object({
-          text: localized,
-          lessons: z.array(z.string()).default([]),
-        }),
-      ),
+const domainSchema = z.strictObject({
+  id: text,
+  name: localized,
+  weight: z.number().positive(),
+  competencies: z.array(
+    z.strictObject({
+      text: localized,
+      lessons: z.array(z.string()).default([]),
     }),
   ),
 })
 
-export const roadmapSchema = z.object({
+export const examSchema = z.strictObject({
+  id: text,
+  name: text,
+  shortName: text,
+  summary: localized,
+  facts: z.strictObject({
+    durationMinutes: z.number().int().positive(),
+    passingScore: z.number().positive(),
+    format: localized,
+    kubernetesVersion: text.optional(),
+  }),
+  links: z.array(link).min(1),
+  domains: z.array(domainSchema).superRefine((domains, context) => {
+    const total = domains.reduce((sum, domain) => sum + domain.weight, 0)
+    if (total !== TOTAL_WEIGHT) {
+      context.addIssue({ code: "custom", message: `domain weights add up to ${total}, not ${TOTAL_WEIGHT}` })
+    }
+  }),
+})
+
+export const roadmapSchema = z.strictObject({
   stages: z.array(
-    z.object({
-      id: z.string().min(1),
+    z.strictObject({
+      id: text,
       title: localized,
       description: localized,
       tracks: z.array(
-        z.object({
-          id: z.string().min(1),
-          title: z.string().min(1),
+        z.strictObject({
+          id: text,
+          title: text,
           summary: localized,
           status: z.enum(["available", "planned"]),
           topics: z.array(z.string()).default([]),

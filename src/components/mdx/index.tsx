@@ -10,6 +10,7 @@ import { Tab, Tabs } from "@/components/mdx/Tabs"
 import type { LessonDiagrams } from "@/lib/diagram/load"
 import { getDictionary } from "@/lib/dictionary"
 import type { Locale } from "@/lib/i18n"
+import { labId } from "@/lib/toc"
 
 type HeadingProps = ComponentProps<"h2">
 
@@ -130,7 +131,11 @@ export function getMdxComponents(locale: Locale, diagrams: LessonDiagrams) {
             <FlaskConical className="size-4 text-link" />
             {labels.lab}
           </p>
-          {title ? <p className="mt-1 text-lg font-bold">{title}</p> : null}
+          {title ? (
+            <h3 id={labId(title)} className="mt-1! text-lg!">
+              <a href={`#${labId(title)}`}>{title}</a>
+            </h3>
+          ) : null}
           <div className="mt-3 space-y-4">{children}</div>
         </section>
       )

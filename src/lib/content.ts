@@ -2,7 +2,6 @@ import "server-only"
 
 import fs from "node:fs"
 import path from "node:path"
-import matter from "gray-matter"
 
 import {
   examSchema,
@@ -19,6 +18,7 @@ import {
   type TrackFile,
 } from "@/lib/content-schema"
 import { locales, type Locale, type Localized } from "@/lib/i18n"
+import { parseLessonFile } from "@/lib/lesson-file"
 
 const CONTENT_ROOT = "content"
 const CONTENT_DIR = path.join(process.cwd(), CONTENT_ROOT)
@@ -73,7 +73,7 @@ type Neighbors = {
   next: Lesson | null
 }
 
-const trackCache = new Map<string, Track | null>()
+const trackCache = new Map<string, Track>()
 
 function readJson(file: string): unknown {
   return JSON.parse(fs.readFileSync(file, "utf8"))
@@ -109,7 +109,7 @@ function parseFile<T>(file: string, parse: (data: unknown) => T): T {
 
 function readFrontmatter(file: string) {
   try {
-    return frontmatterSchema.parse(matter(fs.readFileSync(file, "utf8")).data)
+    return frontmatterSchema.parse(parseLessonFile(fs.readFileSync(file, "utf8")).data)
   } catch (error) {
     fail(file, error)
   }
@@ -182,9 +182,11 @@ function loadTrack(trackId: string): Track | null {
 }
 
 export function getTrack(trackId: string): Track | null {
-  if (useCache && trackCache.has(trackId)) return trackCache.get(trackId) ?? null
+  const cached = useCache ? trackCache.get(trackId) : undefined
+  if (cached) return cached
+
   const track = loadTrack(trackId)
-  trackCache.set(trackId, track)
+  if (track) trackCache.set(trackId, track)
   return track
 }
 
@@ -212,7 +214,7 @@ export function getNeighbors(track: Track, lesson: Lesson): Neighbors {
 
 export function getLessonSource(lesson: Lesson, locale: Locale): string {
   const file = path.join(process.cwd(), lesson.dir, `${locale}.mdx`)
-  return matter(fs.readFileSync(file, "utf8")).content
+  return parseLessonFile(fs.readFileSync(file, "utf8")).content
 }
 
 export function lessonPath(lesson: Pick<Lesson, "trackId" | "moduleSlug" | "slug">): string {
