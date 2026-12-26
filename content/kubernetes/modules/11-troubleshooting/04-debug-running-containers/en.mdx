@@ -1,0 +1,372 @@
+---
+title: Debug Running Containers
+description: Look into a container that has no shell or crashes at once with kubectl debug, read files of a node without a login, and test a Pod with port-forward.
+---
+
+`kubectl exec` is enough for most Pods. It fails when the image does not have the tool that you need, and when the container does not run long enough. This lesson shows what to do in both cases with `kubectl debug`. It also shows how to look into a node when you cannot log in to it.
+
+## Which command for which case
+
+<Diagram name="debug-choice" />
+
+`kubectl debug` can do three things: add a container with tools to a running Pod, make a changed copy of a Pod, and start a Pod on a node. The next sections show one real problem for each of them.
+
+## The image has no tools
+
+This nginx has a problem in its configuration. Create the ConfigMap and the Pod:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-conf
+data:
+  default.conf: |
+    server {
+      listen 127.0.0.1:80;
+      root /usr/share/nginx/html;
+    }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+  - name: app
+    image: nginx:1.29
+    volumeMounts:
+    - name: conf
+      mountPath: /etc/nginx/conf.d
+  volumes:
+  - name: conf
+    configMap:
+      name: web-conf
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+```
+
+<Steps>
+
+### See the symptom
+
+The Pod is `Ready`, and its log shows no error. But another Pod cannot connect:
+
+```bash
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://$POD_IP
+```
+
+```text
+wget: can't connect to remote host (10.244.2.2): Connection refused
+```
+
+`Connection refused` means that nothing listens on this address and port. So ask which ports are open in the container. The tool for this question is `netstat -tln`:
+
+```bash
+kubectl exec web -- netstat -tln
+```
+
+```text
+error: Internal error occurred: ... exec: "netstat": executable file not found in $PATH
+```
+
+The image does not have `netstat`. Many images are small on purpose, and some do not even have a shell.
+
+### Add a container with tools
+
+```bash
+kubectl debug web -it --image=busybox:1.36 --target=app -- sh -c 'sleep 2; netstat -tln'
+```
+
+```text
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 127.0.0.1:80            0.0.0.0:*               LISTEN
+```
+
+This command adds an **ephemeral container** to the Pod: a temporary container with your own image. The Pod keeps running. All containers of a Pod share the network, so `netstat` in the new container shows the ports of nginx. `--target=app` lets it also see the processes of the container `app`. The `sleep` gives `kubectl` the time to connect before the output comes.
+
+The column `Local Address` has the answer. nginx listens only on `127.0.0.1`, and this address is reachable only from inside the Pod. `0.0.0.0:80` or `:::80` would mean every address.
+
+### Repair and check
+
+```bash
+sed -i 's/127.0.0.1:80/80/' web.yaml
+kubectl replace --force -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://$POD_IP
+```
+
+Now the command prints the nginx welcome page.
+
+</Steps>
+
+Without a command at the end, you get a shell in the new container. Look around, for example with `ps`, and leave it with `exit`:
+
+```bash
+kubectl debug web -it --image=busybox:1.36 --target=app
+```
+
+Ephemeral containers have limits:
+
+- You cannot change or remove one. It stays in the list of the Pod until the Pod is deleted.
+- The kubelet never restarts it.
+- It has no ports, no probes, and no resource requests.
+- Static Pods do not support it.
+- You need the permission for the subresource `pods/ephemeralcontainers`. The default roles `edit` and `admin` do not include it.
+
+<More title="Security settings of the debug container">
+
+The flag `--profile` chooses a set of security settings. The default is `general`.
+
+| `--profile` | Use it when |
+| --- | --- |
+| `general` | You have no special needs. |
+| `baseline` | The namespace enforces the Pod Security Standard `baseline`. |
+| `restricted` | The namespace enforces the Pod Security Standard `restricted`. |
+| `netadmin` | You need rights on the network, for example to capture packets. |
+| `sysadmin` | You need full root rights. The container is privileged. |
+
+With `restricted`, the container must not run as root, and the `busybox` image runs as root. So choose an image with another user, or set `runAsUser` with the flag `--custom`, which takes a file with a part of a container spec. See [Pod Security Standards](/learn/kubernetes/security/pod-security-standards).
+
+</More>
+
+## The container crashes at once
+
+You cannot look into a container that stops after a moment. This Pod shows the case:
+
+```yaml title="report.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir /data/out 2>/dev/null || exit 4; sleep 3600"]
+```
+
+<Steps>
+
+### See the symptom
+
+Create the Pod, wait about 20 seconds, and read the traces:
+
+```bash
+kubectl apply -f report.yaml
+```
+
+```bash
+kubectl get pod report
+kubectl logs report
+kubectl get pod report -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+```
+
+```text
+NAME     READY   STATUS   RESTARTS      AGE
+report   0/1     Error    2 (19s ago)   20s
+4
+```
+
+The log is empty, and exit code 4 means only that the program chose this number. `kubectl exec` cannot help either, because no container runs.
+
+### Make a copy that keeps running
+
+```bash
+kubectl debug report --copy-to=report-debug --container=app -- sleep 3600
+kubectl wait --for=condition=Ready pod/report-debug --timeout=60s
+```
+
+This creates a second Pod `report-debug`. It is a copy of `report`, but the container `app` runs `sleep 3600` in place of its own command. Now run the first step of the original command by hand:
+
+```bash
+kubectl exec report-debug -- mkdir /data/out
+```
+
+```text
+mkdir: can't create directory '/data/out': No such file or directory
+```
+
+The program wants to write to `/data`, and the image has no such directory. The Pod needs a volume there.
+
+### Repair and check
+
+```yaml title="report.yaml" {11-16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir /data/out 2>/dev/null || exit 4; sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    emptyDir: {}
+```
+
+```bash
+kubectl replace --force -f report.yaml
+kubectl wait --for=condition=Ready pod/report --timeout=60s
+kubectl delete pod report-debug
+```
+
+</Steps>
+
+The copy has no labels and no probes. So no Service sends traffic to it, no probe restarts it, and the original Pod stays as it was. Always delete the copy at the end.
+
+`--copy-to` can change other things too:
+
+| Flags after `--copy-to=<name>` | The copy |
+| --- | --- |
+| `--container=app -- sleep 3600` | runs another command in the container `app` |
+| `--set-image=app=busybox:1.36` | runs another image in the container `app` |
+| `--image=busybox:1.36 --share-processes -it` | has one more container that sees all processes of the Pod |
+
+## The problem is on the node
+
+With a node as the target, `kubectl debug` creates a Pod on this node. The file system of the node is at `/host`. This command reads a file of `kind-worker` without a login:
+
+```bash
+kubectl debug node/kind-worker -it --image=busybox:1.36 -- sh -c 'sleep 2; grep staticPodPath /host/var/lib/kubelet/config.yaml'
+```
+
+```text
+staticPodPath: /etc/kubernetes/manifests
+```
+
+The container also uses the network and the processes of the node, so `netstat` and `ps` show the node and not a Pod. It is not privileged. For commands that need full rights, such as `chroot /host`, add `--profile=sysadmin`.
+
+The Pod stays after the command. Its name starts with `node-debugger-`:
+
+```bash
+kubectl get pods
+kubectl delete $(kubectl get pods -o name | grep node-debugger)
+```
+
+## Test a Pod from your own machine
+
+`kubectl port-forward` connects a port of your machine to a port of a Pod. The traffic goes through the API server, so it needs no Service and no Ingress. Start it in one terminal:
+
+```bash
+kubectl port-forward pod/web 8080:80
+```
+
+Send a request from a second terminal, then stop the first command with Ctrl+C:
+
+```bash
+curl -I http://localhost:8080/
+```
+
+When this request fails, continue inside the Pod. When it works, other Pods may still not reach the application. `port-forward` connects from inside the Pod, so it also works with an application that listens only on `127.0.0.1`. So also call the IP address of the Pod from another Pod, as at the start of this lesson:
+
+- **Another Pod gets no answer.** The application listens only on `127.0.0.1`, or a NetworkPolicy blocks the request.
+- **Another Pod gets an answer, but not through the Service.** The application is fine, and the problem is in the Service. Go on with [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Delete the examples:
+
+```bash
+kubectl delete -f web.yaml -f report.yaml
+```
+
+<Callout type="exam">
+In the exam, try `kubectl exec` first. Use `kubectl debug` when the error says `executable file not found in $PATH`. You do not have to remember the flags: `kubectl debug --help` starts with complete examples for all three cases.
+</Callout>
+
+## Practice
+
+<Lab title="Look into a container without a shell and into a node">
+
+The image of CoreDNS contains only the program itself. Use one CoreDNS Pod of your practice cluster:
+
+1. Show that `kubectl exec` cannot start a shell in the container `coredns`.
+2. Find out on which TCP ports CoreDNS listens. Write the list to `/tmp/coredns-ports.txt`.
+3. Read the line `staticPodPath` from the file `/var/lib/kubelet/config.yaml` of a worker node. Do not log in to the node. Write the line to `/tmp/static-pod-path.txt`.
+4. Read the log of the container `coredns` of this Pod with `crictl` on its node, and write it to `/tmp/coredns.log` on your own machine. Then find the `runtimeType` of the container with `crictl inspect`. This value says which runtime containerd uses to run the container.
+5. Remove the debug containers and Pods that you created.
+
+<Solution>
+
+Take the name of a CoreDNS Pod and try a shell:
+
+```bash
+POD=$(kubectl get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n kube-system $POD -- sh
+```
+
+The error ends with `exec: "sh": executable file not found in $PATH`. So bring your own tools. Without `-it`, `kubectl debug` does not wait, and the output is in the log of the debug container. `-c ports` gives this container a name:
+
+```bash
+kubectl debug -n kube-system $POD --image=busybox:1.36 --target=coredns -c ports -- netstat -tln
+kubectl logs -n kube-system $POD -c ports > /tmp/coredns-ports.txt
+cat /tmp/coredns-ports.txt
+```
+
+```text
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 :::8080                 :::*                    LISTEN
+tcp        0      0 :::8181                 :::*                    LISTEN
+tcp        0      0 :::9153                 :::*                    LISTEN
+tcp        0      0 :::53                   :::*                    LISTEN
+```
+
+If `kubectl logs` reports `ContainerCreating`, wait a few seconds and run it again. CoreDNS answers DNS on port 53. The other ports serve metrics (9153) and the probes (8080 and 8181).
+
+On a node, `kubectl debug` creates a Pod and mounts the file system of the node at `/host`. The second command shows the name of this Pod. Replace `kind-worker` when your node has another name, and read the log when the Pod is `Completed`:
+
+```bash
+kubectl debug node/kind-worker --image=busybox:1.36 -- grep staticPodPath /host/var/lib/kubelet/config.yaml
+kubectl get pods
+kubectl logs <node-debugger-pod> > /tmp/static-pod-path.txt
+cat /tmp/static-pod-path.txt
+```
+
+The file contains `staticPodPath: /etc/kubernetes/manifests`.
+
+For task 4, first find the node of the Pod:
+
+```bash
+kubectl get pod -n kube-system $POD -o jsonpath='{.spec.nodeName}{"\n"}'
+```
+
+On a kind cluster, `docker exec` runs `crictl` on this node. On a kubeadm machine, use `ssh NODE sudo crictl ...`. The first command can list two CoreDNS containers. Take the ID from the line with the name of your Pod:
+
+```bash
+docker exec <node> crictl ps --name coredns
+docker exec <node> crictl inspect <container-id> | grep runtimeType
+docker exec <node> crictl logs <container-id> > /tmp/coredns.log 2>&1
+```
+
+```text
+    "runtimeType": "io.containerd.runc.v2",
+```
+
+An ephemeral container stays until its Pod is deleted. Delete both Pods. The Deployment of CoreDNS creates a new Pod:
+
+```bash
+kubectl delete pod <node-debugger-pod>
+kubectl delete pod -n kube-system $POD
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- `kubectl exec` needs a running container and an image with the tool.
+- `kubectl debug <pod> -it --image=... --target=<container>` adds an ephemeral container with your own tools. It stays until the Pod is deleted.
+- `kubectl debug <pod> --copy-to=<name> --container=<container> -- sleep 3600` makes a copy that keeps running, so you can try the original command by hand.
+- `kubectl debug node/<name>` starts a Pod on a node with the file system of the node at `/host`.
+- `kubectl port-forward` tests one Pod without a Service. Delete copies and node Pods when you finish.
