@@ -1,0 +1,469 @@
+---
+title: Troubleshoot Nodes
+description: Bring a NotReady node back by checking the node condition, the kubelet, containerd, and the CNI plugin. Then free a node under pressure, drain it, and join it again.
+---
+
+This lesson uses the kubeadm cluster of the course with the nodes `cp1`, `worker1`, and `worker2`, not the kind cluster. A node that is `NotReady` gets no new Pods, and after 5 minutes the cluster replaces its Pods on other nodes. The cause is almost always on the node itself. You break `worker1`, find the cause, and bring it back. Then you learn to take a node out of service without a surprise for its Pods.
+
+<Callout type="warning" title="Only for a practice cluster">
+The examples and the labs break a node on purpose. Never run them on a cluster that other people use.
+</Callout>
+
+## One way from the symptom to the repair
+
+Break the node. Run these commands as root on `worker1` (`ssh worker1`, then `sudo -i`):
+
+```bash
+systemctl disable --now kubelet
+sed -i 's#/var/lib/kubelet/config.yaml#/var/lib/kubelet/config.yml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+```
+
+The first command stops the kubelet, and `disable` also keeps it off after a reboot. The second one puts a wrong file name into its start command. Wait about a minute.
+
+<Steps>
+
+### kubectl get nodes: which node?
+
+Run `kubectl` on `cp1`:
+
+```bash
+kubectl get nodes
+```
+
+```text
+NAME      STATUS     ROLES           AGE    VERSION
+cp1       Ready      control-plane   3m7s   v1.37.4
+worker1   NotReady   worker          97s    v1.37.4
+worker2   Ready      worker          97s    v1.37.4
+```
+
+### kubectl describe node: does the kubelet still report?
+
+```bash
+kubectl describe node worker1 | grep -A 8 "^Conditions"
+```
+
+This is the output without the two time columns:
+
+```text
+Conditions:
+  Type                 Status    Reason              Message
+  ----                 ------    ------              -------
+  NetworkUnavailable   False     CalicoIsUp          Calico is running on this node
+  MemoryPressure       Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  DiskPressure         Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  PIDPressure          Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+  Ready                Unknown   NodeStatusUnknown   Kubelet stopped posting node status.
+```
+
+Read the line `Ready`. `Unknown` means that the kubelet does not report anymore. So go to the node and ask the kubelet.
+
+### systemctl status: does the kubelet run?
+
+On `worker1`, as root:
+
+```bash
+systemctl status kubelet --no-pager
+```
+
+```text
+○ kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/usr/lib/systemd/system/kubelet.service; disabled; preset: enabled)
+    Drop-In: /usr/lib/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf
+     Active: inactive (dead)
+```
+
+Below these lines you see the end of the log, which is not needed yet. The service is stopped (`inactive`) and does not start at boot (`disabled`). `enable --now` repairs both. Then look again after some seconds:
+
+```bash
+systemctl enable --now kubelet
+```
+
+```bash
+systemctl status kubelet --no-pager
+```
+
+```text
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/usr/lib/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /usr/lib/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf
+     Active: activating (auto-restart) (Result: exit-code) since Sat 2026-12-26 08:32:30 UTC; 6s ago
+```
+
+`activating (auto-restart)` means that the kubelet stops right after each start. So there is a second fault behind the first one.
+
+### journalctl: why does it stop?
+
+The log of the kubelet is long. The reason is in the line with `command failed`:
+
+```bash
+journalctl -u kubelet --since "1 minute ago" --no-pager | grep "command failed" | tail -n 1
+```
+
+```text
+... "command failed" err="failed to load kubelet config file, path: /var/lib/kubelet/config.yml, error: ... open /var/lib/kubelet/config.yml: no such file or directory"
+```
+
+The kubelet looks for `config.yml`, and this file does not exist.
+
+### Find the wrong line and repair it
+
+`systemctl cat` prints the start command with all its files. The first line of each part is the path of the file:
+
+```bash
+systemctl cat kubelet | grep -E '^#.*kubelet.service|config.yml'
+ls /var/lib/kubelet/config*
+```
+
+```text
+# /usr/lib/systemd/system/kubelet.service
+# /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yml"
+/var/lib/kubelet/config.yaml
+```
+
+The real file is `config.yaml`, and the wrong name is in `10-kubeadm.conf`. Correct it. `daemon-reload` makes systemd read its changed file, and `restart` starts the kubelet with it:
+
+```bash
+sed -i 's#/var/lib/kubelet/config.yml#/var/lib/kubelet/config.yaml#' /usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf
+systemctl daemon-reload
+systemctl restart kubelet
+```
+
+### Check
+
+On `worker1`, the service must run (`active`) and start after a reboot (`enabled`):
+
+```bash
+systemctl is-active kubelet
+systemctl is-enabled kubelet
+```
+
+On `cp1`, the node must be `Ready` again:
+
+```bash
+kubectl get nodes
+```
+
+</Steps>
+
+This is the whole way in one picture. The next sections explain its branches:
+
+<Diagram name="node-not-ready" />
+
+## What the condition Ready tells you
+
+Every 10 seconds, the kubelet tells the API server that it is alive. The control plane turns this into the condition `Ready`:
+
+| `Ready` | Meaning | Where to look |
+| --- | --- | --- |
+| `True` | The kubelet is healthy and accepts Pods. | |
+| `Unknown` | No message from the kubelet for 50 seconds. | The kubelet |
+| `False` | The kubelet runs and reports a problem. | containerd and the CNI plugin |
+
+For the other conditions, such as `MemoryPressure`, it is the other way round: `False` is the good value.
+
+`kubectl get nodes` shows `NotReady` for both `Unknown` and `False`. In both cases the control plane adds a taint to the node. Pods tolerate this taint for 300 seconds. Then they are evicted, and their controllers create new ones on other nodes. See [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations).
+
+## Unknown: ask the kubelet
+
+If you cannot connect with `ssh`, the machine is off or its network is down. Otherwise the line `Active` of `systemctl status kubelet` says what to do:
+
+| `Active` | Meaning | Next step |
+| --- | --- | --- |
+| `inactive (dead)` | The service is stopped. | `systemctl enable --now kubelet` |
+| `activating (auto-restart)` | The kubelet stops after each start. | Log line with `command failed` |
+| `active (running)` | The kubelet runs, but it does not reach the API server. | Log lines with `dial tcp` |
+
+Run the command twice. A kubelet that crashes again and again is `active` for a moment after each start.
+
+For the last case, search the log for the address that the kubelet calls. The address comes from the line `server:` in `/etc/kubernetes/kubelet.conf`. On a healthy node, the first command prints nothing:
+
+```bash
+journalctl -u kubelet --since "1 minute ago" --no-pager | grep "dial tcp" | tail -n 1
+grep server: /etc/kubernetes/kubelet.conf
+```
+
+## False: ask containerd and the CNI plugin
+
+Now the kubelet runs and tells you itself what is missing. The most common message is this one:
+
+```text
+container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+```
+
+To give a Pod its network, containerd needs a configuration file in `/etc/cni/net.d`. Nobody writes this file by hand. On this cluster, Calico writes it: the DaemonSet `calico-node` runs one Pod on each node, and this Pod writes `10-calico.conflist` when it starts. Look at both, the file on `worker1` and the Pod from `cp1`:
+
+```bash
+ls /etc/cni/net.d
+```
+
+```bash
+kubectl -n calico-system get pods -l k8s-app=calico-node -o wide
+```
+
+```text
+NAME                READY   STATUS    RESTARTS   AGE     IP          NODE      NOMINATED NODE   READINESS GATES
+calico-node-6thxr   1/1     Running   0          3m25s   10.0.0.11   cp1       <none>           <none>
+calico-node-82j9p   1/1     Running   0          20s     10.0.0.21   worker1   <none>           <none>
+calico-node-hk28p   1/1     Running   0          2m18s   10.0.0.22   worker2   <none>           <none>
+```
+
+When the file is missing, the repair is a new Pod. Delete the Pod of this node. The DaemonSet creates another one, and it writes the file again:
+
+```bash
+kubectl -n calico-system delete pod -l k8s-app=calico-node --field-selector spec.nodeName=worker1
+```
+
+When the message names the container runtime, check containerd on the node. `crictl info` works only when containerd answers:
+
+```bash
+systemctl status containerd --no-pager
+crictl info | head -n 5
+```
+
+## Causes and repairs
+
+This table is for lookup. After each repair of a file, restart the kubelet:
+
+| What you find | Cause | Repair |
+| --- | --- | --- |
+| `inactive (dead)` | The kubelet is stopped. | `systemctl enable --now kubelet` |
+| `no such file or directory` | A path is wrong in the drop-in or in `config.yaml`. | Correct the path. |
+| `status=203/EXEC` | The drop-in has a wrong path of the program `kubelet`. | Correct the drop-in. |
+| `unknown flag` | A typing error is in `kubeadm-flags.env`. | Correct the flag. |
+| `failed to load kubelet config file`, without `no such file or directory` | A field or the YAML in `config.yaml` is wrong. | Correct the file. |
+| `running with swap on is not supported` | Swap is on, often after a reboot. | `swapoff -a`, and delete the swap line in `/etc/fstab` |
+| `validate CRI v1 runtime API` | containerd does not run. | `systemctl enable --now containerd` |
+| containerd does not start | Often a mistake in `/etc/containerd/config.toml`. | Read `journalctl -u containerd`, correct the file. |
+| `connection refused` with the address of the API server | `server:` in `kubelet.conf` is wrong. | Correct the address or port. |
+| A timeout with the right address | The way to port 6443 is blocked. | Test with `curl -k https://k8s-api:6443/livez`, correct the firewall. |
+| `client certificate ... is expired` | The certificate of the kubelet has expired. | [Repair cluster certificates](/learn/kubernetes/security/repair-cluster-certificates) |
+| `cni plugin not initialized` | `/etc/cni/net.d` has no configuration. | A new Pod of the CNI plugin |
+
+The kubelet gets its settings from five files:
+
+| File | Content |
+| --- | --- |
+| `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | The start command, a systemd drop-in |
+| `/var/lib/kubelet/config.yaml` | The configuration of the kubelet |
+| `/var/lib/kubelet/kubeadm-flags.env` | Extra flags from kubeadm |
+| `/etc/default/kubelet` | Extra flags from the administrator (`KUBELET_EXTRA_ARGS`) |
+| `/etc/kubernetes/kubelet.conf` | The address of the API server and the credentials |
+
+After a change of the drop-in, run `systemctl daemon-reload` and `systemctl restart kubelet`. After a change of the other files, the restart is enough.
+
+## A node under pressure
+
+A node can be `Ready` and still lose Pods. The kubelet watches the memory, the disk, and the number of processes. When one of them runs short, it sets a condition and evicts Pods to protect the node:
+
+| Condition | Default limit on Linux |
+| --- | --- |
+| `MemoryPressure` | Less than 100Mi of free memory |
+| `DiskPressure` | Less than 10% free on the disk of the node, or less than 15% on the disk of the images |
+| `DiskPressure` | Less than 5% free inodes |
+| `PIDPressure` | Too many processes |
+
+The control plane also adds a taint, so no new Pods come to this node. For disk space, the kubelet first deletes stopped containers and unused images. If this is not enough, or if memory is short, it evicts Pods, and it begins with Pods that use more than their requests. This eviction stops the Pod at once, without a grace period, and it ignores PodDisruptionBudgets.
+
+An evicted Pod has the status `Evicted` and the phase `Failed`. Find these Pods, then read the conditions of the node:
+
+```bash
+kubectl get pods -A --field-selector=status.phase=Failed
+kubectl get nodes -o custom-columns='NAME:.metadata.name,MEMORY:.status.conditions[?(@.type=="MemoryPressure")].status,DISK:.status.conditions[?(@.type=="DiskPressure")].status,PID:.status.conditions[?(@.type=="PIDPressure")].status'
+```
+
+```text
+No resources found
+NAME      MEMORY   DISK    PID
+cp1       False    False   False
+worker1   False    False   False
+worker2   False    False   False
+```
+
+On the node, `df -h` shows the disks, and `free -m` shows the memory. `crictl rmi --prune` deletes the images that no container uses:
+
+```bash
+df -h /
+free -m
+crictl rmi --prune
+```
+
+## Take a node out of service
+
+Before you reboot or repair a node, move its Pods away:
+
+```bash
+kubectl drain worker2 --ignore-daemonsets
+kubectl get nodes
+kubectl uncordon worker2
+```
+
+- `drain` first marks the node, so that no new Pods come (`SchedulingDisabled`). Then it evicts the Pods. It waits until they stop, and it respects PodDisruptionBudgets.
+- `uncordon` removes the mark. Pods that moved away do not come back by themselves.
+- `kubectl cordon worker2` only marks the node and leaves its Pods.
+
+`drain` stops with an error when a Pod could be lost or its data could be lost. [Upgrade a cluster](/learn/kubernetes/cluster-setup/cluster-upgrade) explains the flags for each case: `--ignore-daemonsets`, `--delete-emptydir-data`, and `--force`. Use the last two only when the task or the owner of the Pods allows it.
+
+## Join a broken node again
+
+When you cannot repair a node, remove it and join it again. First, on `cp1`, drain it and delete its object. If the kubelet of the node is down, `drain` can wait forever, because nothing stops the Pods there. Then press Ctrl+C and run the second command:
+
+```bash
+kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
+kubectl delete node worker2
+```
+
+Then reset it, as root on `worker2`. `kubeadm reset` asks for a confirmation. It does not delete the CNI configuration, so if the CNI plugin was the problem, also delete `/etc/cni/net.d` and restart containerd:
+
+```bash
+kubeadm reset
+```
+
+Create a new join command, as root on `cp1`. Run the printed command as root on `worker2`:
+
+```bash
+kubeadm token create --print-join-command
+```
+
+The new Node object does not have your old labels. Add them again if you need them.
+
+## Practice
+
+<Lab title="Drain a node that has a Pod without a controller">
+
+Create a Pod on `worker2` that no controller owns:
+
+```bash
+kubectl run bare --image=nginx:1.29 --overrides='{"apiVersion":"v1","spec":{"nodeName":"worker2"}}'
+```
+
+Take `worker2` out of service for a maintenance. At the end, only Pods of DaemonSets run on it, and the node shows `SchedulingDisabled`. You may delete the Pod `bare`. Then put `worker2` back into service.
+
+<Solution>
+
+Look at the Pods of the node, then try the drain without dangerous flags:
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=worker2
+kubectl drain worker2 --ignore-daemonsets
+```
+
+```text
+error: unable to drain node "worker2" due to error: cannot delete Pods that declare no controller (use --force to override): default/bare, continuing command...
+```
+
+A Pod without a controller is gone for good after the drain, because nothing creates it again. So `drain` evicts nothing and asks you to decide. The task allows it, so add `--force`:
+
+```bash
+kubectl drain worker2 --ignore-daemonsets --force
+kubectl get pods -A -o wide --field-selector spec.nodeName=worker2
+kubectl get nodes
+```
+
+If the error names a Pod with local storage, add `--delete-emptydir-data` too. After the maintenance:
+
+```bash
+kubectl uncordon worker2
+kubectl get nodes
+```
+
+</Solution>
+
+</Lab>
+
+<Lab title="Find a random fault on a worker node">
+
+At the start of the lesson, the commands showed you the fault. This script picks one of five faults and does not say which one. It changes only the files in its first lines and the services `containerd` and `kubelet`. Before that, it copies the files to `/root/break-node-backup`. Save it on `worker1`, and do not read the lines after `case`:
+
+```bash title="/root/break-node.sh"
+#!/usr/bin/env bash
+# bash break-node.sh           breaks this node at random
+# bash break-node.sh 3         repeats fault 3
+# bash break-node.sh restore   puts all files and services back
+set -eu
+kubeconfig=/etc/kubernetes/kubelet.conf
+config=/var/lib/kubelet/config.yaml
+flags=/var/lib/kubelet/kubeadm-flags.env
+cni=/etc/cni/net.d
+backup=/root/break-node-backup
+
+if [ "${1:-}" = restore ]; then
+  cp $backup/kubelet.conf $kubeconfig
+  cp $backup/config.yaml $config
+  cp $backup/kubeadm-flags.env $flags
+  cp $backup/*.conflist $cni/
+  systemctl enable containerd
+  systemctl restart containerd
+  systemctl restart kubelet
+  rm -r $backup
+  exit
+fi
+
+mkdir $backup # stops here if the last round has no "restore"
+cp $kubeconfig $config $flags $cni/*.conflist $backup/
+
+case ${1:-$((RANDOM % 5 + 1))} in
+  1) systemctl --quiet disable --now containerd ;;
+  2) sed -i 's#\(server: https://.*\):6443#\1:6553#' $kubeconfig ;;
+  3) sed -i 's#pki/ca.crt#pki/ca-old.crt#' $config ;;
+  4) sed -i 's#ARGS="#ARGS="--node-lables=zone=a #' $flags ;;
+  5) rm $cni/*.conflist ;;
+esac
+systemctl restart kubelet
+```
+
+Work as root on `worker1`. Run `kubectl` on `cp1`:
+
+1. Break the node with `bash /root/break-node.sh` and wait until `kubectl get nodes` shows `NotReady`. This takes about a minute.
+2. Find the fault and bring the node back to `Ready`. The services must also start after a reboot.
+3. Compare your repair with the backup. `diff` prints nothing when the files are the same as before, and both services must be `enabled`:
+
+   ```bash
+   diff /root/break-node-backup/kubelet.conf /etc/kubernetes/kubelet.conf
+   diff /root/break-node-backup/config.yaml /var/lib/kubelet/config.yaml
+   diff /root/break-node-backup/kubeadm-flags.env /var/lib/kubelet/kubeadm-flags.env
+   systemctl is-enabled containerd kubelet
+   ```
+
+4. End the round with `bash /root/break-node.sh restore`. This command puts everything back, so it also helps when you are stuck. Then start the next round.
+
+<Solution>
+
+Start with `kubectl describe node worker1`, then `systemctl status kubelet` on the node.
+
+| Fault | Symptom | Reason | Repair |
+| --- | --- | --- | --- |
+| 1 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `validate CRI v1 runtime API for endpoint`. `systemctl status containerd` shows `inactive (dead)` and `disabled`. | `systemctl enable --now containerd` |
+| 2 | `Ready` is `Unknown`. The kubelet is `active (running)`. | `connection refused` with the port `6553` | `server: https://k8s-api:6443` in `/etc/kubernetes/kubelet.conf`, then `systemctl restart kubelet` |
+| 3 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `open /etc/kubernetes/pki/ca-old.crt: no such file or directory` | `clientCAFile: /etc/kubernetes/pki/ca.crt` in `/var/lib/kubelet/config.yaml`, then `systemctl restart kubelet` |
+| 4 | `Ready` is `Unknown`. The kubelet is in `activating (auto-restart)`. | `command failed` with `unknown flag: --node-lables` | Remove the flag from `/var/lib/kubelet/kubeadm-flags.env`, then `systemctl restart kubelet` |
+| 5 | `Ready` is `False` with `cni plugin not initialized`. The kubelet is `active (running)`. | `/etc/cni/net.d` has no `.conflist` file. | Create the Calico Pod of this node again, see below. |
+
+Fault 5 is the case of the section about the CNI plugin: a new Calico Pod writes the file again.
+
+```bash
+kubectl -n calico-system delete pod -l k8s-app=calico-node --field-selector spec.nodeName=worker1
+```
+
+To train one fault again, give its number to the script, for example `bash /root/break-node.sh 3`.
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+For a broken kubelet, keep one order: `systemctl status kubelet`, `journalctl -u kubelet`, fix the file, `systemctl daemon-reload`, `systemctl restart kubelet`, then `kubectl get nodes`. Use `systemctl enable --now kubelet` so that the service also starts after a reboot. After a drain task, read again whether the task asks you to uncordon the node.
+</Callout>
+
+## Summary
+
+- Start with `kubectl describe node`. `Ready` is `Unknown` when the kubelet does not report, and `False` when it reports a problem.
+- `Unknown`: read `systemctl status kubelet`, then the line with `command failed` in `journalctl -u kubelet`.
+- `False`: check containerd and the CNI plugin. The Pod of the CNI plugin writes the file in `/etc/cni/net.d`.
+- After a change of a systemd file, run `systemctl daemon-reload` before the restart. `systemctl enable` keeps a service on after a reboot.
+- A node under pressure stays `Ready`, gets a taint, and evicts Pods.
+- `drain` moves the Pods away and respects PodDisruptionBudgets. `uncordon` puts the node back into service.
