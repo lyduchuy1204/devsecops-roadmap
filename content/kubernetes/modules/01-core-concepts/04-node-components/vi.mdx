@@ -1,264 +1,424 @@
 ---
 title: Các component của node
-description: Xem những gì chạy trên mỗi node, gồm kubelet, container runtime, kube-proxy và CNI plugin, rồi học cách kiểm tra node bằng kubectl, crictl và systemctl.
+description: Đi theo một Pod trên một node. Xem ai start nó, ai cấp mạng cho nó, cluster biết node còn khỏe bằng cách nào, và tự tay xem từng phần.
 ---
 
-Node là một máy, ảo hoặc vật lý, dùng để chạy Pod. Node nào cũng chạy cùng một nhóm component nhỏ: kubelet, một container runtime, thường có thêm kube-proxy, và một network plugin. Bài này cho thấy từng component làm gì và cách bạn kiểm tra chúng khi node gặp sự cố.
+Node là một máy chạy các Pod. Bốn chương trình chia nhau việc này: kubelet, container runtime, network plugin và kube-proxy.
 
-Hãy chạy các lệnh `kubectl` của bài này trên máy của bạn. Mọi lệnh khác chạy trên một node. Hãy mở một terminal thứ hai với root shell trên một worker node của cluster kind:
+Trong bài này, bạn đặt một Pod lên node `kind-worker` rồi đi theo nó qua từng chương trình. Ở mỗi trạm, bạn xem phần đang làm việc. Cuối bài, bạn dừng kubelet và xem cluster phát hiện ra điều đó như thế nào.
+
+Bạn cần hai terminal. Ở terminal thứ nhất, chạy các lệnh `kubectl` trên máy của bạn. Ở terminal thứ hai, mở một root shell trên node. Mọi lệnh không bắt đầu bằng `kubectl` đều chạy ở đó:
 
 ```bash
 docker exec -it kind-worker bash
 ```
 
-Trên cluster dựng bằng kubeadm, chỉ bước này là khác: bạn chạy `ssh worker1` rồi `sudo -i`.
+Trên cluster kubeadm, chỉ có hai điểm khác. Bạn mở shell bằng `ssh worker1` rồi `sudo -i`, và viết `worker1` ở những chỗ bài này ghi `kind-worker`.
 
-## Các phần của node phối hợp với nhau ra sao
+## Đặt một Pod lên node
+
+Lưu manifest sau:
+
+```yaml title="web.yaml" {8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  nodeName: kind-worker
+  containers:
+    - name: nginx
+      image: nginx:1.27
+```
+
+Bạn đã gặp field `spec.nodeName` trong bài [Cluster Architecture](/learn/kubernetes/core-concepts/cluster-architecture). Bình thường scheduler ghi field này. Ở đây bạn tự ghi, nên Pod chắc chắn chạy trên `kind-worker`.
+
+Tạo Pod. `kubectl wait` kết thúc ngay khi Pod sẵn sàng:
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=120s
+kubectl get pod web -o wide
+```
+
+Output, đã bỏ hai cột cuối:
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE
+web    1/1     Running   0          3s    10.244.2.2   kind-worker
+```
+
+Pod đang chạy và có một IP address. Hãy ghi lại địa chỉ này, lát nữa bạn cần tới nó. Trong bài này, đó là `10.244.2.2`.
+
+Chuyện gì đã diễn ra trên node? Pod đi qua bốn trạm:
 
 <Diagram name="node-components" />
 
-Kubelet và container runtime chạy dưới dạng systemd service trên host. kube-proxy và phần lớn network plugin chạy dưới dạng Pod của DaemonSet, vì vậy kubelet và runtime phải hoạt động trước thì chúng mới start được.
+## Trạm 1: kubelet nhận Pod
 
-## kubelet
+**Kubelet** là agent của Kubernetes trên node. Nó watch API server để tìm những Pod mang tên node của nó. Tìm thấy Pod nào thì nó lo cho Pod đó: nó nhờ container runtime start các container, và start lại khi chúng dừng.
 
-Kubelet là agent của node. Nó đọc phần `spec` của từng Pod, gọi là **PodSpec**, và bảo đảm các container trong đó luôn chạy và khỏe mạnh. Kubelet không quản lý những container do bạn tự start trên node, ví dụ bằng Docker.
-
-### PodSpec đến từ đâu
-
-Kubelet nhận PodSpec từ ba nguồn:
-
-- **API server**: trường hợp thông thường. Kubelet watch những Pod mà scheduler đã bind vào node của nó.
-- **Một thư mục trên đĩa**: các file trong `staticPodPath`. Đây là **static Pod**. Mặc định kubelet kiểm tra thư mục này mỗi 20 giây. kubeadm chạy control plane theo cách này, như bạn đã thấy trong bài [Các component của control plane](/learn/kubernetes/core-concepts/control-plane-components).
-- **Một URL HTTP**: `staticPodURL`. Cách này hiếm khi được dùng.
-
-### Đăng ký, heartbeat và trạng thái node
-
-Khi khởi động, kubelet đăng ký node: nó tạo một Node object mang tên của host. Sau đó nó báo node còn sống theo hai cách:
-
-- Nó gia hạn một object **Lease** mỗi 10 giây. Lease mang tên của node và nằm trong namespace `kube-node-lease`. Mỗi lần cập nhật Lease rất nhỏ và tốn ít tài nguyên.
-- Nó cập nhật `status` của Node object khi có thay đổi, và ít nhất 5 phút một lần.
-
-Node controller trong `kube-controller-manager` theo dõi các heartbeat này. Nếu một node không gửi gì trong 50 giây (giá trị mặc định của `node-monitor-grace-period`), controller đặt condition `Ready`, chỉ số sức khỏe chính của node, thành `Unknown` và thêm taint `node.kubernetes.io/unreachable`. **Taint** là một dấu đặt trên node để ngăn Pod chạy ở đó. Pod chỉ chạy được trên node này khi nó có một **toleration** khớp với taint. Control plane node trong cluster của bạn cũng có một taint, nên Pod của bạn chỉ chạy trên hai worker.
-
-Khoảng 5 phút sau đó, các Pod của node này bị **evict**: Kubernetes gỡ chúng khỏi node, còn controller của chúng tạo Pod mới trên những node khác. Nếu node đã chết, các Pod cũ vẫn nằm trong danh sách ở trạng thái `Terminating` cho tới khi node hoạt động trở lại.
-
-`kubectl describe node` hiển thị mọi condition của node:
-
-| Condition | `True` nghĩa là |
-| --- | --- |
-| `Ready` | Node khỏe và chạy được Pod. `False` nghĩa là node không khỏe, `Unknown` nghĩa là không nhận được heartbeat. |
-| `MemoryPressure` | Node sắp hết memory. |
-| `DiskPressure` | Node sắp hết dung lượng đĩa. |
-| `PIDPressure` | Node có quá nhiều process. |
-| `NetworkUnavailable` | Mạng của node chưa được cấu hình đúng. Không phải network plugin nào cũng ghi condition này, nên cluster kind không hiển thị nó. |
-
-### Cấu hình
-
-Trên node dựng bằng kubeadm, kubelet lấy thiết lập từ các file sau:
-
-| File | Nội dung |
-| --- | --- |
-| `/var/lib/kubelet/config.yaml` | Các thiết lập của kubelet, viết dưới dạng manifest có kind `KubeletConfiguration`. File có các field như `staticPodPath` và `containerRuntimeEndpoint`, tức socket của container runtime. |
-| `/var/lib/kubelet/instance-config.yaml` | Chỉ có `containerRuntimeEndpoint` của node này. kubeadm phát hiện socket, ghi vào đây rồi copy giá trị vào `config.yaml`. |
-| `/etc/kubernetes/kubelet.conf` | Một file **kubeconfig**: địa chỉ của API server và credential mà kubelet dùng ở đó. |
-| `/var/lib/kubelet/kubeadm-flags.env` | Các command line flag do kubeadm thêm vào. |
-| `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | Một systemd drop-in, tức file mở rộng một service. Nó khởi động kubelet với các file ở trên. |
-
-Kubelet đọc `config.yaml`, không đọc `instance-config.yaml`. Muốn sửa một thiết lập trên một node, bạn sửa `config.yaml` rồi restart service bằng `systemctl restart kubelet`. `systemctl cat kubelet` in ra service cùng các drop-in của nó, nhờ đó bạn biết kubelet dùng những file nào. Trên node của kind, drop-in nằm trong `/etc/systemd/system/kubelet.service.d`.
-
-Kubelet lắng nghe trên port **10250**. API server kết nối tới port này để phục vụ `kubectl logs`, `kubectl exec` và port forwarding.
-
-### Cgroup driver
-
-Kubelet và container runtime dùng Linux cgroup để giới hạn CPU và memory của container. Cả hai phải dùng cùng một **cgroup driver**. Trên host dùng systemd, đó là driver `systemd`. Với driver khác, sẽ có hai chương trình cùng quản lý cgroup của host, và node có thể không ổn định khi thiếu memory hoặc CPU.
-
-Bạn chỉ cấu hình driver trong container runtime, còn kubelet hỏi runtime về giá trị này. Bài [Chuẩn bị node cho kubeadm](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) hướng dẫn cách cấu hình.
-
-## Container runtime và CRI
-
-Container runtime pull image, tạo container và chạy chúng. Kubelet nói chuyện với runtime qua **Container Runtime Interface (CRI)**, một API trên Unix socket cục bộ. Nhờ có CRI, kubelet làm việc được với mọi runtime hiện thực interface này. Nếu runtime không hỗ trợ CRI phiên bản `v1`, kubelet sẽ không đăng ký node.
-
-| Runtime | CRI socket mặc định |
-| --- | --- |
-| containerd | `unix:///run/containerd/containerd.sock` |
-| CRI-O | `unix:///var/run/crio/crio.sock` |
-| Docker Engine qua cri-dockerd | `unix:///run/cri-dockerd.sock` |
-
-Docker Engine không hiện thực CRI. Trước đây Kubernetes có sẵn một adapter cho nó, tên là dockershim, và đã gỡ bỏ adapter này trong v1.24. Giờ bạn cần một adapter riêng là cri-dockerd. Image build bằng Docker vẫn chạy trên mọi runtime, vì tất cả dùng chung một định dạng image mở (OCI).
-
-### Pod sandbox và pause container
-
-Với mỗi Pod, trước tiên runtime tạo một **sandbox**: các Linux namespace mà mọi container trong Pod dùng chung, chủ yếu là network namespace. (Linux namespace tách các process khỏi nhau. Chúng không liên quan gì tới namespace của Kubernetes.) Các bước luôn giống nhau:
-
-1. Runtime start một container `pause` rất nhỏ để giữ cho sandbox tồn tại.
-2. Nó gọi CNI plugin, plugin này cấp IP address cho sandbox.
-3. Nó start các container ứng dụng của bạn bên trong sandbox.
-
-Vì vậy mọi container trong một Pod dùng chung một IP address và gọi được nhau qua `localhost`.
-
-### crictl
-
-`kubectl` nói chuyện với API server. `crictl` nói chuyện trực tiếp với container runtime trên node. Bạn dùng nó khi API server không hoạt động, hoặc khi cần xem thực sự có gì đang chạy trên một node. Nó đọc socket từ file `/etc/crictl.yaml`. Node của kind đã có sẵn file này. Trên máy của riêng bạn, bạn tự viết file:
-
-```yaml title="/etc/crictl.yaml"
-runtime-endpoint: unix:///run/containerd/containerd.sock
-image-endpoint: unix:///run/containerd/containerd.sock
-timeout: 10
-```
-
-Các lệnh thường dùng:
+Bạn thấy được điều này trong các **event** của Pod. Event là một thông báo ngắn về một bước đã diễn ra. `kubectl describe` in chi tiết của một object, và các event nằm ở cuối output:
 
 ```bash
-crictl ps                       # container đang chạy
-crictl ps -a                    # mọi container, kể cả container đã thoát
-crictl pods                     # các Pod sandbox
-crictl images                   # image có trên node này
-crictl logs <container-id>      # log của một container
-crictl inspect <container-id>   # mọi chi tiết của một container
-crictl info                     # trạng thái và cấu hình của runtime
-```
-
-<Callout type="warning">
-Hãy dùng crictl để xem, không dùng để tạo hay xóa workload. Kubelet làm chủ các container trên node. Nó tạo lại những gì bạn xóa bằng crictl, và xóa các Pod bạn tạo bằng crictl vì API server không biết chúng.
-</Callout>
-
-## kube-proxy
-
-kube-proxy chạy trên mỗi node và biến Service thành network rule. Khi một Pod kết nối tới IP address của một Service, các rule này chuyển packet tới một trong những Pod đứng sau Service. kube-proxy watch các Service và danh sách địa chỉ Pod của chúng (EndpointSlice), rồi cập nhật rule khi có thay đổi.
-
-Các rule nằm trong Linux kernel. **Mode** cho biết chức năng nào của kernel chứa chúng:
-
-| Mode | Trạng thái trong v1.38 |
-| --- | --- |
-| `iptables` | Mặc định trên Linux. |
-| `nftables` | Stable từ v1.33. Cần Linux kernel 5.13 trở lên. Một phiên bản sau sẽ đặt mode này làm mặc định. |
-| `ipvs` | Deprecated từ v1.35. Mode này sẽ bị tắt mặc định trong v1.40 và bị gỡ bỏ trong v1.43. Hãy dùng `nftables` thay thế. |
-| `kernelspace` | Mode duy nhất trên Windows node. |
-
-Vì giá trị mặc định sẽ thay đổi, tài liệu khuyên bạn khai báo mode một cách tường minh. kube-proxy là một DaemonSet trong `kube-system`, còn cấu hình của nó nằm trong một ConfigMap, tức object lưu các thiết lập. kubeadm ghi sẵn `mode: iptables` vào đó. Trên cluster khác, `mode` có thể để trống, nghĩa là dùng giá trị mặc định:
-
-```bash
-kubectl -n kube-system get daemonset kube-proxy
-kubectl -n kube-system get configmap kube-proxy -o yaml | grep 'mode:'
-```
-
-kube-proxy không bắt buộc phải có. Một số network plugin, ví dụ Cilium, tự hiện thực được Service, khi đó node không cần kube-proxy. Cách Service hoạt động được giải thích trong bài [Service](/learn/kubernetes/services-networking/services).
-
-## CNI plugin
-
-Plugin **Container Network Interface (CNI)** cấp IP address cho từng Pod và kết nối các Pod nằm trên những node khác nhau. Kubernetes không kèm sẵn plugin nào. Bạn tự cài một plugin, ví dụ Calico, Cilium hoặc Flannel. Chính container runtime, không phải kubelet, gọi plugin khi tạo một Pod sandbox.
-
-- Cấu hình của plugin: `/etc/cni/net.d/`
-- Binary của plugin: `/opt/cni/bin/`
-
-Chừng nào chưa cài CNI plugin, node vẫn ở trạng thái `NotReady`. Kubernetes gắn taint `node.kubernetes.io/not-ready` lên node như vậy, nên các Pod mới ở trạng thái `Pending`. Chỉ những Pod có toleration khớp và dùng network của host, ví dụ kube-proxy, mới chạy được trên node. Khi vừa dựng xong một cluster bằng kubeadm, hãy kiểm tra điều này trước tiên. Chi tiết có trong bài [Networking model](/learn/kubernetes/services-networking/networking-model).
-
-## Node object: capacity và allocatable
-
-Kubelet báo tài nguyên của node trong Node object:
-
-- **Capacity**: toàn bộ những gì node có, ví dụ 4 CPU, 16 GiB memory và `pods: 110` (giá trị mặc định của `maxPods`).
-- **Allocatable**: phần còn lại dành cho Pod. Kubelet lấy capacity trừ đi ba phần: phần dành riêng cho service của hệ thống (`systemReserved`), phần dành riêng cho Kubernetes (`kubeReserved`) và ngưỡng eviction. Khi memory trống thấp hơn ngưỡng này, kubelet sẽ evict Pod.
-
-Container có thể khai báo lượng CPU và memory mà nó cần. Đó là **request**. **Limit** là mức tối đa mà nó được dùng. Scheduler cộng request của các Pod trên một node và không bao giờ để tổng đó vượt quá **allocatable**.
-
-```bash
-kubectl describe node kind-control-plane
+kubectl describe pod web | grep -A 10 Events
 ```
 
 ```text
-Capacity:
-  cpu:                4
-  memory:             16366480Ki
-  pods:               110
-Allocatable:
-  cpu:                4
-  memory:             16366480Ki
-  pods:               110
-...
-Allocated resources:
-  Resource           Requests    Limits
-  --------           --------    ------
-  cpu                950m (23%)  0 (0%)
-  memory             290Mi (1%)  340Mi (2%)
+Events:
+  Type    Reason   Age   From     Message
+  ----    ------   ----  ----     -------
+  Normal  Pulling  3s    kubelet  spec.containers{nginx}: Pulling image "nginx:1.27"
+  Normal  Pulled   1s    kubelet  spec.containers{nginx}: Successfully pulled image "nginx:1.27" in 2.367s ...
+  Normal  Created  1s    kubelet  spec.containers{nginx}: Container created
+  Normal  Started  1s    kubelet  spec.containers{nginx}: Container started
 ```
 
-Cách đọc các con số:
+Hãy nhìn cột `From`. Bước nào cũng do kubelet làm. Không có scheduler ở đây, vì bạn đã tự chọn node. Nếu node đã có sẵn image thì không có dòng `Pulling`.
 
-- CPU được tính theo phần nghìn: `950m` là 0,95 của một CPU. Các Pod trên node này request 0,95 trong 4 CPU, nên với scheduler còn 3,05 CPU trống.
-- `Ki`, `Mi` và `Gi` là đơn vị của memory. Một `Mi` bằng 1024 `Ki`.
-- Trên node của kind, allocatable bằng capacity, vì kind không đặt ngưỡng eviction cho memory. Trên máy dựng bằng kubeadm, allocatable ít hơn capacity 100 `Mi` memory.
-
-<Callout type="exam">
-Khi một node ở trạng thái `NotReady` trong kỳ thi CKA, hãy `ssh` vào node và kiểm tra theo thứ tự: `systemctl status kubelet`, `journalctl -u kubelet`, `systemctl status containerd`, `crictl ps`. Nguyên nhân thường gặp là kubelet bị dừng, đường dẫn sai trong `/var/lib/kubelet/config.yaml` và runtime bị dừng. Sửa xong, hãy chạy `systemctl enable --now kubelet` để kubelet cũng tự khởi động sau khi reboot.
-</Callout>
-
-## Thực hành
-
-<Lab title="Kiểm tra node bằng kubectl, crictl và systemctl">
-
-Hãy dùng node `kind-worker` của cluster luyện tập. Trên cluster dựng bằng kubeadm, hãy dùng `worker1`.
-
-1. Tìm container runtime và phiên bản của nó, phiên bản kubelet, cùng lượng CPU và memory allocatable của node.
-2. Xác định những condition nào của node đang là `True`.
-3. Trên node, kiểm tra xem hai service `kubelet` và `containerd` có đang chạy và có tự khởi động sau khi reboot hay không.
-4. Trên node, tìm container kube-proxy và hiển thị 5 dòng log cuối của nó bằng crictl. Xem các flag bằng `crictl ps --help` và `crictl logs --help`.
-5. Tìm Lease mang heartbeat của node và thời điểm nó được gia hạn lần gần nhất.
-
-<Solution>
-
-Bước 1. Output dạng wide cho biết các phiên bản. `describe` cho biết allocatable:
+Bản thân kubelet không phải là Pod mà là một systemd service. Trên node, xem trạng thái của nó:
 
 ```bash
-kubectl get node kind-worker -o wide
-kubectl describe node kind-worker | grep -A 6 Allocatable
+systemctl status kubelet --no-pager | head -n 5
 ```
 
-Cột `CONTAINER-RUNTIME` hiển thị giá trị dạng `containerd://2.3.4`, còn cột `VERSION` là phiên bản kubelet.
+```text
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /etc/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf, 11-kind.conf
+     Active: active (running) since Sat 2026-12-26 08:23:54 UTC; 25s ago
+```
 
-Bước 2. Các condition là một bảng trong cùng output đó:
+`active (running)` nghĩa là nó đang hoạt động. Chữ `enabled` đầu tiên nghĩa là nó tự khởi động sau khi reboot.
+
+## Trạm 2: container runtime start container
+
+Kubelet không tự start container. Nó giao việc cho **container runtime**, trên node của bạn là containerd. Hai bên nói chuyện bằng một ngôn ngữ chuẩn là **Container Runtime Interface (CRI)**. Nhờ chuẩn này, Kubernetes dùng được cả những runtime khác, ví dụ CRI-O.
+
+Bạn cũng hỏi được runtime, bằng công cụ `crictl`. `kubectl` hỏi API server, còn `crictl` hỏi thẳng runtime trên node này. Vì vậy nó chạy được cả khi API server không hoạt động. Trên node:
+
+```bash
+crictl ps
+```
+
+```text
+CONTAINER           IMAGE               CREATED                  STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+658605b564a4f       1e5f3c5b981a9       Less than a second ago   Running             nginx               0                   d2a6435e4de75       web                 default
+46e2deba2b054       4626fe10df5b9       22 seconds ago           Running             kindnet-cni         0                   cd7692d3ba698       kindnet-n6qh6       kube-system
+cc412572c8ebf       d6a28daf3e6b0       23 seconds ago           Running             kube-proxy          0                   b636fa30034f2       kube-proxy-jc5hb    kube-system
+```
+
+Đây là toàn bộ container của node: `nginx` của bạn, network plugin và kube-proxy. Cột đầu tiên là container ID.
+
+Thật ra còn một loại container nữa mà `crictl ps` không hiện. Nó tên là `pause`:
+
+```bash
+pgrep -a pause
+```
+
+```text
+350 /pause
+357 /pause
+701 /pause
+```
+
+Mỗi Pod có một `pause`. Để làm gì? Runtime dựng một Pod theo hai bước:
+
+1. Tạo **Pod sandbox**, giống như một căn phòng trống có mạng riêng. `pause` không làm gì cả, nó chỉ giữ cho căn phòng này tồn tại.
+2. Start các container của Pod trong căn phòng đó.
+
+Vì vậy mọi container của một Pod dùng chung một mạng. Chúng có cùng IP address và gọi nhau qua `localhost`. `crictl pods` liệt kê các sandbox.
+
+### Nếu container dừng thì sao
+
+Hãy lén dừng nginx mà không qua Kubernetes. Trên node, dùng ID lấy từ danh sách của bạn:
+
+```bash
+crictl stop <container-id>
+```
+
+Trên máy của bạn, chờ vài giây rồi xem lại Pod:
+
+```bash
+kubectl get pod web -o wide
+```
+
+```text
+NAME   READY   STATUS    RESTARTS     AGE   IP           NODE
+web    1/1     Running   1 (4s ago)   8s    10.244.2.2   kind-worker
+```
+
+`RESTARTS` là `1`. Kubelet phát hiện container đã mất nên bảo containerd start một container mới. Đây vẫn là Pod cũ, trong sandbox cũ, nên IP address không đổi.
+
+<Callout type="warning">
+Hãy dùng `crictl` để xem, đừng dùng để tạo hay xóa container. Bạn xóa container nào thì kubelet tạo lại container đó. Còn Pod hay container do bạn tự tạo bằng `crictl` thì sớm muộn cũng bị kubelet xóa.
+</Callout>
+
+## Trạm 3: network plugin cấp IP address cho Pod
+
+Ai cấp địa chỉ cho Pod? Khi tạo sandbox, containerd gọi **CNI plugin**, tức network plugin của cluster. Plugin gắn cho sandbox một network interface và một IP address. Nó cũng nối các Pod nằm trên những node khác nhau.
+
+CNI plugin cần hai chỗ trên node, một chỗ để file cấu hình và một chỗ để các chương trình của nó:
+
+```bash
+ls /etc/cni/net.d /opt/cni/bin
+```
+
+```text
+/etc/cni/net.d:
+10-kindnet.conflist
+
+/opt/cni/bin:
+host-local
+loopback
+portmap
+ptp
+```
+
+Thử xem mạng có chạy không. Trên node, gọi nginx bằng IP address của Pod bạn vừa tạo:
+
+```bash
+curl -s http://10.244.2.2 | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+kind cài sẵn network plugin cho bạn. kubeadm thì không: trên cluster tự dựng, bạn phải tự cài một plugin, ví dụ Calico. Chừng nào chưa cài, mọi node đều `NotReady` và Pod mới nằm ở `Pending`. Hãy nhớ điểm này, vì đó là thứ cần kiểm tra đầu tiên trên một cluster mới. Bài [Networking model](/learn/kubernetes/services-networking/networking-model) giải thích kỹ hơn.
+
+## Trạm 4: kube-proxy giúp Service hoạt động
+
+Pod đã sẵn sàng, nhưng địa chỉ của nó không ổn định. Khi Pod bị thay, Pod mới có địa chỉ khác. **Service** thì có một địa chỉ không đổi. Trên máy của bạn, tạo một Service cho Pod:
+
+```bash
+kubectl expose pod web --port=80
+kubectl get service web
+```
+
+```text
+NAME   TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)   AGE
+web    ClusterIP   10.96.3.211   <none>        80/TCP    0s
+```
+
+Trên node, gọi địa chỉ trong cột `CLUSTER-IP`. nginx lại trả lời. Nếu bạn không thấy gì, chờ một giây rồi chạy lại lệnh:
+
+```bash
+curl -s http://10.96.3.211 | grep title
+```
+
+Điều này khá lạ, vì không máy nào và không Pod nào có địa chỉ đó. **kube-proxy** làm cho nó hoạt động. Nó chạy trên mọi node và watch các Service. Với mỗi Service, nó ghi các rule vào Linux kernel. Hãy tìm rule của Service bạn vừa tạo:
+
+```bash
+iptables-save | grep default/web | grep DNAT
+```
+
+```text
+-A KUBE-SEP-QHWUG6SOC7OJ2BZK -p tcp -m comment --comment "default/web" -m tcp -j DNAT --to-destination 10.244.2.2:80
+```
+
+Bạn không cần đọc hết dòng này. Hãy nhìn phần cuối: packet được chuyển tới `10.244.2.2:80`, đúng địa chỉ của Pod. Khi Service có Pod khác, kube-proxy đổi rule.
+
+Mặc định kube-proxy ghi rule `iptables`. Bài [Service](/learn/kubernetes/services-networking/services) so sánh mode này với các mode khác.
+
+## Cluster biết node còn khỏe bằng cách nào
+
+Pod đã chạy, nhưng control plane không nhìn được vào bên trong node. Kubelet phải tự báo cáo. Nó làm việc này bằng một **Lease**, một object nhỏ mà chủ của nó phải gia hạn đều đặn. Mỗi node có một Lease, và cứ 10 giây kubelet gia hạn nó một lần. Đó là **heartbeat** của node.
+
+Chạy hai lệnh sau. Đợi 10 giây rồi chạy lại lệnh cuối, bạn sẽ thấy thời gian thay đổi:
+
+```bash
+kubectl get leases -n kube-node-lease
+kubectl get lease kind-worker -n kube-node-lease -o yaml | grep renewTime
+```
+
+```text
+  renewTime: "2026-12-26T08:24:25.654612Z"
+```
+
+Kubelet còn báo tình trạng của node dưới dạng một danh sách **condition**:
 
 ```bash
 kubectl describe node kind-worker | grep -A 7 Conditions
 ```
 
-Trên một node khỏe, chỉ `Ready` là `True`. Mọi condition khác đều là `False`.
+| Condition | `True` nghĩa là |
+| --- | --- |
+| `Ready` | Node chạy được Pod. |
+| `MemoryPressure` | Node gần hết memory trống. |
+| `DiskPressure` | Đĩa gần đầy. |
+| `PIDPressure` | Node có quá nhiều process. |
 
-Bước 3. Trong root shell trên node:
+Trên một node khỏe, chỉ `Ready` là `True`.
+
+Khi heartbeat ngừng, có hai chuyện xảy ra:
+
+1. **Sau khoảng một phút**, `Ready` chuyển thành `Unknown`, và `kubectl get nodes` hiện `NotReady`. Node còn bị gắn một **taint**, tức một dấu ngăn Pod mới tới đó.
+2. **Sau năm phút nữa**, Kubernetes gỡ các Pod của node này, và controller của chúng tạo Pod mới trên những node khác. Việc này gọi là **eviction**.
+
+Control plane node của bạn cũng có một taint. Vì vậy Pod của bạn chỉ chạy trên hai worker. Pod chỉ tới được node có taint khi nó có một **toleration** phù hợp, giống như một giấy phép. Bài [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations) hướng dẫn cách dùng cả hai.
+
+## Node còn bao nhiêu chỗ
+
+Scheduler phải biết node có bao nhiêu CPU và memory. Kubelet cũng báo cáo những con số này:
+
+```bash
+kubectl describe node kind-worker | grep -A 13 Capacity
+```
+
+Đây là những dòng quan trọng:
+
+```text
+Capacity:
+  cpu:                4
+  memory:             16367500Ki
+  pods:               110
+Allocatable:
+  cpu:                4
+  memory:             16367500Ki
+  pods:               110
+```
+
+- **Capacity** là toàn bộ những gì máy có.
+- **Allocatable** là phần mà Pod được dùng. Phần còn lại để dành cho hệ điều hành và kubelet. kind không để dành gì, nên ở đây hai số bằng nhau. Máy dựng bằng kubeadm để dành 100 `Mi` memory (một `Mi` bằng 1024 `Ki`).
+
+Trong manifest, bạn ghi được container cần bao nhiêu CPU và memory. Con số đó là **request** của nó. Scheduler cộng request của mọi Pod trên node. Pod mới chỉ vừa chỗ khi tổng này không vượt quá allocatable. Mức mà Pod thật sự đang dùng không được tính tới. Bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) hướng dẫn cách đặt các con số này.
+
+## Cần tìm gì thì xem ở đâu
+
+Bạn không cần học thuộc bảng này. Hãy quay lại đây khi cần tìm lỗi:
+
+| Thứ cần tìm | Nằm ở đâu |
+| --- | --- |
+| Thiết lập của kubelet | `/var/lib/kubelet/config.yaml` |
+| Địa chỉ và thông tin đăng nhập vào API server | `/etc/kubernetes/kubelet.conf` |
+| systemd khởi động kubelet ra sao | `systemctl cat kubelet` |
+| Log của kubelet | `journalctl -u kubelet` |
+| Socket của containerd | `/run/containerd/containerd.sock` |
+| Thiết lập của `crictl` | `/etc/crictl.yaml` |
+| Network plugin | `/etc/cni/net.d` và `/opt/cni/bin` |
+| Port của kubelet | 10250. API server dùng port này cho `kubectl logs` và `kubectl exec`. |
+
+Sau khi sửa `config.yaml`, hãy restart kubelet bằng `systemctl restart kubelet`.
+
+<Callout type="exam">
+Khi một node `NotReady` trong kỳ thi CKA, hãy `ssh` vào node và kiểm tra theo thứ tự: `systemctl status kubelet`, `journalctl -u kubelet`, `systemctl status containerd`, `crictl ps`. Nguyên nhân thường gặp là kubelet bị dừng, đường dẫn sai trong `/var/lib/kubelet/config.yaml` và runtime bị dừng. Sửa xong, hãy chạy `systemctl enable --now kubelet` để kubelet cũng tự khởi động sau khi reboot.
+</Callout>
+
+<More title="Docker và các container runtime khác">
+
+**Vì sao không thấy Docker.** Docker Engine không hỗ trợ CRI. Trước đây Kubernetes có sẵn một adapter cho nó, tên là dockershim, và đã gỡ bỏ adapter này trong v1.24. Nếu giờ bạn muốn dùng Docker Engine làm runtime, bạn phải cài một adapter riêng là cri-dockerd. Image build bằng Docker thì vẫn chạy trên mọi runtime, vì tất cả dùng chung một định dạng image mở (OCI).
+
+**Kubelet tìm runtime bằng cách nào.** Nó dùng một socket, tức một file trên node. Mỗi runtime có socket riêng:
+
+| Runtime | Socket mặc định |
+| --- | --- |
+| containerd | `unix:///run/containerd/containerd.sock` |
+| CRI-O | `unix:///var/run/crio/crio.sock` |
+| Docker Engine dùng cri-dockerd | `unix:///run/cri-dockerd.sock` |
+
+**Có một thiết lập phải khớp nhau.** Kubelet và runtime đều giới hạn CPU và memory của container bằng Linux cgroup. Cả hai phải dùng cùng một driver cho việc này. Bài [Chuẩn bị node cho kubeadm](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) hướng dẫn cách đặt.
+
+</More>
+
+## Thực hành
+
+<Lab title="Dừng kubelet rồi đưa node trở lại">
+
+Pod `web` vẫn đang chạy trên `kind-worker`. Chỉ làm bài này trên cluster luyện tập.
+
+1. Trên node, kiểm tra xem `kubelet` và `containerd` có đang chạy và có tự khởi động sau khi reboot hay không.
+2. Dừng kubelet bằng `systemctl stop kubelet`. Bao lâu thì `kubectl get nodes` hiện node là `NotReady`? Hãy làm các bước tiếp theo trong vòng năm phút.
+3. Lúc này condition `Ready` có giá trị gì, kèm thông báo nào?
+4. nginx có còn chạy trên node không? Thử cả `kubectl logs web`. Giải thích hai kết quả.
+5. Đưa node về lại `Ready`.
+6. Trên node, hiển thị 5 dòng log cuối của container kube-proxy bằng `crictl`.
+7. Xóa Pod và Service.
+
+<Solution>
+
+Bước 1. Trên node. Lệnh đầu in `active` hai lần, lệnh sau in `enabled` hai lần:
 
 ```bash
 systemctl is-active kubelet containerd
 systemctl is-enabled kubelet containerd
 ```
 
-Mỗi lệnh in một dòng cho từng service: `active` nghĩa là service đang chạy, còn `enabled` nghĩa là nó tự khởi động sau khi reboot.
+Bước 2. Trên node, dừng kubelet:
 
-Bước 4. Lọc container theo tên, rồi đọc log bằng container ID ở cột đầu tiên:
+```bash
+systemctl stop kubelet
+```
+
+Trên máy của bạn, chạy lại lệnh sau vài lần. Sau khoảng một phút, `kind-worker` chuyển sang `NotReady`:
+
+```bash
+kubectl get nodes
+```
+
+```text
+NAME                 STATUS     ROLES           AGE     VERSION
+kind-control-plane   Ready      control-plane   2m27s   v1.37.0
+kind-worker          NotReady   <none>          2m12s   v1.37.0
+kind-worker2         Ready      <none>          2m12s   v1.37.0
+```
+
+Bước 3. `Ready` là `Unknown`, và thông báo là `Kubelet stopped posting node status.`:
+
+```bash
+kubectl describe node kind-worker | grep -A 7 Conditions
+```
+
+Bước 4. Trên node, container vẫn chạy. containerd chạy nó, và việc này không cần tới kubelet:
+
+```bash
+crictl ps --name nginx
+```
+
+Trên máy của bạn, lệnh xem log lại lỗi. API server phải hỏi kubelet để lấy log, qua port 10250:
+
+```bash
+kubectl logs web
+```
+
+```text
+Error from server: Get "https://172.18.0.2:10250/containerLogs/default/web/nginx": dial tcp 172.18.0.2:10250: connect: connection refused
+```
+
+Bước 5. Trên node, start kubelet. Sau vài giây, `kubectl get nodes` lại hiện `Ready`:
+
+```bash
+systemctl start kubelet
+```
+
+Bước 6. Trên node. `--name` lọc danh sách, còn `crictl logs --help` cho biết flag dùng để chọn số dòng:
 
 ```bash
 crictl ps --name kube-proxy
 crictl logs --tail=5 <container-id>
 ```
 
-Bước 5. Trên máy của bạn. Lease mang tên của node:
+Bước 7. Trên máy của bạn:
 
 ```bash
-kubectl get leases -n kube-node-lease
-kubectl get lease kind-worker -n kube-node-lease -o jsonpath='{.spec.renewTime}{"\n"}'
+kubectl delete service web
+kubectl delete pod web
 ```
-
-Chạy lệnh thứ hai hai lần, cách nhau khoảng 10 giây. Giá trị thời gian sẽ khác nhau, vì kubelet gia hạn Lease mỗi 10 giây.
 
 </Solution>
 
 </Lab>
 
-Sự cố của node và việc bảo trì node được trình bày trong bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+Bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes) trình bày thêm nhiều lỗi khác, và cách đưa một node ra khỏi hoạt động.
 
 ## Tóm tắt
 
-- Kubelet chạy PodSpec từ API server và từ các file static Pod, đăng ký node và gửi heartbeat bằng một Lease trong `kube-node-lease` mỗi 10 giây.
-- Container runtime (containerd hoặc CRI-O) chạy container và nói chuyện với kubelet qua CRI. Hãy dùng `crictl` để kiểm tra runtime trên node.
-- Mỗi Pod có một sandbox do container `pause` giữ. CNI plugin cấp IP address cho sandbox. Không có CNI plugin thì node ở trạng thái `NotReady`.
-- Mặc định kube-proxy hiện thực Service bằng `iptables`. `nftables` là mode kế nhiệm, còn `ipvs` đã bị deprecated.
-- Scheduler dùng allocatable, tức capacity trừ đi phần tài nguyên dành riêng và ngưỡng eviction.
+- Kubelet watch API server để tìm các Pod của node mình. Nó nhờ container runtime start các container của Pod, và start lại khi chúng dừng.
+- Container runtime chạy container. Kubelet nói chuyện với nó qua CRI. `crictl` cho bạn thấy những gì đang chạy trên node, kể cả khi không có API server.
+- CNI plugin cấp IP address cho từng Pod. Không có plugin thì node `NotReady`.
+- kube-proxy ghi vào kernel các rule đưa traffic của Service tới Pod.
+- Cứ 10 giây kubelet gia hạn một Lease trong `kube-node-lease`. Nếu nó ngừng, node chuyển sang `NotReady` sau khoảng một phút.
+- Scheduler so sánh request của các Pod với phần allocatable của node.
