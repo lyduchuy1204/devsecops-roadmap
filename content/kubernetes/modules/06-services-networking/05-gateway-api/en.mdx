@@ -1,22 +1,21 @@
 ---
 title: Gateway API
-description: Route traffic into the cluster with GatewayClass, Gateway, and HTTPRoute, split traffic by weight, attach routes across namespaces, and read status conditions.
+description: Publish a Service with GatewayClass, Gateway, and HTTPRoute, test it with curl, and route requests by path, header, and weight.
 ---
 
-Gateway API is the successor of [Ingress](/learn/kubernetes/services-networking/ingress). It is a set of APIs for service networking: routing by host, path, and header, traffic splitting, redirects, TLS, and protocols beyond HTTP. The API is split by role, so the team that runs the load balancer and the teams that own the applications each manage their own objects.
+[Ingress](/learn/kubernetes/services-networking/ingress) knows only host names and paths. For everything else, such as sending 10% of the requests to a new version, each controller has its own annotations. **Gateway API** is the successor of Ingress, and it has fields for these things. In this lesson you publish a Service with the Gateway API and call it with `curl`. Then you route requests by path, by header, and by weight.
 
-## Why Gateway API
+Use the kind practice cluster.
 
-Ingress has one object for everything and puts most features into annotations that differ between controllers. Gateway API fixes this with four design ideas:
+## Three objects in place of one
 
-- **Role oriented.** An infrastructure provider defines GatewayClasses, a cluster operator runs Gateways, and application developers write Routes.
-- **Portable.** An implementation is the software that makes this API work, for example Envoy Gateway or Traefik. The API is the same for every implementation. A shared set of tests, the conformance tests, checks each implementation.
-- **Expressive.** Header matching, weighted traffic splitting, redirects, and rewrites are fields in the API, not annotations.
-- **Extensible.** Implementations can link their own resources at defined points, for example a custom filter.
+An Ingress puts everything into one object. Gateway API splits it into three:
 
-Gateway API comes from Kubernetes SIG Network, but it is not built into the Kubernetes API server. The kinds `GatewayClass`, `Gateway`, and `HTTPRoute` exist only after you install their CustomResourceDefinitions (CRDs). A CRD is an object that adds a new kind to the API, like a new table in a database. With the CRDs, you can only save the objects. The controller of an *implementation* does the routing, just as an Ingress needs an Ingress controller. The lesson [Custom Resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) has the details.
-
-## Resource model
+| Kind | Question it answers | With Ingress this is |
+| --- | --- | --- |
+| `GatewayClass` | Which controller does the work? | The IngressClass |
+| `Gateway` | On which ports and with which protocols do requests come in? | The ports 80 and 443 of the controller |
+| `HTTPRoute` | Which request goes to which Service? | The rules of the Ingress |
 
 <Figure
   src="/images/kubernetes/official/gateway-kind-relationships.svg"
@@ -26,49 +25,16 @@ Gateway API comes from Kubernetes SIG Network, but it is not built into the Kube
   sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
 />
 
-Read the diagram from top to bottom. Each object refers to the one above it:
+Each object refers to the one above it. The split lets different teams work on their own objects: one team takes care of the Gateway, and each application team writes its own HTTPRoute.
 
-| Kind | Scope | Owner | What it defines |
-| --- | --- | --- | --- |
-| `GatewayClass` | Cluster | Infrastructure provider | A kind of gateway and the controller that implements it (`spec.controllerName`). |
-| `Gateway` | Namespace | Cluster operator | One instance of traffic handling infrastructure, such as a cloud load balancer or an in-cluster proxy, with its listeners (port, protocol, host name, TLS). |
-| `HTTPRoute` | Namespace | Application developer | Rules that match HTTP requests and send them to backends, usually Services. |
-| `GRPCRoute` | Namespace | Application developer | The same for gRPC: match by gRPC service and method. |
-| `ReferenceGrant` | Namespace | Owner of the target namespace | Permission for objects in another namespace to refer to objects in this namespace. |
+## Install the kinds and a controller
 
-Gateway API v1.7 also has `TLSRoute` (route by SNI, the host name that a client sends when it starts a TLS connection), `TCPRoute` and `UDPRoute` (layer 4 routing), `BackendTLSPolicy` (TLS from the gateway to the backend), and `ListenerSet` (listeners defined outside the Gateway). They are all in the standard channel with version `v1`, but implementations support them less widely than HTTPRoute.
+A new cluster does not know these three kinds. You need two things:
 
-<Figure
-  src="/images/kubernetes/official/gateway-request-flow.svg"
-  alt="A client sends an HTTP request to a Gateway. The Gateway uses an HTTPRoute to pick a Service, and the Service sends the request to its Pods."
-  caption="Request flow through a Gateway and an HTTPRoute"
-  source="Kubernetes documentation: Gateway API"
-  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
-/>
+- **The CRDs.** A CustomResourceDefinition (CRD) is an object that adds a new kind to the API, like a new table in a database. The lesson [Custom Resources and CRDs](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) has the details.
+- **A controller** that does the routing, as with Ingress. The documentation calls it an *implementation*. This lesson uses **Envoy Gateway**.
 
-For a Gateway that runs as a reverse proxy, a request goes like this:
-
-1. The client resolves the host name in DNS and gets the IP address of the Gateway.
-2. The proxy receives the request and uses the `Host` header to find the listener and the HTTPRoutes attached to it.
-3. The proxy checks the path, header, and query parameter matches of the route.
-4. Filters of the route can change the request, for example add a header or rewrite the path.
-5. The proxy forwards the request to one or more backends.
-
-## Install the CRDs and an implementation
-
-Two things must exist before a Gateway does anything: the Gateway API CRDs and a controller.
-
-The CRDs have two release channels. **Standard** has the resources that are GA or beta. **Experimental** also has resources and fields that are still tested. The CRDs must come from **one** source, so choose one of these two ways. Do not run both.
-
-**Way 1: the chart of the implementation installs the CRDs too.** This lesson uses this way with Envoy Gateway. If you have no `helm`, install it first, as in the lesson [Ingress](/learn/kubernetes/services-networking/ingress):
-
-```bash
-curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
-chmod 700 get_helm.sh
-./get_helm.sh
-```
-
-The chart v1.10.1 of Envoy Gateway includes the CRDs of Gateway API v1.6.1. Install it, wait for the controller, and check the CRDs:
+The Helm chart of Envoy Gateway installs both. If you have no `helm`, use the script from the lesson [Ingress](/learn/kubernetes/services-networking/ingress) first:
 
 ```bash
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
@@ -76,21 +42,23 @@ kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for
 kubectl get crd | grep gateway.networking.k8s.io
 ```
 
-**Way 2: you install the CRDs yourself, and then an implementation without CRDs.** Use this way only when the documentation of your implementation asks for it:
+`eg` is the name of the installation. The address with `oci://` already says where the chart is, so you do not need `helm repo add`. The last command lists the new kinds, among them `gatewayclasses`, `gateways`, and `httproutes`.
 
-```bash
+<More title="Install the CRDs without a chart, and the error 'conflict occurred'">
+
+Some implementations do not bring the CRDs. Then you install them yourself, and the implementation after that:
+
+```text
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
 ```
 
-The [implementations page](https://gateway-api.sigs.k8s.io/implementations/) lists other choices, for example Cilium, Istio, Kgateway, NGINX Gateway Fabric, and Traefik.
+The CRDs must come from one source only. If they are already in the cluster, `helm install` fails with `conflict occurred while applying object`. On a practice cluster, delete them with `kubectl delete -f` and the same URL, then install the chart again. This also deletes all Gateway API objects.
 
-<Callout type="warning" title="If you ran way 2 before way 1">
-`helm install` fails with `conflict occurred while applying object`, because CRDs of another version already exist. On a practice cluster, run `kubectl delete -f` with the URL of `standard-install.yaml`, then install the chart again. This also deletes all Gateway API objects in the cluster.
+The tool `cloud-provider-kind` installs the CRDs too. Start it with `--gateway-channel=disabled` before you install the chart. The [implementations page](https://gateway-api.sigs.k8s.io/implementations/) lists other controllers, for example Cilium, Istio, NGINX Gateway Fabric, and Traefik.
 
-The tool `cloud-provider-kind` also installs these CRDs when it starts. Start it with `--gateway-channel=disabled` before you use way 1.
-</Callout>
+</More>
 
-An implementation either creates a GatewayClass or documents the one you create. The Envoy Gateway chart does not create one, so you apply this manifest. A GatewayClass only names the controller:
+The chart does not create a GatewayClass. Yours has the name `eg` and names the controller:
 
 ```yaml title="gatewayclass.yaml"
 apiVersion: gateway.networking.k8s.io/v1
@@ -103,350 +71,122 @@ spec:
 
 ```bash
 kubectl apply -f gatewayclass.yaml
+kubectl wait --for=condition=Accepted gatewayclass/eg --timeout=60s
 kubectl get gatewayclass
 ```
 
 ```text
 NAME   CONTROLLER                                      ACCEPTED   AGE
-eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
+eg     gateway.envoyproxy.io/gatewayclass-controller   True       1s
 ```
 
-`ACCEPTED` is `True` when a controller has taken the class. In the first second it can show `Unknown`. In the rest of this lesson, replace `eg` with the class of your cluster.
+`ACCEPTED` is `True` when a controller has taken the class. You do this part once for each cluster.
 
-## Gateway
+## Publish a Service
 
-The manifests and commands from here to the lab are examples. They use the namespaces `infra`, `shop`, and `payments` with Services and a Secret that you do not have yet. In the lab at the end, you build a complete setup and test it.
+<Steps>
 
-A Gateway has one or more listeners. Each listener has a name, a port, a protocol, and optionally a host name and TLS settings:
+### Create the applications
+
+Each application answers every request with the name of its Pod. You start with `web`, and you need the other two later:
+
+```bash
+kubectl create namespace demo
+for app in web web-v2 api; do
+  kubectl create deployment $app -n demo \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n demo --port=80 --target-port=8080
+done
+kubectl wait -n demo --for=condition=Available deployment --all --timeout=120s
+```
+
+### Create the Gateway
+
+A Gateway has a list of **listeners**. A listener opens one port for one protocol:
 
 ```yaml title="gateway.yaml"
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: web-gw
-  namespace: infra
+  namespace: demo
 spec:
   gatewayClassName: eg
   listeners:
   - name: http
     protocol: HTTP
     port: 80
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-  - name: https
-    protocol: HTTPS
-    port: 443
-    hostname: "*.example.com"
-    tls:
-      mode: Terminate
-      certificateRefs:
-      - kind: Secret
-        name: example-com-tls
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
 ```
-
-- `gatewayClassName` picks the controller.
-- The `https` listener ends TLS with the certificate in the Secret `example-com-tls` (type `kubernetes.io/tls`, in the namespace of the Gateway). `mode: Terminate` is the default. `Passthrough` sends the encrypted stream to the backend and needs a TLSRoute.
-- The address is not set, so the controller assigns one. It appears in `status.addresses`.
-- `allowedRoutes.namespaces.from` controls which namespaces can attach routes: `Same` (the default), `All`, or `Selector` with a label selector on namespaces.
-
-## HTTPRoute
-
-An HTTPRoute attaches to a Gateway with `parentRefs` and lists rules. Each rule has `matches`, optional `filters`, and `backendRefs`:
-
-```yaml title="store-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: store
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "store.example.com"
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /api
-      headers:
-      - name: x-version
-        value: "2"
-    backendRefs:
-    - name: api-v2
-      port: 8080
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /api
-    backendRefs:
-    - name: api-v1
-      port: 8080
-  - backendRefs:
-    - name: web
-      port: 80
-```
-
-How to read it:
-
-- `parentRefs` names the Gateway. `namespace` is needed because the Gateway is in another namespace, and `sectionName` picks one listener. Without `sectionName`, the route tries to attach to every listener of the Gateway.
-- `hostnames` must overlap with the `hostname` of the listener. `store.example.com` matches `*.example.com`.
-- Conditions inside one match are combined with AND: the first rule needs the path prefix `/api` and the header `x-version: 2`. Several entries in `matches` are combined with OR.
-- Path types are `PathPrefix`, `Exact`, and `RegularExpression` (implementation specific). A rule with no `matches` matches the prefix `/`, so the last rule is the catch-all rule.
-- Header matches use `Exact` unless you set `type: RegularExpression`.
-- When several rules match, the most specific one wins: an `Exact` path, then the longest prefix, then a method match, then the most header matches. If two routes are still equal, the older route wins. A request that matches no rule gets `404`.
-- `backendRefs` points to Services in the same namespace by default. Kind `Service` is the default. `port` is the port of the Service, and it must be a number. An Ingress also accepts the name of a port, an HTTPRoute does not.
-
-### Traffic splitting
-
-Several `backendRefs` in one rule share the traffic by `weight`. Each backend gets `weight / sum of weights`. The default weight is 1. A weight of 0 sends no traffic.
-
-```yaml title="canary-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: web
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - backendRefs:
-    - name: web-v1
-      port: 80
-      weight: 90
-    - name: web-v2
-      port: 80
-      weight: 10
-```
-
-This gives a real 90/10 canary, independent of the number of Pods behind each Service. The [deployment strategies](/learn/kubernetes/workloads/deployment-strategies) lesson compares it with canaries based on replica counts.
-
-### Redirects and rewrites
-
-Filters change a request or answer it directly. `RequestHeaderModifier` and `RequestRedirect` are core features that every implementation supports. `URLRewrite`, `ResponseHeaderModifier`, and `RequestMirror` are extended features, so check that your implementation supports them. One rule cannot use `RequestRedirect` and `URLRewrite` together.
-
-```yaml title="filters-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: https-redirect
-  namespace: infra
-spec:
-  parentRefs:
-  - name: web-gw
-    sectionName: http
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - filters:
-    - type: RequestRedirect
-      requestRedirect:
-        scheme: https
-        statusCode: 301
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: legacy
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /old
-    filters:
-    - type: URLRewrite
-      urlRewrite:
-        path:
-          type: ReplacePrefixMatch
-          replacePrefixMatch: /new
-    backendRefs:
-    - name: web-v1
-      port: 80
-```
-
-The first route answers every HTTP request for `shop.example.com` with a `301` to the HTTPS address. It works because the route `web` above attaches only to the listener `https`. The second route sends `/old/page` to the backend as `/new/page`. Ingress needs controller annotations for both.
-
-## Status and debugging
-
-Controllers write conditions into the status of each object. Read them first:
 
 ```bash
-kubectl get gateway -n infra
-kubectl describe gateway web-gw -n infra
-kubectl get httproute store -n shop -o yaml
+kubectl apply -f gateway.yaml
+kubectl get gateway -n demo
 ```
 
 ```text
-NAME     CLASS   ADDRESS        PROGRAMMED   AGE
-web-gw   eg      203.0.113.20   True         5m
+NAME     CLASS   ADDRESS   PROGRAMMED   AGE
+web-gw   eg                False        1s
 ```
 
-| Object | Condition | Meaning when not `True` | Common reasons |
-| --- | --- | --- | --- |
-| GatewayClass | `Accepted` | `Unknown`: no controller took the class. `False`: the controller rejected it | `Pending` when `controllerName` is wrong or the controller does not run, `InvalidParameters` |
-| Gateway | `Accepted` | The configuration is not valid | `ListenersNotValid`, `InvalidParameters` |
-| Gateway | `Programmed` | The data plane, the proxy that handles the traffic, is not ready, or the Gateway has no address | `AddressNotAssigned`, `NoResources` |
-| Listener | `ResolvedRefs` | A certificate Secret cannot be used | `InvalidCertificateRef`, `RefNotPermitted` |
-| HTTPRoute | `Accepted` | The route is not attached to the parent | `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent` |
-| HTTPRoute | `ResolvedRefs` | A backend reference cannot be used | `BackendNotFound`, `RefNotPermitted`, `InvalidKind` |
+`ADDRESS` is empty and `PROGRAMMED` is `False`. On the practice cluster this is normal. The Gateway waits for an external address, and only a load balancer can give one. The routing works without it.
 
-Route conditions are in `status.parents[]`, one entry per parent Gateway. The status of each listener in the Gateway also shows `attachedRoutes`, the number of routes attached to it. Requests for an invalid backend get `500`, and requests that match no attached rule get `404`.
+### Create the HTTPRoute
 
-<Callout type="exam">
-The CKA allows the Gateway API documentation at gateway-api.sigs.k8s.io. Learn where the HTTPRoute examples are, so you can copy one and edit it. A typical task gives you an existing Gateway: run `kubectl get gateway -A` and `kubectl describe gateway`, note the namespace, the listener names, and `allowedRoutes`, then write the HTTPRoute and check that its `Accepted` and `ResolvedRefs` conditions are `True`.
-</Callout>
-
-### Call a Gateway without a load balancer
-
-A kind cluster and the kubeadm cluster of this course have no load balancer. `ADDRESS` then stays empty, and `PROGRAMMED` is `False` with the reason `AddressNotAssigned`. This is not a mistake, and the routes still work. Envoy Gateway runs a proxy for each Gateway and a Service in front of it, both in the namespace `envoy-gateway-system` and with the name of the Gateway in a label. Forward a local port to this Service:
-
-```bash
-SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
-kubectl port-forward -n envoy-gateway-system $SVC 8888:80
-```
-
-Send requests from a second terminal, with the host name in the header `Host`:
-
-```bash
-curl -H "Host: shop.example.com" http://127.0.0.1:8888/
-```
-
-With another implementation, look for its Service with `kubectl get services -A`.
-
-## Practice
-
-<Lab title="Publish two Services through a Gateway with weights, a path, and HTTPS">
-
-You need the Gateway API CRDs, an implementation, and its GatewayClass. Prepare the lab. Replace `eg` with your GatewayClass:
-
-```bash
-kubectl create namespace infra
-kubectl create namespace shop
-for v in v1 v2; do
-  kubectl create deployment web-$v -n shop \
-    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
-    -- /agnhost serve-hostname --http=true --port=8080
-  kubectl expose deployment web-$v -n shop --port=80 --target-port=8080
-done
-kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
-kubectl apply -f - <<'EOF'
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata:
-  name: web-gw
-  namespace: infra
-spec:
-  gatewayClassName: eg
-  listeners:
-  - name: http
-    protocol: HTTP
-    port: 80
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-EOF
-```
-
-Task:
-
-1. Create an HTTPRoute `web` in the namespace `shop` that attaches to the listener `http` of the Gateway `infra/web-gw`.
-2. Requests for the host `shop.example.com` go 80% to Service `web-v1` and 20% to Service `web-v2`, both on port 80. Requests with a path under `/v2`, and requests with the header `x-version: 2`, go only to `web-v2`.
-3. The route must show `Accepted=True` and `ResolvedRefs=True`.
-4. Add a listener `https` on port 443 for the host name `shop.example.com` to the existing Gateway `web-gw`. It ends TLS with the Secret `shop-tls` in the namespace `infra`. Create the Secret with a self-signed certificate. The route `web` must be attached to both listeners.
-
-<Solution>
-
-The listener accepts routes only from namespaces with the label `gateway-access=true`. Add the label first, or the route gets `NotAllowedByListeners`:
-
-```bash
-kubectl label namespace shop gateway-access=true
-```
+This route sends all requests for `shop.example.com` to the Service `web`:
 
 ```yaml title="web-route.yaml"
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: web
-  namespace: shop
+  namespace: demo
 spec:
   parentRefs:
   - name: web-gw
-    namespace: infra
-    sectionName: http
   hostnames:
-  - "shop.example.com"
+  - shop.example.com
   rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /v2
-    - headers:
-      - name: x-version
-        value: "2"
-    backendRefs:
-    - name: web-v2
-      port: 80
   - backendRefs:
-    - name: web-v1
+    - name: web
       port: 80
-      weight: 80
-    - name: web-v2
-      port: 80
-      weight: 20
 ```
+
+- `parentRefs` names the Gateway. We say that the route **attaches** to it.
+- `hostnames` are the names that the client asks for.
+- `backendRefs` names the Service and its `port`. This must be a number. An Ingress also accepts the name of a port, an HTTPRoute does not.
 
 ```bash
 kubectl apply -f web-route.yaml
-kubectl get httproute web -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+sleep 2
+kubectl describe httproute web -n demo
 ```
+
+Look at the conditions at the end of the output. This is a short form:
 
 ```text
-Accepted=True Accepted
-ResolvedRefs=True ResolvedRefs
+Status:
+  Parents:
+    Conditions:
+      Message:               Route is accepted
+      Reason:                Accepted
+      Status:                True
+      Type:                  Accepted
+      Message:               Resolved all the Object references for the Route
+      Reason:                ResolvedRefs
+      Status:                True
+      Type:                  ResolvedRefs
 ```
 
-If the second command prints nothing, the controller has not written the status yet. Run it again.
+`Accepted` means that the Gateway took the route. `ResolvedRefs` means that all Services in the route exist.
 
-Now test the route. Look at the address of the Gateway first:
+### Send a request
 
-```bash
-kubectl get gateway web-gw -n infra
-```
+For each Gateway, Envoy Gateway starts a proxy and a Service in front of it. Both are in the namespace `envoy-gateway-system`:
 
-```text
-NAME     CLASS   ADDRESS   PROGRAMMED   AGE
-web-gw   eg                False        3s
-```
+<Diagram name="gateway-request-path" />
 
-Here `ADDRESS` is empty, because the cluster has no load balancer. Wait for the proxy, then forward a local port to its Service. Run this in a second terminal:
+Without a load balancer you reach this Service with `port-forward`. The end of its name is random, so the second command finds it by a label with the name of the Gateway. Run this in a second terminal and leave it running:
 
 ```bash
 kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
@@ -454,86 +194,367 @@ SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/ownin
 kubectl port-forward -n envoy-gateway-system $SVC 8888:80
 ```
 
-In the first terminal, send 100 requests and count the answers. Then send one request with the path and one with the header. If your Gateway has an address, set `GW` to this address and skip the `port-forward`:
+In the first terminal, send one request with the host name and one without it:
 
 ```bash
-GW=127.0.0.1:8888
-for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
-curl -s -w '\n' -H "Host: shop.example.com" http://$GW/v2/orders
-curl -s -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://$GW/
-```
-
-About 80 answers come from `web-v1` Pods and about 20 from `web-v2` Pods. The last two answers come from `web-v2`: the longer path wins, and with equal paths the match with a header wins. If the output is only the number `100` without a name, nothing answered yet. Wait a few seconds and run the commands again.
-
-For the last task, create the Secret in the namespace of the Gateway. Then add the listener to the list `spec.listeners`:
-
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout tls.key -out tls.crt \
-  -subj "/CN=shop.example.com" -addext "subjectAltName=DNS:shop.example.com"
-kubectl create secret tls shop-tls -n infra --cert=tls.crt --key=tls.key
-kubectl edit gateway web-gw -n infra
-```
-
-```yaml
-  - name: https
-    protocol: HTTPS
-    port: 443
-    hostname: shop.example.com
-    tls:
-      mode: Terminate
-      certificateRefs:
-      - name: shop-tls
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-```
-
-The route names the listener `http` in `sectionName`, so add a second item to `parentRefs`. Without any `sectionName`, the route would attach to both listeners, too:
-
-```bash
-kubectl edit httproute web -n shop
-```
-
-```yaml
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: http
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-```
-
-Each listener must now have one attached route:
-
-```bash
-kubectl get gateway web-gw -n infra -o jsonpath='{range .status.listeners[*]}{.name}={.attachedRoutes}{"\n"}{end}'
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8888/
 ```
 
 ```text
-http=1
-https=1
+web-557d98f787-j6tnv
+404
 ```
 
-Stop `port-forward` in the second terminal and start it for port 443:
+A Pod of `web` answers the first request. The second one matches no route, so the proxy answers `404`.
+
+</Steps>
+
+If `kubectl get gateway` shows an address in your cluster, use this address and port 80, and skip the `port-forward`.
+
+## Add rules to the route
+
+An HTTPRoute is a list of rules. In each rule, `matches` says which requests it takes, and `backendRefs` says where they go. A rule without `matches` takes all requests. You now extend the same file in three steps.
+
+### Route by path
+
+Requests under `/api` go to the Service `api`:
+
+```yaml title="web-route.yaml" {12-18}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+```
 
 ```bash
-SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
-kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+kubectl apply -f web-route.yaml
+sleep 2
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/api/orders
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/apiv2
 ```
 
-Test HTTPS in the first terminal. The answer is the name of a `web-v1` or `web-v2` Pod. If your Gateway has an address, use port 443 and this address in place of `8443` and `127.0.0.1`:
+`api` answers the first request, and `web` the second one. `PathPrefix` compares the parts between the slashes, so `/apiv2` does not match. The other common type is `Exact`: the whole path must be equal.
+
+### Route by header
+
+The testers want to see the new version `web-v2`. They send the header `x-version: 2`:
+
+```yaml title="web-route.yaml" {19-25}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - headers:
+      - name: x-version
+        value: "2"
+    backendRefs:
+    - name: web-v2
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+```
 
 ```bash
-curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/
+kubectl apply -f web-route.yaml
+sleep 2
+curl -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://127.0.0.1:8888/
+curl -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://127.0.0.1:8888/api
 ```
 
-If the listener shows `https=0` or the request fails, run `kubectl describe gateway web-gw -n infra`. With a missing Secret, the listener has the condition `ResolvedRefs=False` with the reason `InvalidCertificateRef`.
+`web-v2` answers the first request. The second request matches both rules, and `api` answers. When several rules match, the most specific one wins, in this order:
 
-Clean up with `kubectl delete namespace shop infra`, and delete the files `tls.key` and `tls.crt`.
+1. An `Exact` path.
+2. The longest `PathPrefix`.
+3. A rule with a method, for example `method: POST`.
+4. The rule with the most headers.
+
+You can combine conditions. Look at the dashes, because they change the meaning:
+
+| In `matches` | Meaning |
+| --- | --- |
+| `path` and `headers` in **one** item (one dash) | AND: the request must have both |
+| `path` and `headers` in **two** items (two dashes) | OR: one of them is enough |
+
+### Split traffic by weight
+
+Now 10% of the normal requests go to `web-v2`. Give the last rule a second backend and a `weight` for each one:
+
+```yaml title="web-route.yaml" {26-32}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - headers:
+      - name: x-version
+        value: "2"
+    backendRefs:
+    - name: web-v2
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+      weight: 90
+    - name: web-v2
+      port: 80
+      weight: 10
+```
+
+Send 100 requests and count the answers:
+
+```bash
+kubectl apply -f web-route.yaml
+sleep 2
+for i in $(seq 100); do curl -s -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/; done | sort | uniq -c
+```
+
+```text
+     89 web-557d98f787-j6tnv
+     11 web-v2-9467dff5d-m7ckz
+```
+
+Each backend gets its weight divided by the sum of all weights. Without a `weight` the value is 1, and with 0 a backend gets nothing. The number of Pods does not matter. The lesson [Deployment Strategies](/learn/kubernetes/workloads/deployment-strategies) compares this with a canary that depends on the number of replicas.
+
+## Find the fault
+
+What happens when a Service in the route does not exist? Change the name `api` to `apii` and look at the conditions. This command prints one line for each condition, which is shorter than `kubectl describe`:
+
+```bash
+sed 's/name: api$/name: apii/' web-route.yaml | kubectl apply -f -
+sleep 2
+kubectl get httproute web -n demo -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+curl -s -o /dev/null -w '%{http_code}\n' -H "Host: shop.example.com" http://127.0.0.1:8888/api
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False BackendNotFound: Failed to process route rule 0 backendRef 0: service demo/apii not found.
+500
+```
+
+The proxy answers `500` for this rule, and the other rules still work. So `404` means that no rule matches, and `500` means that the rule matches but its backend is wrong. These are the signs that you can meet now:
+
+| Object | What you see | What it means |
+| --- | --- | --- |
+| GatewayClass | `ACCEPTED` is `Unknown` | No controller took the class: `controllerName` is wrong, or the controller does not run. |
+| Gateway | `PROGRAMMED` is `Unknown` | No controller takes care of the Gateway: `gatewayClassName` is wrong. |
+| Gateway | `PROGRAMMED` is `False` with the reason `AddressNotAssigned` | There is no load balancer. |
+| HTTPRoute | It has no conditions at all | The name in `parentRefs` is wrong, or its Gateway has no controller. |
+| HTTPRoute | `ResolvedRefs=False` with the reason `BackendNotFound` | A Service in `backendRefs` does not exist. |
+
+`Accepted=False` on an HTTPRoute means that the Gateway refuses the route. The [next lesson](/learn/kubernetes/services-networking/gateway-api-https-and-migration) shows when this happens.
+
+<Callout type="exam">
+There is no `kubectl create` command for these kinds. The exam allows the pages at gateway-api.sigs.k8s.io, so learn where the HTTPRoute examples are, and copy one. `kubectl explain httproute.spec.rules` shows the fields too. A typical task gives you a Gateway: read it with `kubectl get gateway -A` and `kubectl describe gateway`, write the HTTPRoute, and check that `Accepted` and `ResolvedRefs` are `True`.
+</Callout>
+
+<More title="Other kinds of the Gateway API">
+
+- `GRPCRoute` is like HTTPRoute for gRPC. It matches a gRPC service and method.
+- `TLSRoute`, `TCPRoute`, and `UDPRoute` route connections that are not HTTP.
+- `BackendTLSPolicy` turns on TLS between the Gateway and the Pods.
+- `ListenerSet` adds listeners to a Gateway from another object.
+
+The CKA curriculum names only the Gateway API as a way to manage Ingress traffic. HTTPRoute is the kind for this.
+
+</More>
+
+Stop the `port-forward` with `Ctrl+C` and delete the examples. Keep Envoy Gateway and the GatewayClass, you need them for the lab and for the next lesson:
+
+```bash
+kubectl delete namespace demo
+```
+
+## Practice
+
+<Lab title="Repair a route and send a part of the orders to a new version">
+
+You need Envoy Gateway and the GatewayClass `eg`. Create the start state:
+
+```yaml title="shop-gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gw
+  namespace: shop
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+  - name: shop-gateway
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: store
+      port: 80
+```
+
+```bash
+kubectl create namespace shop
+for app in store orders-v1 orders-v2; do
+  kubectl create deployment $app -n shop \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+done
+kubectl expose deployment store -n shop --port=80 --target-port=8080
+kubectl expose deployment orders-v1 -n shop --port=9000 --target-port=8080
+kubectl expose deployment orders-v2 -n shop --port=9000 --target-port=8080
+kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
+kubectl apply -f shop-gateway.yaml
+```
+
+Task:
+
+1. Requests for `shop.example.com` must reach the Service `store`, but the route does not work. Find the fault and repair the HTTPRoute.
+2. In the same route, send requests under `/orders` to two Services: 75% to `orders-v1` and 25% to `orders-v2`.
+3. Requests under `/orders` that also have the header `x-beta: yes` go only to `orders-v2`.
+4. Show with `curl` that all rules work.
+
+<Solution>
+
+Look at the route, the Gateways, and the Services in the namespace:
+
+```bash
+kubectl get httproute shop -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+kubectl get gateway -n shop
+kubectl get services -n shop
+```
+
+The first command prints nothing: the route has no conditions, so no Gateway knows it. The route names the Gateway `shop-gateway`, but its name is `shop-gw`. The Services `orders-v1` and `orders-v2` listen on port `9000`.
+
+The header rule needs the path and the header in one item of `matches`. Edit the route with `kubectl edit httproute shop -n shop`, or write this file:
+
+```yaml title="shop-route.yaml" {8,12-32}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+  - name: shop-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /orders
+      headers:
+      - name: x-beta
+        value: "yes"
+    backendRefs:
+    - name: orders-v2
+      port: 9000
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /orders
+    backendRefs:
+    - name: orders-v1
+      port: 9000
+      weight: 75
+    - name: orders-v2
+      port: 9000
+      weight: 25
+  - backendRefs:
+    - name: store
+      port: 80
+```
+
+```bash
+kubectl apply -f shop-route.yaml
+sleep 2
+kubectl get httproute shop -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=True ResolvedRefs: Resolved all the Object references for the Route
+```
+
+Open the way to the proxy of `shop-gw` in the second terminal:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=shop-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=shop-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Test the three rules in the first terminal:
+
+```bash
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/
+curl -w '\n' -H "Host: shop.example.com" -H "x-beta: yes" http://127.0.0.1:8888/orders/7
+for i in $(seq 100); do curl -s -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/orders; done | sort | uniq -c
+```
+
+The first answer comes from `store`, and the second one from `orders-v2`. In the count, about 75 answers come from `orders-v1` and about 25 from `orders-v2`. When you see only the number `100` without a name, nothing answered. Check the `port-forward`.
+
+Stop the `port-forward` and clean up:
+
+```bash
+kubectl delete namespace shop
+```
 
 </Solution>
 
@@ -541,6 +562,8 @@ Clean up with `kubectl delete namespace shop infra`, and delete the files `tls.k
 
 ## Summary
 
-- Gateway API splits routing into GatewayClass (controller), Gateway (listeners and address), and Routes (rules), owned by different roles.
-- It is a set of CRDs plus a controller. Install the CRDs from one source only: the chart of the implementation or the release file.
-- HTTPRoute matches by host, path, header, query parameter, and method, splits traffic with `weight`, and changes requests with filters.
+- Gateway API splits routing into GatewayClass (which controller), Gateway (which ports), and HTTPRoute (which request goes to which Service).
+- It is a set of CRDs plus a controller. The chart of Envoy Gateway installs both.
+- A rule of an HTTPRoute has `matches` for path and header, and `backendRefs` with the Service, its port number, and a `weight`.
+- The most specific match wins: an `Exact` path, then the longest prefix, then a method, then the most headers.
+- Read the conditions `Accepted` and `ResolvedRefs` first. `404` means that no rule matches, `500` means that the backend is wrong.

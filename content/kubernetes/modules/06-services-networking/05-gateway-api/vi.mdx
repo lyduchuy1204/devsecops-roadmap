@@ -1,22 +1,21 @@
 ---
 title: Gateway API
-description: Đưa traffic vào cluster bằng GatewayClass, Gateway và HTTPRoute, chia traffic theo weight, gắn route giữa các namespace và đọc status condition.
+description: Đưa một Service ra ngoài bằng GatewayClass, Gateway và HTTPRoute, thử bằng curl, rồi định tuyến request theo path, header và weight.
 ---
 
-Gateway API là thế hệ kế tiếp của [Ingress](/learn/kubernetes/services-networking/ingress). Đây là một bộ API cho service networking: định tuyến theo host, path và header, chia traffic, redirect, TLS và cả những protocol ngoài HTTP. API được chia theo vai trò, nhờ vậy team vận hành load balancer và các team sở hữu ứng dụng đều tự quản lý object của mình.
+[Ingress](/learn/kubernetes/services-networking/ingress) chỉ biết host name và path. Với những việc khác, ví dụ gửi 10% request tới một phiên bản mới, mỗi controller có bộ annotation riêng. **Gateway API** là thế hệ kế tiếp của Ingress, và nó có sẵn field cho những việc này. Trong bài này, bạn đưa một Service ra ngoài bằng Gateway API rồi gọi nó bằng `curl`. Sau đó bạn định tuyến request theo path, theo header và theo weight.
 
-## Vì sao cần Gateway API
+Hãy dùng cluster kind để luyện tập.
 
-Ingress dồn mọi thứ vào một object và đẩy phần lớn tính năng vào annotation, mà annotation lại khác nhau giữa các controller. Gateway API giải quyết vấn đề này bằng bốn ý tưởng thiết kế:
+## Ba object thay cho một
 
-- **Theo vai trò.** Infrastructure provider định nghĩa GatewayClass, cluster operator vận hành Gateway, còn application developer viết Route.
-- **Dùng chung cho mọi implementation.** Implementation là phần mềm hiện thực API này, ví dụ Envoy Gateway hoặc Traefik. Dù bạn dùng implementation nào, API vẫn giống nhau. Một bộ test chung, gọi là conformance test, kiểm tra từng implementation.
-- **Có sẵn field cho các tính năng thường dùng.** Header matching, chia traffic theo weight, redirect và rewrite là field trong API chứ không phải annotation.
-- **Mở rộng được.** Implementation có thể gắn resource riêng của mình vào những điểm đã định sẵn, ví dụ một filter tùy biến.
+Ingress dồn mọi thứ vào một object. Gateway API tách nó thành ba:
 
-Gateway API do Kubernetes SIG Network phát triển, nhưng không có sẵn trong Kubernetes API server. Các kind `GatewayClass`, `Gateway` và `HTTPRoute` chỉ tồn tại sau khi bạn cài các CustomResourceDefinition (CRD) của chúng. CRD là một object thêm kind mới vào API, giống như thêm một bảng mới vào database. Có CRD, bạn mới chỉ lưu được object. Phần định tuyến do controller của một *implementation* thực hiện, giống như Ingress cần Ingress controller. Bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) nói chi tiết về CRD.
-
-## Resource model
+| Kind | Trả lời câu hỏi gì | Tương ứng với phần nào của Ingress |
+| --- | --- | --- |
+| `GatewayClass` | Controller nào xử lý? | IngressClass |
+| `Gateway` | Request đi vào qua port nào, với protocol nào? | Port 80 và 443 của controller |
+| `HTTPRoute` | Request nào đi tới Service nào? | Các rule của Ingress |
 
 <Figure
   src="/images/kubernetes/official/gateway-kind-relationships.svg"
@@ -26,49 +25,16 @@ Gateway API do Kubernetes SIG Network phát triển, nhưng không có sẵn tro
   sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
 />
 
-Đọc diagram từ trên xuống. Mỗi object tham chiếu tới object nằm phía trên nó:
+Mỗi object tham chiếu tới object nằm phía trên nó. Nhờ cách tách này, mỗi team làm việc trên object của mình: một team lo phần Gateway, còn từng team ứng dụng tự viết HTTPRoute.
 
-| Kind | Phạm vi | Người sở hữu | Định nghĩa điều gì |
-| --- | --- | --- | --- |
-| `GatewayClass` | Cluster | Infrastructure provider | Một loại gateway và controller hiện thực nó (`spec.controllerName`). |
-| `Gateway` | Namespace | Cluster operator | Một instance của hạ tầng xử lý traffic, ví dụ cloud load balancer hoặc proxy chạy trong cluster, cùng các listener của nó (port, protocol, host name, TLS). |
-| `HTTPRoute` | Namespace | Application developer | Các rule so khớp HTTP request rồi gửi tới backend, thường là Service. |
-| `GRPCRoute` | Namespace | Application developer | Tương tự cho gRPC: so khớp theo gRPC service và method. |
-| `ReferenceGrant` | Namespace | Người sở hữu namespace đích | Cho phép object ở namespace khác tham chiếu tới object trong namespace này. |
+## Cài các kind mới và một controller
 
-Gateway API v1.7 còn có `TLSRoute` (định tuyến theo SNI, tức host name mà client gửi khi bắt đầu một kết nối TLS), `TCPRoute` và `UDPRoute` (định tuyến ở layer 4), `BackendTLSPolicy` (TLS từ gateway tới backend) và `ListenerSet` (listener khai báo bên ngoài Gateway). Tất cả đều nằm trong standard channel với version `v1`, nhưng số implementation hỗ trợ chúng ít hơn so với HTTPRoute.
+Cluster mới chưa biết ba kind này. Bạn cần hai thứ:
 
-<Figure
-  src="/images/kubernetes/official/gateway-request-flow.svg"
-  alt="Một client gửi HTTP request tới Gateway. Gateway dùng HTTPRoute để chọn Service, rồi Service chuyển request tới các Pod của nó."
-  caption="Luồng request đi qua Gateway và HTTPRoute"
-  source="Kubernetes documentation: Gateway API"
-  sourceUrl="https://kubernetes.io/docs/concepts/services-networking/gateway/"
-/>
+- **Các CRD.** CustomResourceDefinition (CRD) là một object thêm kind mới vào API, giống như thêm một bảng mới vào database. Bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) nói chi tiết về CRD.
+- **Một controller** làm phần định tuyến, giống như với Ingress. Tài liệu gọi nó là *implementation*. Bài này dùng **Envoy Gateway**.
 
-Với Gateway chạy dưới dạng reverse proxy, một request đi như sau:
-
-1. Client phân giải host name qua DNS và nhận IP address của Gateway.
-2. Proxy nhận request và dùng header `Host` để tìm listener cùng các HTTPRoute gắn vào listener đó.
-3. Proxy kiểm tra các điều kiện khớp về path, header và query parameter của route.
-4. Filter của route có thể sửa request, ví dụ thêm header hoặc rewrite path.
-5. Proxy chuyển request tới một hoặc nhiều backend.
-
-## Cài CRD và một implementation
-
-Trước khi Gateway làm được gì, cluster phải có hai thứ: các Gateway API CRD và một controller.
-
-CRD có hai release channel. **Standard** chứa các resource đã GA hoặc beta. **Experimental** chứa thêm resource và field đang thử nghiệm. CRD phải đến từ **một** nguồn duy nhất, vì vậy hãy chọn một trong hai cách sau. Đừng chạy cả hai.
-
-**Cách 1: chart của implementation cài luôn CRD.** Bài này dùng cách này với Envoy Gateway. Nếu máy của bạn chưa có `helm`, hãy cài nó trước, như trong bài [Ingress](/learn/kubernetes/services-networking/ingress):
-
-```bash
-curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
-chmod 700 get_helm.sh
-./get_helm.sh
-```
-
-Chart v1.10.1 của Envoy Gateway đã kèm CRD của Gateway API v1.6.1. Hãy cài chart, chờ controller chạy rồi kiểm tra các CRD:
+Helm chart của Envoy Gateway cài cả hai. Nếu máy của bạn chưa có `helm`, hãy chạy script trong bài [Ingress](/learn/kubernetes/services-networking/ingress) trước:
 
 ```bash
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
@@ -76,21 +42,23 @@ kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for
 kubectl get crd | grep gateway.networking.k8s.io
 ```
 
-**Cách 2: bạn tự cài CRD, rồi cài một implementation không kèm CRD.** Chỉ dùng cách này khi tài liệu của implementation yêu cầu:
+`eg` là tên của bản cài. Địa chỉ bắt đầu bằng `oci://` đã cho biết chart nằm ở đâu, nên bạn không cần `helm repo add`. Lệnh cuối liệt kê các kind mới, trong đó có `gatewayclasses`, `gateways` và `httproutes`.
 
-```bash
+<More title="Cài CRD không qua chart, và lỗi 'conflict occurred'">
+
+Một số implementation không kèm CRD. Khi đó bạn tự cài CRD, rồi mới cài implementation:
+
+```text
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
 ```
 
-Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê các lựa chọn khác, ví dụ Cilium, Istio, Kgateway, NGINX Gateway Fabric và Traefik.
+CRD chỉ được đến từ một nguồn. Nếu cluster đã có CRD, `helm install` thất bại với lỗi `conflict occurred while applying object`. Trên cluster luyện tập, hãy xóa chúng bằng `kubectl delete -f` với cùng URL đó rồi cài lại chart. Lệnh này cũng xóa mọi object Gateway API.
 
-<Callout type="warning" title="Nếu bạn đã chạy cách 2 trước cách 1">
-`helm install` thất bại với lỗi `conflict occurred while applying object`, vì cluster đã có CRD của một version khác. Trên cluster luyện tập, hãy chạy `kubectl delete -f` với URL của `standard-install.yaml` rồi cài lại chart. Lệnh này cũng xóa mọi object Gateway API trong cluster.
+Tool `cloud-provider-kind` cũng tự cài các CRD này. Hãy chạy nó với `--gateway-channel=disabled` trước khi bạn cài chart. Trang [implementations](https://gateway-api.sigs.k8s.io/implementations/) liệt kê những controller khác, ví dụ Cilium, Istio, NGINX Gateway Fabric và Traefik.
 
-Tool `cloud-provider-kind` cũng tự cài các CRD này khi khởi động. Hãy chạy nó với `--gateway-channel=disabled` trước khi dùng cách 1.
-</Callout>
+</More>
 
-Implementation hoặc tự tạo GatewayClass, hoặc hướng dẫn bạn tạo. Chart của Envoy Gateway không tạo GatewayClass, nên bạn cần apply manifest dưới đây. GatewayClass chỉ khai báo tên controller:
+Chart không tạo GatewayClass. Bạn tự tạo một class tên `eg` và khai báo tên controller trong đó:
 
 ```yaml title="gatewayclass.yaml"
 apiVersion: gateway.networking.k8s.io/v1
@@ -103,350 +71,122 @@ spec:
 
 ```bash
 kubectl apply -f gatewayclass.yaml
+kubectl wait --for=condition=Accepted gatewayclass/eg --timeout=60s
 kubectl get gatewayclass
 ```
 
 ```text
 NAME   CONTROLLER                                      ACCEPTED   AGE
-eg     gateway.envoyproxy.io/gatewayclass-controller   True       1m
+eg     gateway.envoyproxy.io/gatewayclass-controller   True       1s
 ```
 
-`ACCEPTED` là `True` khi đã có controller nhận class. Trong giây đầu tiên, cột này có thể hiển thị `Unknown`. Trong phần còn lại của bài, hãy thay `eg` bằng class của cluster bạn.
+`ACCEPTED` là `True` khi đã có controller nhận class. Mỗi cluster chỉ cần làm phần này một lần.
 
-## Gateway
+## Đưa một Service ra ngoài
 
-Các manifest và lệnh từ đây đến bài lab là ví dụ. Chúng dùng các namespace `infra`, `shop` và `payments` với những Service và Secret mà bạn chưa có. Trong bài lab ở cuối bài, bạn sẽ dựng một hệ thống hoàn chỉnh rồi kiểm thử nó.
+<Steps>
 
-Một Gateway có một hoặc nhiều listener. Mỗi listener có tên, port, protocol, và có thể có thêm host name cùng thiết lập TLS:
+### Tạo các ứng dụng
+
+Mỗi ứng dụng trả lời mọi request bằng tên Pod của nó. Bạn bắt đầu với `web`, hai ứng dụng còn lại sẽ cần tới sau:
+
+```bash
+kubectl create namespace demo
+for app in web web-v2 api; do
+  kubectl create deployment $app -n demo \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n demo --port=80 --target-port=8080
+done
+kubectl wait -n demo --for=condition=Available deployment --all --timeout=120s
+```
+
+### Tạo Gateway
+
+Gateway có một danh sách **listener**. Mỗi listener mở một port cho một protocol:
 
 ```yaml title="gateway.yaml"
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: web-gw
-  namespace: infra
+  namespace: demo
 spec:
   gatewayClassName: eg
   listeners:
   - name: http
     protocol: HTTP
     port: 80
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-  - name: https
-    protocol: HTTPS
-    port: 443
-    hostname: "*.example.com"
-    tls:
-      mode: Terminate
-      certificateRefs:
-      - kind: Secret
-        name: example-com-tls
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
 ```
-
-- `gatewayClassName` chọn controller.
-- Listener `https` kết thúc TLS bằng certificate trong Secret `example-com-tls` (type `kubernetes.io/tls`, nằm cùng namespace với Gateway). `mode: Terminate` là giá trị mặc định. `Passthrough` chuyển nguyên luồng dữ liệu đã mã hóa tới backend và cần dùng TLSRoute.
-- Manifest không khai báo address, nên controller tự cấp. Address xuất hiện trong `status.addresses`.
-- `allowedRoutes.namespaces.from` quy định namespace nào được gắn route: `Same` (mặc định), `All`, hoặc `Selector` kèm một label selector cho namespace.
-
-## HTTPRoute
-
-HTTPRoute gắn vào Gateway bằng `parentRefs` và liệt kê các rule. Mỗi rule có `matches`, `filters` (tùy chọn) và `backendRefs`:
-
-```yaml title="store-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: store
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "store.example.com"
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /api
-      headers:
-      - name: x-version
-        value: "2"
-    backendRefs:
-    - name: api-v2
-      port: 8080
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /api
-    backendRefs:
-    - name: api-v1
-      port: 8080
-  - backendRefs:
-    - name: web
-      port: 80
-```
-
-Cách đọc manifest này:
-
-- `parentRefs` chỉ ra Gateway. Cần `namespace` vì Gateway nằm ở namespace khác, còn `sectionName` chọn một listener. Nếu không có `sectionName`, route sẽ cố gắn vào mọi listener của Gateway.
-- `hostnames` phải có phần chung với `hostname` của listener. `store.example.com` khớp với `*.example.com`.
-- Các điều kiện trong cùng một match kết hợp theo AND: rule đầu tiên cần path có prefix `/api` và header `x-version: 2`. Nhiều phần tử trong `matches` kết hợp theo OR.
-- Các path type gồm `PathPrefix`, `Exact` và `RegularExpression` (tùy implementation). Rule không có `matches` sẽ khớp prefix `/`, vì vậy rule cuối cùng là rule hứng mọi request còn lại.
-- Header match dùng `Exact`, trừ khi bạn đặt `type: RegularExpression`.
-- Khi nhiều rule cùng khớp, rule cụ thể nhất thắng: path `Exact` trước, rồi tới prefix dài nhất, rồi tới rule có method match, rồi tới rule có nhiều header match nhất. Nếu hai route vẫn ngang nhau, route được tạo trước thắng. Request không khớp rule nào nhận `404`.
-- Mặc định `backendRefs` trỏ tới Service trong cùng namespace. Kind mặc định là `Service`. `port` là port của Service và phải là một số. Ingress nhận cả tên của port, còn HTTPRoute thì không.
-
-### Chia traffic
-
-Nhiều `backendRefs` trong cùng một rule chia nhau traffic theo `weight`. Mỗi backend nhận phần bằng `weight / tổng các weight`. Weight mặc định là 1. Backend có weight bằng 0 không nhận traffic.
-
-```yaml title="canary-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: web
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - backendRefs:
-    - name: web-v1
-      port: 80
-      weight: 90
-    - name: web-v2
-      port: 80
-      weight: 10
-```
-
-Cách này cho ra canary 90/10 đúng nghĩa, không phụ thuộc số Pod đứng sau mỗi Service. Bài [Deployment Strategy](/learn/kubernetes/workloads/deployment-strategies) so sánh nó với kiểu canary dựa trên số replica.
-
-### Redirect và rewrite
-
-Filter sửa request hoặc trả lời request ngay. `RequestHeaderModifier` và `RequestRedirect` là core feature mà mọi implementation đều hỗ trợ. `URLRewrite`, `ResponseHeaderModifier` và `RequestMirror` là extended feature, vì vậy hãy kiểm tra xem implementation của bạn có hỗ trợ không. Một rule không được dùng `RequestRedirect` và `URLRewrite` cùng lúc.
-
-```yaml title="filters-route.yaml"
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: https-redirect
-  namespace: infra
-spec:
-  parentRefs:
-  - name: web-gw
-    sectionName: http
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - filters:
-    - type: RequestRedirect
-      requestRedirect:
-        scheme: https
-        statusCode: 301
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: legacy
-  namespace: shop
-spec:
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-  hostnames:
-  - "shop.example.com"
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /old
-    filters:
-    - type: URLRewrite
-      urlRewrite:
-        path:
-          type: ReplacePrefixMatch
-          replacePrefixMatch: /new
-    backendRefs:
-    - name: web-v1
-      port: 80
-```
-
-Route thứ nhất trả lời mọi HTTP request tới `shop.example.com` bằng mã `301` trỏ sang địa chỉ HTTPS. Cách này hoạt động vì route `web` ở trên chỉ gắn vào listener `https`. Route thứ hai gửi `/old/page` tới backend dưới dạng `/new/page`. Với Ingress, cả hai việc này đều cần annotation của controller.
-
-## Status và debug
-
-Controller ghi các condition vào status của từng object. Hãy đọc chúng trước tiên:
 
 ```bash
-kubectl get gateway -n infra
-kubectl describe gateway web-gw -n infra
-kubectl get httproute store -n shop -o yaml
+kubectl apply -f gateway.yaml
+kubectl get gateway -n demo
 ```
 
 ```text
-NAME     CLASS   ADDRESS        PROGRAMMED   AGE
-web-gw   eg      203.0.113.20   True         5m
+NAME     CLASS   ADDRESS   PROGRAMMED   AGE
+web-gw   eg                False        1s
 ```
 
-| Object | Condition | Ý nghĩa khi khác `True` | Reason thường gặp |
-| --- | --- | --- | --- |
-| GatewayClass | `Accepted` | `Unknown`: chưa có controller nào nhận class. `False`: controller từ chối class | `Pending` khi sai `controllerName` hoặc controller không chạy, `InvalidParameters` |
-| Gateway | `Accepted` | Cấu hình không hợp lệ | `ListenersNotValid`, `InvalidParameters` |
-| Gateway | `Programmed` | Data plane, tức proxy xử lý traffic, chưa sẵn sàng hoặc Gateway chưa có address | `AddressNotAssigned`, `NoResources` |
-| Listener | `ResolvedRefs` | Không dùng được Secret chứa certificate | `InvalidCertificateRef`, `RefNotPermitted` |
-| HTTPRoute | `Accepted` | Route chưa gắn được vào parent | `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent` |
-| HTTPRoute | `ResolvedRefs` | Không dùng được một backend reference | `BackendNotFound`, `RefNotPermitted`, `InvalidKind` |
+`ADDRESS` rỗng và `PROGRAMMED` là `False`. Trên cluster luyện tập, điều này là bình thường. Gateway đang chờ một địa chỉ bên ngoài, và chỉ load balancer mới cấp được địa chỉ đó. Phần định tuyến vẫn hoạt động khi thiếu nó.
 
-Condition của route nằm trong `status.parents[]`, mỗi Gateway cha có một phần tử. Status của từng listener trong Gateway còn có `attachedRoutes`, tức là số route đang gắn vào listener đó. Request tới backend không hợp lệ nhận `500`, còn request không khớp rule nào đã gắn nhận `404`.
+### Tạo HTTPRoute
 
-<Callout type="exam">
-Kỳ thi CKA cho phép dùng tài liệu Gateway API tại gateway-api.sigs.k8s.io. Hãy nhớ vị trí các ví dụ HTTPRoute để copy rồi chỉnh sửa. Một task điển hình cho sẵn một Gateway: chạy `kubectl get gateway -A` và `kubectl describe gateway`, ghi lại namespace, tên các listener và `allowedRoutes`, rồi viết HTTPRoute và kiểm tra hai condition `Accepted` và `ResolvedRefs` đều là `True`.
-</Callout>
-
-### Gọi Gateway khi không có load balancer
-
-Cluster kind và cluster kubeadm của khóa học không có load balancer. Khi đó `ADDRESS` luôn rỗng, còn `PROGRAMMED` là `False` với reason `AddressNotAssigned`. Đây không phải là lỗi, và các route vẫn hoạt động. Envoy Gateway chạy cho mỗi Gateway một proxy và một Service đứng trước proxy đó. Cả hai nằm trong namespace `envoy-gateway-system` và có label chứa tên của Gateway. Hãy forward một port local tới Service này:
-
-```bash
-SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
-kubectl port-forward -n envoy-gateway-system $SVC 8888:80
-```
-
-Gửi request từ terminal thứ hai, với host name trong header `Host`:
-
-```bash
-curl -H "Host: shop.example.com" http://127.0.0.1:8888/
-```
-
-Với implementation khác, hãy tìm Service của nó bằng `kubectl get services -A`.
-
-## Thực hành
-
-<Lab title="Đưa hai Service ra ngoài qua một Gateway với weight, path và HTTPS">
-
-Bạn cần Gateway API CRD, một implementation và GatewayClass của nó. Chuẩn bị bài lab, thay `eg` bằng GatewayClass của bạn:
-
-```bash
-kubectl create namespace infra
-kubectl create namespace shop
-for v in v1 v2; do
-  kubectl create deployment web-$v -n shop \
-    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
-    -- /agnhost serve-hostname --http=true --port=8080
-  kubectl expose deployment web-$v -n shop --port=80 --target-port=8080
-done
-kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
-kubectl apply -f - <<'EOF'
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata:
-  name: web-gw
-  namespace: infra
-spec:
-  gatewayClassName: eg
-  listeners:
-  - name: http
-    protocol: HTTP
-    port: 80
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-EOF
-```
-
-Task:
-
-1. Tạo HTTPRoute `web` trong namespace `shop`, gắn vào listener `http` của Gateway `infra/web-gw`.
-2. Request tới host `shop.example.com` đi 80% tới Service `web-v1` và 20% tới Service `web-v2`, cả hai ở port 80. Request có path bên dưới `/v2` và request có header `x-version: 2` chỉ đi tới `web-v2`.
-3. Route phải có `Accepted=True` và `ResolvedRefs=True`.
-4. Thêm listener `https` trên port 443 cho host name `shop.example.com` vào Gateway `web-gw` đã có. Listener kết thúc TLS bằng Secret `shop-tls` trong namespace `infra`. Tạo Secret đó với một self-signed certificate. Route `web` phải gắn vào cả hai listener.
-
-<Solution>
-
-Listener chỉ nhận route từ namespace có label `gateway-access=true`. Hãy gắn label trước, nếu không route sẽ nhận reason `NotAllowedByListeners`:
-
-```bash
-kubectl label namespace shop gateway-access=true
-```
+Route này gửi mọi request tới `shop.example.com` vào Service `web`:
 
 ```yaml title="web-route.yaml"
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: web
-  namespace: shop
+  namespace: demo
 spec:
   parentRefs:
   - name: web-gw
-    namespace: infra
-    sectionName: http
   hostnames:
-  - "shop.example.com"
+  - shop.example.com
   rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /v2
-    - headers:
-      - name: x-version
-        value: "2"
-    backendRefs:
-    - name: web-v2
-      port: 80
   - backendRefs:
-    - name: web-v1
+    - name: web
       port: 80
-      weight: 80
-    - name: web-v2
-      port: 80
-      weight: 20
 ```
+
+- `parentRefs` chỉ ra Gateway. Ta nói route **gắn** vào Gateway đó.
+- `hostnames` là những tên mà client gọi tới.
+- `backendRefs` chỉ ra Service và `port` của nó. Giá trị này phải là một số. Ingress nhận cả tên của port, còn HTTPRoute thì không.
 
 ```bash
 kubectl apply -f web-route.yaml
-kubectl get httproute web -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+sleep 2
+kubectl describe httproute web -n demo
 ```
+
+Hãy xem các condition ở cuối output. Đây là dạng rút gọn:
 
 ```text
-Accepted=True Accepted
-ResolvedRefs=True ResolvedRefs
+Status:
+  Parents:
+    Conditions:
+      Message:               Route is accepted
+      Reason:                Accepted
+      Status:                True
+      Type:                  Accepted
+      Message:               Resolved all the Object references for the Route
+      Reason:                ResolvedRefs
+      Status:                True
+      Type:                  ResolvedRefs
 ```
 
-Nếu lệnh thứ hai không in ra gì, controller chưa ghi status. Hãy chạy lại lệnh đó.
+`Accepted` nghĩa là Gateway đã nhận route. `ResolvedRefs` nghĩa là mọi Service trong route đều tồn tại.
 
-Giờ hãy thử route. Trước tiên, xem address của Gateway:
+### Gửi một request
 
-```bash
-kubectl get gateway web-gw -n infra
-```
+Với mỗi Gateway, Envoy Gateway chạy một proxy và một Service đứng trước proxy đó. Cả hai nằm trong namespace `envoy-gateway-system`:
 
-```text
-NAME     CLASS   ADDRESS   PROGRAMMED   AGE
-web-gw   eg                False        3s
-```
+<Diagram name="gateway-request-path" />
 
-Ở đây `ADDRESS` rỗng, vì cluster không có load balancer. Hãy chờ proxy chạy rồi forward một port local tới Service của nó. Chạy các lệnh sau ở terminal thứ hai:
+Khi không có load balancer, bạn tới được Service này bằng `port-forward`. Phần cuối trong tên của nó là ngẫu nhiên, nên lệnh thứ hai tìm nó theo một label chứa tên của Gateway. Hãy chạy các lệnh sau trong terminal thứ hai và cứ để chúng chạy:
 
 ```bash
 kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
@@ -454,86 +194,367 @@ SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/ownin
 kubectl port-forward -n envoy-gateway-system $SVC 8888:80
 ```
 
-Ở terminal thứ nhất, gửi 100 request rồi đếm câu trả lời. Sau đó gửi một request có path và một request có header. Nếu Gateway của bạn có address, hãy đặt `GW` bằng address đó và bỏ qua `port-forward`:
+Ở terminal thứ nhất, gửi một request có host name và một request không có:
 
 ```bash
-GW=127.0.0.1:8888
-for i in $(seq 100); do curl -s -H "Host: shop.example.com" http://$GW/; echo; done | cut -d- -f1,2 | sort | uniq -c
-curl -s -w '\n' -H "Host: shop.example.com" http://$GW/v2/orders
-curl -s -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://$GW/
-```
-
-Khoảng 80 câu trả lời đến từ các Pod `web-v1` và khoảng 20 câu từ các Pod `web-v2`. Hai câu trả lời cuối đến từ `web-v2`: path dài hơn thắng, và khi path bằng nhau thì match có header thắng. Nếu output chỉ có số `100` mà không có tên nào thì chưa có gì trả lời. Hãy chờ vài giây rồi chạy lại.
-
-Với task cuối, tạo Secret trong namespace của Gateway. Sau đó thêm listener vào danh sách `spec.listeners`:
-
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout tls.key -out tls.crt \
-  -subj "/CN=shop.example.com" -addext "subjectAltName=DNS:shop.example.com"
-kubectl create secret tls shop-tls -n infra --cert=tls.crt --key=tls.key
-kubectl edit gateway web-gw -n infra
-```
-
-```yaml
-  - name: https
-    protocol: HTTPS
-    port: 443
-    hostname: shop.example.com
-    tls:
-      mode: Terminate
-      certificateRefs:
-      - name: shop-tls
-    allowedRoutes:
-      namespaces:
-        from: Selector
-        selector:
-          matchLabels:
-            gateway-access: "true"
-```
-
-Route chỉ định listener `http` trong `sectionName`, vì vậy hãy thêm phần tử thứ hai vào `parentRefs`. Nếu bỏ hẳn `sectionName`, route cũng gắn vào cả hai listener:
-
-```bash
-kubectl edit httproute web -n shop
-```
-
-```yaml
-  parentRefs:
-  - name: web-gw
-    namespace: infra
-    sectionName: http
-  - name: web-gw
-    namespace: infra
-    sectionName: https
-```
-
-Giờ mỗi listener phải có một route đang gắn vào:
-
-```bash
-kubectl get gateway web-gw -n infra -o jsonpath='{range .status.listeners[*]}{.name}={.attachedRoutes}{"\n"}{end}'
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8888/
 ```
 
 ```text
-http=1
-https=1
+web-557d98f787-j6tnv
+404
 ```
 
-Dừng `port-forward` ở terminal thứ hai rồi chạy lại cho port 443:
+Một Pod của `web` trả lời request thứ nhất. Request thứ hai không khớp route nào, nên proxy trả về `404`.
+
+</Steps>
+
+Nếu `kubectl get gateway` trong cluster của bạn hiển thị một địa chỉ, hãy dùng địa chỉ đó với port 80 và bỏ qua `port-forward`.
+
+## Thêm rule vào route
+
+HTTPRoute là một danh sách rule. Trong mỗi rule, `matches` cho biết rule nhận request nào, còn `backendRefs` cho biết request đi tới đâu. Rule không có `matches` nhận mọi request. Bây giờ bạn mở rộng chính file này qua ba bước.
+
+### Định tuyến theo path
+
+Các request bên dưới `/api` đi tới Service `api`:
+
+```yaml title="web-route.yaml" {12-18}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+```
 
 ```bash
-SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
-kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+kubectl apply -f web-route.yaml
+sleep 2
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/api/orders
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/apiv2
 ```
 
-Thử HTTPS ở terminal thứ nhất. Câu trả lời là tên của một Pod `web-v1` hoặc `web-v2`. Nếu Gateway của bạn có address, hãy dùng port 443 và address đó thay cho `8443` và `127.0.0.1`:
+`api` trả lời request thứ nhất, còn `web` trả lời request thứ hai. `PathPrefix` so từng phần nằm giữa các dấu `/`, nên `/apiv2` không khớp. Loại thường gặp còn lại là `Exact`: toàn bộ path phải giống hệt.
+
+### Định tuyến theo header
+
+Các tester muốn xem phiên bản mới `web-v2`. Họ gửi kèm header `x-version: 2`:
+
+```yaml title="web-route.yaml" {19-25}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - headers:
+      - name: x-version
+        value: "2"
+    backendRefs:
+    - name: web-v2
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+```
 
 ```bash
-curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/
+kubectl apply -f web-route.yaml
+sleep 2
+curl -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://127.0.0.1:8888/
+curl -w '\n' -H "Host: shop.example.com" -H "x-version: 2" http://127.0.0.1:8888/api
 ```
 
-Nếu listener hiển thị `https=0` hoặc request thất bại, hãy chạy `kubectl describe gateway web-gw -n infra`. Khi thiếu Secret, listener có condition `ResolvedRefs=False` với reason `InvalidCertificateRef`.
+`web-v2` trả lời request thứ nhất. Request thứ hai khớp cả hai rule, và `api` trả lời. Khi nhiều rule cùng khớp, rule cụ thể nhất thắng, theo thứ tự sau:
 
-Dọn dẹp bằng `kubectl delete namespace shop infra`, rồi xóa hai file `tls.key` và `tls.crt`.
+1. Path loại `Exact`.
+2. `PathPrefix` dài nhất.
+3. Rule có method, ví dụ `method: POST`.
+4. Rule có nhiều header nhất.
+
+Bạn có thể kết hợp nhiều điều kiện. Hãy để ý dấu gạch đầu dòng, vì nó làm đổi ý nghĩa:
+
+| Trong `matches` | Ý nghĩa |
+| --- | --- |
+| `path` và `headers` nằm trong **một** phần tử (một dấu gạch) | AND: request phải có cả hai |
+| `path` và `headers` nằm trong **hai** phần tử (hai dấu gạch) | OR: chỉ cần một trong hai |
+
+### Chia traffic theo weight
+
+Giờ 10% request thông thường sẽ đi tới `web-v2`. Hãy thêm backend thứ hai vào rule cuối và đặt `weight` cho từng backend:
+
+```yaml title="web-route.yaml" {26-32}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: demo
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - headers:
+      - name: x-version
+        value: "2"
+    backendRefs:
+    - name: web-v2
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
+      weight: 90
+    - name: web-v2
+      port: 80
+      weight: 10
+```
+
+Gửi 100 request rồi đếm các câu trả lời:
+
+```bash
+kubectl apply -f web-route.yaml
+sleep 2
+for i in $(seq 100); do curl -s -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/; done | sort | uniq -c
+```
+
+```text
+     89 web-557d98f787-j6tnv
+     11 web-v2-9467dff5d-m7ckz
+```
+
+Mỗi backend nhận phần bằng weight của nó chia cho tổng các weight. Khi thiếu `weight`, giá trị là 1. Backend có weight bằng 0 không nhận gì. Số Pod không ảnh hưởng tới cách chia. Bài [Deployment Strategy](/learn/kubernetes/workloads/deployment-strategies) so sánh cách này với kiểu canary dựa trên số replica.
+
+## Tìm lỗi
+
+Điều gì xảy ra khi route nhắc tới một Service không tồn tại? Hãy đổi tên `api` thành `apii` rồi xem các condition. Lệnh sau in mỗi condition trên một dòng, gọn hơn `kubectl describe`:
+
+```bash
+sed 's/name: api$/name: apii/' web-route.yaml | kubectl apply -f -
+sleep 2
+kubectl get httproute web -n demo -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+curl -s -o /dev/null -w '%{http_code}\n' -H "Host: shop.example.com" http://127.0.0.1:8888/api
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False BackendNotFound: Failed to process route rule 0 backendRef 0: service demo/apii not found.
+500
+```
+
+Proxy trả về `500` cho rule này, còn các rule khác vẫn hoạt động. Vậy `404` nghĩa là không rule nào khớp, còn `500` nghĩa là rule khớp nhưng backend bị sai. Đây là những dấu hiệu bạn có thể gặp lúc này:
+
+| Object | Bạn thấy | Nghĩa là |
+| --- | --- | --- |
+| GatewayClass | `ACCEPTED` là `Unknown` | Chưa có controller nào nhận class: `controllerName` bị sai, hoặc controller không chạy. |
+| Gateway | `PROGRAMMED` là `Unknown` | Không controller nào lo cho Gateway này: `gatewayClassName` bị sai. |
+| Gateway | `PROGRAMMED` là `False` với reason `AddressNotAssigned` | Cluster không có load balancer. |
+| HTTPRoute | Không có condition nào | Tên trong `parentRefs` bị sai, hoặc Gateway của nó không có controller. |
+| HTTPRoute | `ResolvedRefs=False` với reason `BackendNotFound` | Một Service trong `backendRefs` không tồn tại. |
+
+`Accepted=False` trên HTTPRoute nghĩa là Gateway từ chối route. [Bài tiếp theo](/learn/kubernetes/services-networking/gateway-api-https-and-migration) cho thấy khi nào điều này xảy ra.
+
+<Callout type="exam">
+Không có lệnh `kubectl create` cho các kind này. Kỳ thi cho phép mở các trang ở gateway-api.sigs.k8s.io, vì vậy hãy nhớ vị trí các ví dụ HTTPRoute để copy. `kubectl explain httproute.spec.rules` cũng cho bạn xem các field. Một task điển hình cho sẵn một Gateway: đọc nó bằng `kubectl get gateway -A` và `kubectl describe gateway`, viết HTTPRoute, rồi kiểm tra `Accepted` và `ResolvedRefs` đều là `True`.
+</Callout>
+
+<More title="Các kind khác của Gateway API">
+
+- `GRPCRoute` giống HTTPRoute nhưng dành cho gRPC. Nó so khớp theo gRPC service và method.
+- `TLSRoute`, `TCPRoute` và `UDPRoute` định tuyến các kết nối không phải HTTP.
+- `BackendTLSPolicy` bật TLS giữa Gateway và các Pod.
+- `ListenerSet` thêm listener vào một Gateway từ một object khác.
+
+Curriculum của CKA chỉ nêu Gateway API như một cách quản lý Ingress traffic. HTTPRoute là kind dành cho việc đó.
+
+</More>
+
+Dừng `port-forward` bằng `Ctrl+C` rồi xóa các ví dụ. Hãy giữ lại Envoy Gateway và GatewayClass, vì bạn cần chúng cho bài lab và cho bài tiếp theo:
+
+```bash
+kubectl delete namespace demo
+```
+
+## Thực hành
+
+<Lab title="Sửa một route và gửi một phần đơn hàng tới phiên bản mới">
+
+Bạn cần Envoy Gateway và GatewayClass `eg`. Tạo trạng thái ban đầu:
+
+```yaml title="shop-gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gw
+  namespace: shop
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+  - name: shop-gateway
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: store
+      port: 80
+```
+
+```bash
+kubectl create namespace shop
+for app in store orders-v1 orders-v2; do
+  kubectl create deployment $app -n shop \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+done
+kubectl expose deployment store -n shop --port=80 --target-port=8080
+kubectl expose deployment orders-v1 -n shop --port=9000 --target-port=8080
+kubectl expose deployment orders-v2 -n shop --port=9000 --target-port=8080
+kubectl wait -n shop --for=condition=Available deployment --all --timeout=120s
+kubectl apply -f shop-gateway.yaml
+```
+
+Task:
+
+1. Request tới `shop.example.com` phải tới Service `store`, nhưng route này không hoạt động. Tìm lỗi rồi sửa HTTPRoute.
+2. Cũng trong route đó, gửi các request bên dưới `/orders` tới hai Service: 75% tới `orders-v1` và 25% tới `orders-v2`.
+3. Request bên dưới `/orders` mà có thêm header `x-beta: yes` thì chỉ đi tới `orders-v2`.
+4. Dùng `curl` để chứng minh mọi rule đều hoạt động.
+
+<Solution>
+
+Xem route, các Gateway và các Service trong namespace:
+
+```bash
+kubectl get httproute shop -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+kubectl get gateway -n shop
+kubectl get services -n shop
+```
+
+Lệnh đầu không in ra gì: route không có condition nào, tức là không Gateway nào biết tới nó. Route ghi tên Gateway là `shop-gateway`, nhưng tên đúng là `shop-gw`. Hai Service `orders-v1` và `orders-v2` listen trên port `9000`.
+
+Rule có header cần path và header nằm trong cùng một phần tử của `matches`. Hãy sửa route bằng `kubectl edit httproute shop -n shop`, hoặc viết file sau:
+
+```yaml title="shop-route.yaml" {8,12-32}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+  - name: shop-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /orders
+      headers:
+      - name: x-beta
+        value: "yes"
+    backendRefs:
+    - name: orders-v2
+      port: 9000
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /orders
+    backendRefs:
+    - name: orders-v1
+      port: 9000
+      weight: 75
+    - name: orders-v2
+      port: 9000
+      weight: 25
+  - backendRefs:
+    - name: store
+      port: 80
+```
+
+```bash
+kubectl apply -f shop-route.yaml
+sleep 2
+kubectl get httproute shop -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=True ResolvedRefs: Resolved all the Object references for the Route
+```
+
+Mở đường tới proxy của `shop-gw` trong terminal thứ hai:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=shop-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=shop-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80
+```
+
+Thử ba rule ở terminal thứ nhất:
+
+```bash
+curl -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/
+curl -w '\n' -H "Host: shop.example.com" -H "x-beta: yes" http://127.0.0.1:8888/orders/7
+for i in $(seq 100); do curl -s -w '\n' -H "Host: shop.example.com" http://127.0.0.1:8888/orders; done | sort | uniq -c
+```
+
+Câu trả lời đầu tiên đến từ `store`, câu thứ hai đến từ `orders-v2`. Trong phần đếm, khoảng 75 câu trả lời đến từ `orders-v1` và khoảng 25 câu từ `orders-v2`. Nếu bạn chỉ thấy số `100` mà không có tên nào thì chưa có gì trả lời. Hãy kiểm tra `port-forward`.
+
+Dừng `port-forward` rồi dọn dẹp:
+
+```bash
+kubectl delete namespace shop
+```
 
 </Solution>
 
@@ -541,6 +562,8 @@ Dọn dẹp bằng `kubectl delete namespace shop infra`, rồi xóa hai file `t
 
 ## Tóm tắt
 
-- Gateway API chia việc định tuyến thành GatewayClass (controller), Gateway (listener và address) và Route (rule), mỗi phần do một vai trò khác nhau sở hữu.
-- Gateway API gồm một bộ CRD và một controller. Chỉ cài CRD từ một nguồn: chart của implementation hoặc file phát hành.
-- HTTPRoute so khớp theo host, path, header, query parameter và method, chia traffic bằng `weight` và sửa request bằng filter.
+- Gateway API tách phần định tuyến thành GatewayClass (controller nào), Gateway (port nào) và HTTPRoute (request nào đi tới Service nào).
+- Gateway API gồm một bộ CRD và một controller. Chart của Envoy Gateway cài cả hai.
+- Một rule của HTTPRoute có `matches` cho path và header, và có `backendRefs` chứa Service, số port và `weight`.
+- Match cụ thể nhất thắng: path `Exact`, rồi tới prefix dài nhất, rồi tới method, rồi tới số header nhiều nhất.
+- Hãy đọc hai condition `Accepted` và `ResolvedRefs` trước tiên. `404` nghĩa là không rule nào khớp, `500` nghĩa là backend bị sai.
