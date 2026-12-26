@@ -1,33 +1,48 @@
 ---
 title: Security Contexts
-description: Set the user, group, capabilities, and kernel security profiles of Pods and containers with securityContext, and check the result inside a container.
+description: Use securityContext to run a container as a normal user without rights that it does not need, and check each setting from inside the container.
 ---
 
-A container is a Linux process on a node. By default many images run that process as root, with a writable file system and a set of root capabilities. A **security context** is the part of the Pod manifest that removes what the process does not need.
+By default, the process in many containers runs as root. If the application has a security hole, an attacker gets all the rights of this process. A **security context** is the part of the Pod manifest that removes the rights that the application does not need.
 
-## Pod level and container level
+After this lesson you can harden a Pod and prove that each setting works.
 
-There are two `securityContext` fields:
+## What a default container can do
 
-- `spec.securityContext` applies to the whole Pod: all containers, init containers, and volumes.
-- `spec.containers[*].securityContext` applies to one container.
-
-Some settings exist at only one level. When a setting exists at both levels, the container value wins.
-
-<Diagram name="security-context-levels" />
-
-`kubectl explain` shows the full list for each level:
+Create a Pod without any security settings and look at it from the inside. Process 1 is the main process of the container, and the kernel shows its rights in `/proc/1/status`:
 
 ```bash
-kubectl explain pod.spec.securityContext
-kubectl explain pod.spec.containers.securityContext
+kubectl run plain --image=busybox:1.36 -- sleep 3600
+kubectl wait --for=condition=Ready pod/plain --timeout=60s
+kubectl exec plain -- id
+kubectl exec plain -- touch /test
+kubectl exec plain -- grep -E 'NoNewPrivs|CapBnd|Seccomp:' /proc/1/status
 ```
 
-## User and group
+```text
+uid=0(root) gid=0(root) groups=0(root),10(wheel)
+CapBnd: 00000000a80425fb
+NoNewPrivs: 0
+Seccomp: 0
+```
 
-This Pod sets the identity of every process in it:
+The `touch` command prints nothing, so it could write the file. Each of these results is a right that you can take away:
 
-```yaml title="user-demo.yaml"
+| Result | Meaning | Field that changes it |
+| --- | --- | --- |
+| `uid=0(root)` | The process runs as root | `runAsUser`, `runAsNonRoot` |
+| `touch /test` works | The process can change every file of the container | `readOnlyRootFilesystem` |
+| `CapBnd` is not 0 | The process has some special rights of root | `capabilities` |
+| `NoNewPrivs: 0` | The process can gain more rights | `allowPrivilegeEscalation` |
+| `Seccomp: 0` | The process can make every system call | `seccompProfile` |
+
+The next sections go through these fields. At the end, you run the same commands again on a hardened Pod.
+
+## Run as a normal user
+
+This Pod runs every process as user `1000`:
+
+```yaml title="user-demo.yaml" {6-9}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -37,7 +52,6 @@ spec:
     runAsUser: 1000
     runAsGroup: 3000
     fsGroup: 2000
-    supplementalGroups: [4000]
   containers:
   - name: app
     image: busybox:1.36
@@ -50,68 +64,61 @@ spec:
     emptyDir: {}
 ```
 
-| Field | Effect |
-| --- | --- |
-| `runAsUser` | UID of the container process. Without it the image decides, and that is often `0` (root). |
-| `runAsGroup` | Primary GID of the process. Without it the runtime default is used, which is usually `0`. |
-| `supplementalGroups` | Extra GIDs added to the process. |
-| `fsGroup` | Extra GID added to the process. Volumes that support ownership management are owned by this GID, and new files in them get this GID. |
-| `runAsNonRoot` | The kubelet refuses to start a container that would run as UID 0. |
-
-Check the result:
+- `runAsUser` is the UID of the process. If you do not set it, the image decides, and this is often `0`, which is root.
+- `runAsGroup` is the primary GID of the process.
+- `fsGroup` is the group that owns the volumes of the Pod. With it, a normal user can write to a volume that otherwise only root can write to.
 
 ```bash
 kubectl apply -f user-demo.yaml
-kubectl wait --for=condition=Ready pod/user-demo
+kubectl wait --for=condition=Ready pod/user-demo --timeout=60s
 kubectl exec user-demo -- id
 kubectl exec user-demo -- ls -ld /data
 ```
 
 ```text
-uid=1000 gid=3000 groups=2000,3000,4000
+uid=1000 gid=3000 groups=2000,3000
 drwxrwsrwx    2 root     2000          4096 Dec 25 09:12 /data
 ```
 
-### runAsNonRoot
+The process has the UID 1000 and the GID 3000. It is also in the group 2000, and the directory `/data` belongs to this group.
 
-`runAsNonRoot: true` does not choose a user. It is a check. If the image runs as root and you set no `runAsUser`, the container does not start. The Pod status shows `CreateContainerConfigError`, and `kubectl describe pod` shows the reason:
+Here a normal user can write even without `fsGroup`. The reason is that an `emptyDir` is open to every user: look at the last three letters `rwx`. You need `fsGroup` when a volume is not open like this:
+
+- The files of a Secret with `defaultMode: 0400` can be read by root only. With `fsGroup`, the kubelet adds the read permission for this group, so a normal user can read them.
+- A disk from a CSI driver usually belongs to root.
+
+### runAsNonRoot only checks
+
+`runAsNonRoot: true` does not choose a user. It only tells the kubelet to refuse a container that would run as root. If the image uses root and you set no `runAsUser`, the container does not start. The Pod shows `CreateContainerConfigError`, and `kubectl describe pod` gives the reason:
 
 ```text
 Error: container has runAsNonRoot and image will run as root
 ```
 
-Fix it with a `runAsUser` that is not `0`, or use an image whose Dockerfile sets a numeric `USER`. See [Container images](/learn/kubernetes/workloads/container-images).
+Also set a `runAsUser` that is not `0`, or use an image with a numeric `USER` in its Dockerfile, for example `USER 1000`. If `USER` is a name like `nginx`, the kubelet cannot know whether it is root, so it refuses the container too.
 
-### fsGroup and volumes
+## Pod level and container level
 
-When a volume is mounted, the kubelet changes the group owner of its content to `fsGroup`. On a volume with many files this is slow. `fsGroupChangePolicy` controls it:
+In the example above, `securityContext` is directly under `spec`, so it applies to the whole Pod. You can also put a `securityContext` block inside each container. Some fields exist only in one of the two places:
 
-- `Always` (default): change ownership and permissions at every mount.
-- `OnRootMismatch`: change them only when the root directory of the volume does not have the expected owner and permissions.
+<Diagram name="security-context-levels" />
 
-The policy has no effect on ephemeral volume types such as `secret`, `configMap`, and `emptyDir`.
+When a field exists at both levels, the value of the container is used. When you put a field at the wrong level, the API server rejects the manifest with `unknown field`. `kubectl explain` lists the fields of each level:
 
-## Limit what a container can do
+```bash
+kubectl explain pod.spec.securityContext
+kubectl explain pod.spec.containers.securityContext
+```
 
-These settings exist only at the container level.
-
-| Field | Effect |
-| --- | --- |
-| `allowPrivilegeEscalation: false` | The process cannot gain more privileges than its parent. Setuid programs such as `su` no longer make it root. The default is `true`. |
-| `privileged: true` | The container gets almost the same access to the node as a root process on the host: all capabilities and all devices. |
-| `readOnlyRootFilesystem: true` | The container cannot write to its own file system. Paths that the app must write to need a volume, for example an `emptyDir`. |
-
-<Callout type="warning" title="Privileged containers">
-A privileged container can take control of the node. Only system components such as CNI plugins and storage drivers need this mode. `allowPrivilegeEscalation` is always `true` for a privileged container, and a privileged container always runs without a seccomp profile.
-</Callout>
+## Take rights away from the container
 
 ### Linux capabilities
 
-Linux splits the power of root into units called capabilities, for example `NET_BIND_SERVICE` (bind to a port below 1024), `NET_ADMIN` (change network settings), and `SYS_TIME` (set the clock). The container runtime gives a container a default set. In the manifest you write the names without the `CAP_` prefix.
+Linux splits the rights of root into many small parts, called **capabilities**. For example, `NET_BIND_SERVICE` allows a process to open a port below 1024, and `SYS_TIME` allows it to set the clock. The container runtime gives each container a default set of capabilities.
 
-The safe pattern is to drop everything and add back only what the app needs:
+The safe way is to drop everything and then add only what the application needs:
 
-```yaml title="cap-demo.yaml"
+```yaml title="cap-demo.yaml" {10-13}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -127,90 +134,49 @@ spec:
         add: ["NET_BIND_SERVICE"]
 ```
 
-The kernel shows the capability sets of a process as bitmaps in `/proc/<pid>/status`. Process 1 is the main process of the container:
-
 ```bash
 kubectl apply -f cap-demo.yaml
-kubectl wait --for=condition=Ready pod/cap-demo
-kubectl exec cap-demo -- grep Cap /proc/1/status
+kubectl wait --for=condition=Ready pod/cap-demo --timeout=60s
+kubectl exec cap-demo -- grep CapBnd /proc/1/status
 ```
 
 ```text
-CapInh: 0000000000000000
-CapPrm: 0000000000000400
-CapEff: 0000000000000400
 CapBnd: 0000000000000400
-CapAmb: 0000000000000000
 ```
 
-`CapEff` is the set that the process can use now. You read it like this:
+`CapBnd` is the largest set that the process can ever have, written as a hexadecimal number. You only have to recognize two values. Only zeros means no capability at all, and `00000000a80425fb` is the default set of the Pod `plain`. Here only one capability is left, `NET_BIND_SERVICE`.
 
-- Every capability has a number, and the number is the position of a bit. `0x400` is 2 to the power of 10, so it is capability number 10, `NET_BIND_SERVICE`. You do not have to know these numbers.
-- Only zeros means no capability.
-- `00000000a80425fb` is the default set. A root container on containerd shows it when the manifest has no `capabilities` block.
-- On a machine with the `capsh` tool, `capsh --decode=00000000a80425fb` prints the names.
+To read other values, run `capsh --decode=00000000a80425fb` on a Linux machine that has the tool `capsh`. It prints the name of each capability.
 
-A process that does not run as root has an empty `CapEff` unless the program file itself carries capabilities. For such a container look at `CapBnd`, the bounding set. It is the limit of what any process in the container can gain. `drop: ["ALL"]` makes it empty.
+### Three switches of the container
 
-## Kernel security features
+These three fields exist only at the container level, and each one is `true` or `false`:
+
+| Field | Effect |
+| --- | --- |
+| `allowPrivilegeEscalation: false` | The process cannot get more rights than it had at the start. Programs such as `su` and `sudo` have no effect. |
+| `readOnlyRootFilesystem: true` | The container cannot write to its own file system. Paths that the application writes to must be volumes, for example an `emptyDir`. |
+| `privileged: true` | The container has almost all the rights of root on the node. |
+
+<Callout type="warning" title="Privileged containers">
+A `privileged` container can take control of the node. Only system components such as CNI plugins and storage drivers need it.
+</Callout>
 
 ### seccomp
 
-Seccomp filters the system calls that a process can make. Set `seccompProfile.type` at the Pod or container level:
+**Seccomp** is the system call filter of the kernel. You set `seccompProfile` at the Pod level or at the container level. For most applications, choose `type: RuntimeDefault`: the default profile of the container runtime, which blocks system calls that a normal application does not use.
 
-- `RuntimeDefault`: the default profile of the container runtime. It blocks system calls that normal apps do not need.
-- `Localhost`: a profile file on the node, named in `localhostProfile`. The path is relative to `/var/lib/kubelet/seccomp`.
-- `Unconfined`: no filter.
+If you set nothing, the container runs without a filter, as with `type: Unconfined`. The administrator can change this default in the configuration of the kubelet.
 
-When you set nothing, the container runs `Unconfined`, unless the kubelet of the node is configured to use `RuntimeDefault` for all Pods.
+## Put it together: a hardened Pod
 
-### AppArmor and SELinux
+This manifest uses all the fields from above. You can use it as a template for your own applications:
 
-AppArmor and SELinux are Linux security modules. A node uses one of them, depending on the distribution. Both limit which files and resources a program can use, even when it runs as root.
-
-- **AppArmor**: the `appArmorProfile` field is stable since Kubernetes v1.31 and exists at the Pod and container level. Its `type` is `RuntimeDefault`, `Localhost` (with the profile name in `localhostProfile`), or `Unconfined`. A `Localhost` profile must already be loaded on the node, otherwise the Pod does not start. The older annotation `container.apparmor.security.beta.kubernetes.io/...` is deprecated.
-- **SELinux**: `seLinuxOptions` sets the label of the process (`user`, `role`, `type`, `level`). The container runtime assigns a label automatically, so you set this field only when the node administrator gives you a label to use.
-
-### User namespaces
-
-With `hostUsers: false` in the Pod spec, the Pod runs in its own user namespace. UID 0 inside the container is mapped to a high, unprivileged UID on the node. A process that escapes the container has no root rights on the host. The feature is stable since Kubernetes v1.36. It is a Pod spec field, not part of `securityContext`.
-
-```yaml title="userns.yaml"
+```yaml title="secure-web.yaml" {6-12,17-21}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: userns
-spec:
-  hostUsers: false
-  containers:
-  - name: app
-    image: busybox:1.36
-    command: ["sleep", "3600"]
-```
-
-```bash
-kubectl apply -f userns.yaml
-kubectl wait --for=condition=Ready pod/userns
-kubectl exec userns -- cat /proc/self/uid_map
-```
-
-```text
-         0  833617920      65536
-```
-
-The line means: UIDs 0 to 65535 in the container are the UIDs that start at 833617920 on the node. The node must support the feature (a recent Linux kernel and container runtime, see [User Namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/)). A Pod with `hostUsers: false` cannot use `hostNetwork`, `hostPID`, or `hostIPC`.
-
-On kind, and on minikube with the Docker driver, the nodes are containers, and this Pod does not start there. It stays in `ContainerCreating`, `kubectl wait` ends with a timeout, and the event `FailedCreatePodSandBox` says `error mounting "sysfs"`. Use nodes that are physical or virtual machines for this example.
-
-## A Pod that meets the restricted standard
-
-The `restricted` level of the Pod Security Standards (see [Admission control](/learn/kubernetes/security/admission-control)) asks for these settings: run as non-root, no privilege escalation, drop `ALL` capabilities, and a seccomp profile. This template passes, and it also makes the root file system read-only:
-
-```yaml title="restricted-pod.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: web
+  name: secure-web
 spec:
   securityContext:
     runAsNonRoot: true
@@ -236,41 +202,63 @@ spec:
     emptyDir: {}
 ```
 
-Put the Pod-wide settings at the Pod level, so that init containers and sidecars get them too. `allowPrivilegeEscalation`, `readOnlyRootFilesystem`, and `capabilities` exist only at the container level, so you must repeat them in every container. In a Deployment, all these blocks are in the Pod template, under `spec.template.spec`.
+The block at the Pod level applies to every container of the Pod. The second block must be repeated in each container, because its fields exist only at the container level. The volume `tmp` is the only place where the application can still write.
 
-## Check the settings inside a container
-
-| Question | Command inside the container | What to look for |
-| --- | --- | --- |
-| Which user and groups? | `id` | `uid`, `gid`, `groups` |
-| Which user runs each process? | `ps` | The `USER` column |
-| Which capabilities? | `grep Cap /proc/1/status` | `CapEff` and `CapBnd` |
-| Is seccomp active? | `grep Seccomp /proc/1/status` | `Seccomp: 2` means a filter is active, `0` means none |
-| Can the process gain privileges? | `grep NoNewPrivs /proc/1/status` | `1` means `allowPrivilegeEscalation` is `false` |
-| Which AppArmor profile? | `cat /proc/1/attr/current` | Profile name and mode |
-| Is the root file system read-only? | `touch /test` | `Read-only file system` |
-| Is a user namespace in use? | `cat /proc/self/uid_map` | The second number is not `0` |
-
-Run each of them with `kubectl exec <pod> -- <command>`. To see what the API stored, read the manifest:
+Run the commands from the start of the lesson again:
 
 ```bash
-kubectl apply -f restricted-pod.yaml
-kubectl get pod web -o jsonpath='{.spec.securityContext}{"\n"}{.spec.containers[*].securityContext}{"\n"}'
+kubectl apply -f secure-web.yaml
+kubectl wait --for=condition=Ready pod/secure-web --timeout=60s
+kubectl exec secure-web -- id
+kubectl exec secure-web -- touch /test
+kubectl exec secure-web -- touch /tmp/test
+kubectl exec secure-web -- grep -E 'NoNewPrivs|CapBnd|Seccomp:' /proc/1/status
 ```
 
-Remove the example Pods when you have finished:
+```text
+uid=1000 gid=3000 groups=2000,3000
+touch: /test: Read-only file system
+command terminated with exit code 1
+CapBnd: 0000000000000000
+NoNewPrivs: 1
+Seccomp: 2
+```
+
+Every result is different from the Pod `plain`. `Seccomp: 2` means that the filter is on.
+
+In a Deployment, these blocks are in the Pod template, under `spec.template.spec`. A cluster can also force every Pod to have them, and [Pod Security Standards](/learn/kubernetes/security/pod-security-standards) shows how.
+
+Delete the example Pods:
 
 ```bash
-kubectl delete pod user-demo cap-demo userns web --ignore-not-found
+kubectl delete pod plain user-demo cap-demo secure-web
 ```
+
+<More title="AppArmor, SELinux, and user namespaces">
+
+These three features of the kernel depend on the node. The CKA and CKAD curricula do not name them.
+
+- **AppArmor** limits the files and resources that a program can use. The field is `appArmorProfile`, and its `type` is `RuntimeDefault`, `Localhost`, or `Unconfined`. A `Localhost` profile must already be loaded on the node, otherwise the Pod does not start. The command `cat /proc/1/attr/current` in the container prints the active profile.
+- **SELinux** does a similar job on other distributions. The field is `seLinuxOptions`. The container runtime assigns a label by itself, so set this field only when the administrator of the node gives you a label.
+- **User namespaces**: with `hostUsers: false` in the Pod spec, root in the container is a normal UID on the node. A process that escapes from the container then has no root rights. This feature is stable since Kubernetes v1.36 and needs a recent Linux kernel. On kind, such a Pod does not start, because the node itself is a container.
+
+</More>
+
+<More title="Rare fields">
+
+- `supplementalGroups` adds more GIDs to the process.
+- `fsGroupChangePolicy: OnRootMismatch` makes a Pod with a very large volume start faster. By default, the kubelet changes the group of every file at each mount. With this value, it does so only when the root directory of the volume does not have the right group.
+- `seccompProfile` with `type: Localhost` uses a profile file on the node. The field `localhostProfile` holds the path, relative to `/var/lib/kubelet/seccomp`.
+
+</More>
 
 <Callout type="exam">
-`kubectl run` has no flags for `securityContext`. Generate the manifest with `kubectl run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > pod.yaml` and add the fields by hand. Remember the levels: `capabilities`, `allowPrivilegeEscalation`, `privileged`, and `readOnlyRootFilesystem` go under the container, and `fsGroup` goes under the Pod. A field at the wrong level is rejected with an `unknown field` error. To change these fields on an existing Pod, delete it and create it again, or edit the Pod template of the Deployment.
+`kubectl run` has no flag for `securityContext`. Generate the manifest with `kubectl run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > pod.yaml` and add the fields by hand. Remember the levels: `capabilities`, `allowPrivilegeEscalation`, `privileged`, and `readOnlyRootFilesystem` go under the container, and `fsGroup` goes under the Pod.
 </Callout>
 
 ## Practice
 
-<Lab title="Harden a Pod and a Deployment with a security context">
+<Lab title="Harden a Pod and a Deployment">
 
 Create the start state:
 
@@ -279,18 +267,18 @@ kubectl create namespace demo
 kubectl create deployment web --image=nginx:1.29 -n demo
 ```
 
-Create a Pod named `secure-app` in the namespace `demo` with the image `busybox:1.36` and the command `sleep 3600`. At the end:
+Create a Pod `secure-app` in the namespace `demo` with the image `busybox:1.36` and the command `sleep 3600`:
 
 - The process runs as user `1000` and group `3000`.
 - The root file system is read-only.
 - The directory `/data` is writable. It is an `emptyDir` volume.
-- All capabilities are dropped, and privilege escalation is not allowed.
+- All capabilities are dropped, and the process cannot gain more rights.
 
-Then change the existing Deployment `web`, so that its container does not allow privilege escalation either. Prove each point with a command.
+Then change the existing Deployment `web`, so that its container cannot gain more rights either. Prove each point with a command.
 
 <Solution>
 
-Generate a starting manifest, then add the `securityContext` blocks and the volume:
+Generate a first manifest, then add the two `securityContext` blocks and the volume:
 
 ```bash
 kubectl -n demo run secure-app --image=busybox:1.36 --dry-run=client -o yaml -- sleep 3600 > secure-app.yaml
@@ -325,57 +313,36 @@ spec:
 
 ```bash
 kubectl apply -f secure-app.yaml
-kubectl -n demo wait --for=condition=Ready pod/secure-app
+kubectl -n demo wait --for=condition=Ready pod/secure-app --timeout=60s
 ```
 
-Check the user and group:
+Check the user, then try to write files. The `touch` command must fail, and the write to `/data` must work:
 
 ```bash
 kubectl -n demo exec secure-app -- id
-```
-
-```text
-uid=1000 gid=3000 groups=3000
-```
-
-Check the file system. The first command fails, the second one works:
-
-```bash
 kubectl -n demo exec secure-app -- touch /test
 kubectl -n demo exec secure-app -- sh -c 'echo ok > /data/test && cat /data/test'
 ```
 
 ```text
+uid=1000 gid=3000 groups=3000
 touch: /test: Read-only file system
 command terminated with exit code 1
 ok
 ```
 
-Check the capabilities. Every set is empty:
+Check the capabilities and the privilege escalation:
 
 ```bash
-kubectl -n demo exec secure-app -- grep Cap /proc/1/status
+kubectl -n demo exec secure-app -- grep -E 'NoNewPrivs|CapBnd' /proc/1/status
 ```
 
 ```text
-CapInh: 0000000000000000
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
 CapBnd: 0000000000000000
-CapAmb: 0000000000000000
-```
-
-Check privilege escalation. The kernel flag `NoNewPrivs` is `1` when `allowPrivilegeEscalation` is `false`:
-
-```bash
-kubectl -n demo exec secure-app -- grep NoNewPrivs /proc/1/status
-```
-
-```text
 NoNewPrivs: 1
 ```
 
-For the Deployment, add the field to the container in the Pod template. `kubectl edit deployment web -n demo` with the same lines works too:
+For the Deployment, add the field to the container in the Pod template:
 
 ```yaml title="web-security.yaml"
 spec:
@@ -391,12 +358,21 @@ spec:
 kubectl patch deployment web -n demo --patch-file web-security.yaml
 kubectl rollout status deployment web -n demo
 kubectl get pods -n demo -l app=web
+```
+
+When only the new Pod is left, check it:
+
+```bash
 kubectl exec deployment/web -n demo -- grep NoNewPrivs /proc/1/status
 ```
 
-When only the new Pod is left, the last command prints `NoNewPrivs: 1` here too.
+The command prints `NoNewPrivs: 1`.
 
-Clean up with `kubectl delete namespace demo`.
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
 
 </Solution>
 
@@ -404,8 +380,8 @@ Clean up with `kubectl delete namespace demo`.
 
 ## Summary
 
-- `spec.securityContext` sets defaults for the whole Pod. The `securityContext` of a container overrides them for that container.
-- `runAsUser`, `runAsGroup`, and `runAsNonRoot` control the identity of the process. `fsGroup` controls the group owner of volumes and exists only at the Pod level.
-- `allowPrivilegeEscalation`, `privileged`, `readOnlyRootFilesystem`, and `capabilities` exist only at the container level. Drop `ALL` capabilities and add back only what the app needs.
-- `seccompProfile`, `appArmorProfile`, and `seLinuxOptions` use kernel features of the node. `hostUsers: false` maps root in the container to an unprivileged user on the node.
-- Check the result from inside: `id`, `grep Cap /proc/1/status`, and a write test on the root file system.
+- `spec.securityContext` applies to the whole Pod. The `securityContext` of a container has priority for that container.
+- `runAsUser` and `runAsGroup` choose the identity of the process. `runAsNonRoot` only checks. `fsGroup` sets the group that owns the volumes.
+- `capabilities`, `allowPrivilegeEscalation`, `readOnlyRootFilesystem`, and `privileged` exist only at the container level. Drop `ALL` capabilities and add back only what you need.
+- `seccompProfile` with `type: RuntimeDefault` filters system calls.
+- Check from inside the container with `id`, with an attempt to write a file, and with `/proc/1/status`.
