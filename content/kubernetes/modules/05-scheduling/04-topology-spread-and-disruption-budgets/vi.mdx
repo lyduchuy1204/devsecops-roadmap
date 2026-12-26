@@ -1,15 +1,28 @@
 ---
 title: Topology Spread và PodDisruptionBudget
-description: Dàn đều Pod qua các zone và node, và giữ đủ Pod đang chạy trong lúc drain bằng PodDisruptionBudget.
+description: Dàn replica ra nhiều zone và node, rồi dùng PodDisruptionBudget để một lần drain không gỡ quá nhiều Pod cùng lúc.
 ---
 
-Các bài trước nói về cách chọn node cho từng Pod. Bài này xét một nhóm Pod và cả cluster. Bạn sẽ dàn đều replica qua các zone, quyết định Pod nào được ưu tiên khi cluster đã đầy, và giới hạn số Pod mà một lần drain có thể gỡ cùng lúc. Đây là ba công cụ riêng biệt. Nếu ôn thi CKA, hãy học PriorityClass và cách drain khi có PodDisruptionBudget trước, sau đó tới `topologySpreadConstraints`.
+Bạn chạy 4 replica để ứng dụng vẫn phục vụ được khi mất một node. Điều đó chỉ đúng khi bạn làm được hai việc:
 
-## Dàn đều Pod qua zone và node
+1. **Dàn các replica ra nhiều node.** Nếu cả bốn nằm trên một node, mất node đó là mất cả ứng dụng. Công cụ là **topology spread constraint**.
+2. **Không gỡ quá nhiều Pod cùng lúc khi bảo trì.** Drain một node sẽ evict mọi Pod trên đó. Công cụ là **PodDisruptionBudget**.
 
-Nếu mọi replica của một Deployment chạy trong cùng một zone, chỉ cần zone đó gặp sự cố là cả ứng dụng ngừng chạy. Pod anti-affinity trong bài [Node Selection](/learn/kubernetes/scheduling/node-selection) chỉ cho phép một Pod trên mỗi domain. **Topology spread constraint** linh hoạt hơn: mỗi domain có thể có nhiều Pod, nhưng số Pod giữa các domain phải gần bằng nhau.
+Trong bài này, bạn dàn Deployment `web` ra hai worker của cluster luyện tập, rồi drain một worker mà vẫn giữ đủ Pod.
 
-Một **domain** là nhóm node có cùng giá trị của một node label, gọi là **topology key**. Với key `topology.kubernetes.io/zone`, mỗi zone là một domain. Với `kubernetes.io/hostname`, mỗi node là một domain.
+## Dàn đều qua các zone
+
+Pod anti-affinity trong bài [Node Selection](/learn/kubernetes/scheduling/node-selection) chỉ cho mỗi node một Pod. Với 4 replica trên 2 worker, bạn cần một rule khác: mỗi bên hai Pod.
+
+Trước tiên, đặt mỗi worker vào một zone. Trên cloud, node thường có sẵn label này. Trên cluster luyện tập, bạn tự gắn:
+
+```bash
+kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
+kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
+kubectl get nodes -L topology.kubernetes.io/zone
+```
+
+Deployment này yêu cầu số Pod giữa các zone không được chênh nhau quá 1:
 
 ```yaml title="web.yaml" {15-21}
 apiVersion: apps/v1
@@ -17,7 +30,7 @@ kind: Deployment
 metadata:
   name: web
 spec:
-  replicas: 5
+  replicas: 4
   selector:
     matchLabels:
       app: web
@@ -34,118 +47,327 @@ spec:
             matchLabels:
               app: web
       containers:
-        - name: web
+        - name: nginx
           image: nginx:1.29
 ```
 
-Scheduler đếm số Pod khớp với `labelSelector` trong từng domain. **Skew** của một domain là số Pod của domain đó trừ đi số Pod nhỏ nhất trong các domain hợp lệ. Pod mới chỉ được đặt vào domain mà skew vẫn nhỏ hơn hoặc bằng `maxSkew`.
+```bash
+kubectl apply -f web.yaml
+kubectl rollout status deployment web
+kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+```
+
+```text
+NAME                   NODE
+web-5b7fd854cd-db256   kind-worker
+web-5b7fd854cd-n4lrq   kind-worker
+web-5b7fd854cd-pph4h   kind-worker2
+web-5b7fd854cd-qnphn   kind-worker2
+```
+
+Mỗi zone có hai Pod. Bốn field của constraint đọc như một câu:
+
+| Field | Trả lời câu hỏi |
+| --- | --- |
+| `labelSelector` | Đếm những Pod nào? Thường là các Pod của chính Deployment |
+| `topologyKey` | Đếm theo nhóm nào? Các node có cùng giá trị của label này là một nhóm, gọi là **domain** |
+| `maxSkew` | Các domain được chênh nhau tối đa bao nhiêu Pod? |
+| `whenUnsatisfiable` | Nếu không node nào giữ được mức chênh đó thì sao? `DoNotSchedule` để Pod `Pending`. `ScheduleAnyway` vẫn chạy Pod và chỉ ưu tiên chỗ ít lệch hơn |
+
+### Skew
+
+**Skew** của một domain là số Pod của domain đó trừ đi số Pod của domain ít nhất. Nếu bạn scale `web` lên 5, một zone có 3 Pod và zone kia có 2. Diagram cho thấy Pod thứ sáu chạy được ở đâu:
 
 <Diagram name="topology-spread" />
 
-Zone `zone-c` có ít Pod nhất, chỉ 1 Pod. Nếu đặt Pod thứ sáu vào `zone-a`, zone này sẽ có 3 Pod, nhiều hơn `zone-c` 2 Pod. Như vậy là vượt `maxSkew: 1`, nên chỉ `zone-c` được chọn.
+Trong diagram, `zone-a` đang có 3 Pod. Nếu Pod thứ sáu vào đó, `zone-a` có 4 Pod, còn `zone-b` có 2. Skew là 2, vượt `maxSkew: 1`. Vì vậy chỉ `zone-b` nhận được Pod này.
 
-Scheduler chỉ biết các zone có trong label của node. Nếu không node nào có label `topology.kubernetes.io/zone`, mọi Pod của Deployment này đều ở trạng thái Pending. Nếu chỉ một node có label này, mọi Pod sẽ dồn vào node đó. Vì vậy hãy gắn label cho mọi node trước khi tạo Deployment, như trong bài lab bên dưới.
+Control plane node không có label zone nên không được đếm. Điều này cũng có nghĩa là bạn phải gắn label cho mọi worker trước. Nếu không node nào có label, mọi Pod ở trạng thái `Pending`.
 
-### Các field
+## Dàn đều qua các node
 
-| Field | Ý nghĩa |
-| --- | --- |
-| `maxSkew` | Độ chênh lệch lớn nhất được phép giữa các domain. Phải lớn hơn 0. |
-| `topologyKey` | Node label dùng để chia domain. Node không có label này bị bỏ qua. |
-| `whenUnsatisfiable` | `DoNotSchedule` (mặc định) giữ Pod ở trạng thái Pending. `ScheduleAnyway` vẫn schedule Pod và chỉ ưu tiên node có skew thấp hơn. |
-| `labelSelector` | Những Pod nào được đếm. Thường là chính label của Pod. Chỉ Pod trong cùng namespace mới được đếm. |
-| `minDomains` | Số domain tối thiểu cần có. Không bắt buộc, chỉ dùng với `DoNotSchedule`. Ví dụ bạn đặt `minDomains: 3` nhưng chỉ có 2 zone. Khi đó scheduler coi như có zone thứ ba với 0 Pod, nên mỗi zone chỉ nhận tối đa `maxSkew` Pod. |
-| `matchLabelKeys` | Danh sách key của Pod label (không bắt buộc), ví dụ `pod-template-hash`, để mỗi revision của Deployment được đếm riêng. |
-| `nodeAffinityPolicy`, `nodeTaintsPolicy` | Node affinity và taint có ảnh hưởng đến việc node nào được đếm hay không. Giá trị mặc định là `Honor` và `Ignore`. |
+Cluster không có zone thì dàn theo node. Label `kubernetes.io/hostname` có sẵn trên mọi node, với giá trị riêng cho từng node, nên mỗi node là một domain. Lệnh `sed` chép `web.yaml` sang file mới và đổi `topologyKey`:
 
-<Callout type="warning" title="Control plane node cũng được đếm">
-Với `topologyKey: kubernetes.io/hostname`, mỗi node là một domain, kể cả control plane node. Mặc định, constraint không xét taint. Vì vậy control plane node là một domain luôn có 0 Pod. Với `maxSkew: 1` và `DoNotSchedule`, mỗi worker khi đó chỉ nhận được 1 Pod, và mọi Pod còn lại ở mãi trạng thái `Pending`. Hãy đặt `nodeTaintsPolicy: Honor` để scheduler không đếm những node có taint mà Pod không tolerate.
-</Callout>
-
-```yaml {5}
-topologySpreadConstraints:
-  - maxSkew: 1
-    topologyKey: kubernetes.io/hostname
-    whenUnsatisfiable: DoNotSchedule
-    nodeTaintsPolicy: Honor
-    labelSelector:
-      matchLabels:
-        app: web
+```bash
+kubectl delete deployment web
+kubectl wait --for=delete pod -l app=web --timeout=60s
+sed 's#topology.kubernetes.io/zone#kubernetes.io/hostname#' web.yaml > web-node.yaml
+kubectl apply -f web-node.yaml
+sleep 5
+kubectl get pods -l app=web -o wide
 ```
 
-Bạn có thể khai báo nhiều constraint, ví dụ một constraint cho zone và một constraint cho node. Node phải thỏa mãn tất cả. Nếu bạn không khai báo constraint nào, scheduler áp dụng constraint mặc định có sẵn với `ScheduleAnyway`, nên Pod của một Deployment vốn đã có xu hướng dàn ra một chút.
+```text
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+web-765984c7bb-cc4jt   1/1     Running   0          5s    10.244.1.4   kind-worker2   <none>           <none>
+web-765984c7bb-jttwt   0/1     Pending   0          5s    <none>       <none>         <none>           <none>
+web-765984c7bb-m6z5d   0/1     Pending   0          5s    <none>       <none>         <none>           <none>
+web-765984c7bb-n5rxb   1/1     Running   0          5s    10.244.2.4   kind-worker    <none>           <none>
+```
 
-Spread chỉ được kiểm tra lúc Pod được schedule. Khi bạn scale down, các Pod còn lại có thể phân bố không đều, và Kubernetes không chuyển chúng đi để dàn đều lại.
+Hai Pod `Pending`, dù hai worker còn nhiều chỗ. Đọc event:
 
-## PodDisruptionBudget
+```bash
+kubectl get events --field-selector reason=FailedScheduling
+```
 
-**PodDisruptionBudget** (PDB) giới hạn số Pod của một ứng dụng có thể ngừng cùng lúc do **voluntary disruption**, ví dụ khi drain node.
+```text
+0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match pod topology spread constraints. ...
+```
 
-```yaml title="web-pdb.yaml"
-apiVersion: policy/v1
-kind: PodDisruptionBudget
+Hãy đếm như scheduler:
+
+| Node | Số Pod `web` | Nhận thêm một Pod được không? |
+| --- | --- | --- |
+| `kind-control-plane` | 0 | Không, node có taint |
+| `kind-worker` | 1 | Không, skew sẽ là 2 - 0 = 2 |
+| `kind-worker2` | 1 | Không, skew sẽ là 2 - 0 = 2 |
+
+Control plane node là domain ít Pod nhất, và nó mãi mãi có 0 Pod. Mặc định, constraint đếm cả những node có taint. Field `nodeTaintsPolicy: Honor` sửa điều này: scheduler không đếm node có taint mà Pod không tolerate.
+
+```yaml title="web-node.yaml" {19}
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: web-pdb
+  name: web
 spec:
-  minAvailable: 3
+  replicas: 4
   selector:
     matchLabels:
       app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: web
+      containers:
+        - name: nginx
+          image: nginx:1.29
 ```
 
-Chỉ đặt `minAvailable` hoặc `maxUnavailable`, không đặt cả hai. Cả hai đều nhận một số hoặc một tỷ lệ phần trăm, và tỷ lệ phần trăm được làm tròn lên. Bạn có thể tạo cùng object này bằng một lệnh:
+Tạo lại Deployment từ file này:
 
 ```bash
-kubectl create pdb web-pdb --selector=app=web --min-available=3
+kubectl delete deployment web
+kubectl wait --for=delete pod -l app=web --timeout=60s
+kubectl apply -f web-node.yaml
+kubectl rollout status deployment web
+kubectl get pods -l app=web -o wide
+```
+
+Cả bốn Pod đều chạy, mỗi worker hai Pod.
+
+## Giữ đủ Pod khi drain
+
+Giờ bạn muốn bảo trì `kind-worker`. `kubectl drain` evict hai Pod trên đó gần như cùng lúc, và trong vài giây ứng dụng chỉ còn một nửa số Pod. **PodDisruptionBudget** (PDB) đặt giới hạn cho chuyện này.
+
+Một đồng nghiệp muốn thật an toàn, nên tạo một PDB giữ cả 4 Pod:
+
+```bash
+kubectl create pdb web-pdb --selector=app=web --min-available=4
 kubectl get pdb web-pdb
 ```
 
-Cột `ALLOWED DISRUPTIONS` cho biết hiện tại có thể evict bao nhiêu Pod khớp selector. Với năm replica healthy và `minAvailable: 3`, cột này hiển thị 2. Lúc này cluster của bạn chưa có Pod healthy nào khớp selector, nên bạn thấy 0.
+```text
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web-pdb   4               N/A               0                     0s
+```
 
-PDB chỉ có tác dụng qua **Eviction API**. `kubectl drain` dùng API này. Khi một lần evict làm vi phạm budget, API server trả về HTTP 429 và drain thử lại cho đến khi budget cho phép. Lệnh `kubectl delete pod` trực tiếp không dùng Eviction API, nên bỏ qua PDB. Scale down một Deployment cũng bỏ qua PDB.
+`ALLOWED DISRUPTIONS` là số Pod được phép evict ngay lúc này. PDB chỉ đếm Pod **healthy**, tức là Pod đang ready. Đang có 4 Pod như vậy và phải giữ 4, nên con số là 0.
 
-Nếu `maxUnavailable` là 0, hoặc `minAvailable` bằng số replica, số disruption được phép luôn là 0 và drain không bao giờ hoàn tất. Cách drain an toàn được trình bày kỹ hơn trong bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+### Một lần drain bị chặn
 
-Hãy xóa PDB ví dụ này, vì nó cũng bảo vệ các Pod mang label `app=web` ở những bài sau:
+`--ignore-daemonsets` bỏ qua các Pod của DaemonSet, còn `--timeout=10s` dừng lệnh sau 10 giây. Nếu không có `--timeout`, lệnh này chờ mãi:
 
 ```bash
+kubectl drain kind-worker --ignore-daemonsets --timeout=10s
+```
+
+```text
+node/kind-worker cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-ng6gr, kube-system/kube-proxy-cs7wl
+evicting pod default/web-778c89c685-mhcrh
+evicting pod default/web-778c89c685-5swxq
+error when evicting pods/"web-778c89c685-mhcrh" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+error when evicting pods/"web-778c89c685-5swxq" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+error when evicting pods/"web-778c89c685-5swxq" -n "default": global timeout reached: 10s
+error when evicting pods/"web-778c89c685-mhcrh" -n "default": global timeout reached: 10s
+```
+
+Drain không tự xóa Pod. Nó gửi yêu cầu tới **Eviction API** của API server. API server so với PDB rồi từ chối, và drain thử lại mỗi 5 giây.
+
+Khi gặp thông báo này, hãy chạy `kubectl get pdb -A` và tìm PDB có `ALLOWED DISRUPTIONS` là 0. Có ba cách để con số này lớn hơn 0:
+
+- Giảm `minAvailable`.
+- Thêm một replica cho Deployment.
+- Sửa các Pod chưa ready.
+
+Ở đây, giữ 3 trong 4 Pod là đủ:
+
+```bash
+kubectl patch pdb web-pdb -p '{"spec":{"minAvailable":3}}'
+kubectl get pdb web-pdb
+kubectl drain kind-worker --ignore-daemonsets
+```
+
+```text
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web-pdb   3               N/A               1                     10s
+node/kind-worker already cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-ng6gr, kube-system/kube-proxy-cs7wl
+evicting pod default/web-778c89c685-mhcrh
+evicting pod default/web-778c89c685-5swxq
+pod/web-778c89c685-mhcrh evicted
+pod/web-778c89c685-5swxq evicted
+node/kind-worker drained
+```
+
+Lần này drain chạy xong. PDB chỉ cho evict từng Pod một: Pod thứ hai phải chờ tới khi Pod thay thế của Pod thứ nhất ready. Nếu Pod thay thế start chậm, bạn thấy thêm vài dòng `error ... will retry after 5s`. Đó là bình thường, vì drain tự thử lại:
+
+<Diagram name="drain-with-pdb" />
+
+### minAvailable hay maxUnavailable
+
+Bạn chọn một trong hai, không đặt cả hai:
+
+- `minAvailable: 3` giữ ít nhất 3 Pod healthy.
+- `maxUnavailable: 1` cho phép tối đa 1 Pod ngừng. Giá trị này vẫn đúng khi bạn đổi số replica, nên nó thường là lựa chọn tốt hơn.
+
+Cả hai nhận một số hoặc một tỷ lệ phần trăm như `50%`, và tỷ lệ phần trăm được làm tròn lên. Nếu `minAvailable` bằng số replica, hoặc `maxUnavailable` là 0, drain không bao giờ xong.
+
+### PDB không chặn mọi thứ
+
+PDB chỉ có tác dụng với những thao tác đi qua Eviction API:
+
+| Thao tác | PDB có chặn không? |
+| --- | --- |
+| `kubectl drain` | Có |
+| `kubectl delete pod` | Không |
+| Scale Deployment xuống | Không |
+| Rolling update | Không, Deployment theo `maxUnavailable` của chính nó |
+| Node hỏng | Không |
+
+## Dàn lại sau khi drain
+
+Bảo trì xong, bạn cho node nhận Pod trở lại:
+
+```bash
+kubectl uncordon kind-worker
+kubectl get pods -l app=web -o wide
+```
+
+Cả bốn Pod vẫn nằm trên `kind-worker2`. Lúc drain, constraint cho phép điều này: node bị cordon có một taint, nên với `nodeTaintsPolicy: Honor`, scheduler không đếm `kind-worker`. `kind-worker2` khi đó là domain duy nhất.
+
+Uncordon không đưa Pod trở lại. Constraint chỉ được xét khi một Pod được schedule, và Kubernetes không chuyển Pod đang chạy. Bạn cần Pod mới, và một rollout tạo ra chúng. `sleep 10` chờ các Pod cũ dừng hẳn:
+
+```bash
+kubectl rollout restart deployment web
+kubectl rollout status deployment web
+sleep 10
+kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+```
+
+```text
+NAME                  NODE
+web-b7f7b4749-2j4q7   kind-worker
+web-b7f7b4749-hx65s   kind-worker
+web-b7f7b4749-qvd2m   kind-worker
+web-b7f7b4749-w4hnq   kind-worker2
+```
+
+Kết quả là 3 và 1, không phải 2 và 2. Trong lúc rollout, Pod cũ và Pod mới cùng có label `app=web`, nên scheduler đếm cả hai. `kind-worker2` còn đầy Pod cũ, vì vậy Pod mới dồn về `kind-worker`. Khi Pod cũ biến mất, chỗ lệch lộ ra.
+
+`matchLabelKeys` sửa điều này. Mỗi phiên bản của Deployment có một giá trị riêng trong label `pod-template-hash`. Khi bạn đưa key này vào constraint, scheduler chỉ đếm Pod cùng phiên bản. Mở Deployment và thêm hai dòng được highlight vào constraint. Trong editor, các field có thể đứng theo thứ tự khác:
+
+```bash
+kubectl edit deployment web
+```
+
+```yaml {5-6}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys:
+            - pod-template-hash
+```
+
+Thay đổi này khởi động một rollout. Khi nó xong, mỗi worker lại có hai Pod:
+
+```bash
+kubectl rollout status deployment web
+sleep 10
+kubectl get pods -l app=web -o wide
+```
+
+<More title="Các field ít dùng của topology spread constraint">
+
+- `minDomains` là số domain tối thiểu, chỉ dùng với `DoNotSchedule`. Ví dụ bạn đặt `minDomains: 3` nhưng chỉ có 2 zone. Scheduler coi như có zone thứ ba với 0 Pod, nên mỗi zone chỉ nhận tối đa `maxSkew` Pod.
+- `nodeAffinityPolicy` mặc định là `Honor`: node không khớp `nodeSelector` hoặc node affinity của Pod không được đếm. `nodeTaintsPolicy` mặc định là `Ignore`.
+- Bạn đặt được nhiều constraint, ví dụ một cho zone và một cho node. Node phải thỏa mãn tất cả.
+- Nếu Pod không có constraint nào, scheduler dùng constraint có sẵn với `ScheduleAnyway`. Vì vậy Pod của một Deployment vốn đã dàn ra một chút, nhưng không có gì bảo đảm.
+
+</More>
+
+<Callout type="exam">
+Tạo PDB bằng `kubectl create pdb NAME --selector=app=x --min-available=1` hoặc `--max-unavailable=1`. Drain bị treo với thông báo `Cannot evict pod` thì nguyên nhân là một PDB. Với spread constraint, copy một ví dụ từ trang "Pod Topology Spread Constraints" trên kubernetes.io, và dùng `kubectl explain pod.spec.topologySpreadConstraints` để nhớ tên các field.
+</Callout>
+
+Dọn dẹp:
+
+```bash
+kubectl delete deployment web
 kubectl delete pdb web-pdb
+kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
 ```
 
 ## Thực hành
 
-<Lab title="Dàn đều, ưu tiên và bảo vệ một Deployment">
+<Lab title="Dàn một Deployment đang chạy và hoàn tất một lần drain bị chặn">
 
-Dùng cluster luyện tập với các node `kind-control-plane`, `kind-worker` và `kind-worker2`. Tạo Deployment `stock` mà bạn sẽ sửa ở task cuối:
+Tạo các object của lab:
 
-```bash
-kubectl create deployment stock --image=nginx:1.29 --replicas=4
-```
-
-1. Đặt `kind-worker` vào zone `zone-a` và `kind-worker2` vào zone `zone-b` bằng label `topology.kubernetes.io/zone`.
-2. Tạo một PriorityClass tên `shop-high` với giá trị `100000`. Class này không được là global default.
-3. Tạo một Deployment tên `shop` có 4 replica với image `nginx:1.29`, dùng `shop-high`. Số Pod giữa hai zone không được chênh nhau quá 1. Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`.
-4. Tạo một PodDisruptionBudget tên `shop-pdb` giữ ít nhất 3 Pod `shop` luôn sẵn sàng. Kiểm tra xem lúc này một lần drain có thể evict bao nhiêu Pod.
-5. Scale `shop` xuống 3 replica và kiểm tra lại PDB.
-6. Sửa Deployment `stock` đã có. Các Pod của nó cũng dùng `shop-high`. Số Pod giữa hai node không được chênh nhau quá 1, và Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`. Cả 4 Pod đều phải chạy.
-
-<Solution>
-
-Gắn label cho node và tạo class:
-
-```bash
-kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
-kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
-kubectl create priorityclass shop-high --value=100000 --description="Shop services"
-```
-
-```yaml title="shop.yaml"
+```yaml title="lab.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock
+  namespace: demo
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: stock
+  template:
+    metadata:
+      labels:
+        app: stock
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.29
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: shop
+  namespace: demo
 spec:
-  replicas: 4
+  replicas: 2
   selector:
     matchLabels:
       app: shop
@@ -154,54 +376,52 @@ spec:
       labels:
         app: shop
     spec:
-      priorityClassName: shop-high
       topologySpreadConstraints:
         - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
+          topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               app: shop
       containers:
-        - name: web
+        - name: nginx
           image: nginx:1.29
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shop-pdb
+  namespace: demo
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: shop
 ```
 
 ```bash
-kubectl apply -f shop.yaml
-kubectl rollout status deployment shop
-kubectl get pods -l app=shop -o wide
-kubectl get pods -l app=shop -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl apply -f lab.yaml
+kubectl -n demo rollout status deployment stock
+kubectl -n demo rollout status deployment shop
 ```
 
-Hai Pod chạy trên `kind-worker` và hai Pod chạy trên `kind-worker2`. Node `kind-control-plane` không có label zone nên constraint bỏ qua node này. Mọi Pod đều có priority 100000.
+1. Sửa Deployment `stock`. Số Pod giữa hai worker không được chênh nhau quá 1, và Pod nào làm vi phạm quy tắc này thì phải ở trạng thái `Pending`. Quy tắc phải đúng cả sau mỗi rollout. Cả 4 Pod phải chạy.
+2. Tạo PodDisruptionBudget `stock-pdb` cho `stock`. Khi bảo trì, tối đa 1 Pod được ngừng cùng lúc, dù sau này số replica thay đổi.
+3. Drain `kind-worker2`. Lệnh drain bị chặn. Tìm nguyên nhân và làm cho nó chạy xong. Không sửa và không xóa PDB nào.
+4. Cho `kind-worker2` nhận Pod trở lại, rồi đưa các Pod `stock` về trạng thái dàn đều.
 
-Tạo PDB và kiểm tra:
+<Solution>
 
-```bash
-kubectl create pdb shop-pdb --selector=app=shop --min-available=3
-kubectl get pdb shop-pdb
-```
-
-`ALLOWED DISRUPTIONS` là 1, vì có 4 Pod đang chạy và phải giữ lại 3 Pod.
+**Task 1.** Constraint nằm trong Pod template của Deployment:
 
 ```bash
-kubectl scale deployment shop --replicas=3
-kubectl get pdb shop-pdb
-```
-
-Lệnh scale down không bị chặn, vì scale không dùng Eviction API. Lúc này `ALLOWED DISRUPTIONS` là 0, nên drain `kind-worker` hoặc `kind-worker2` sẽ phải chờ đến khi bạn thêm replica hoặc sửa PDB.
-
-Với task cuối, cả hai field đều nằm trong Pod template của Deployment đã có:
-
-```bash
-kubectl edit deployment stock
+kubectl -n demo edit deployment stock
 ```
 
 ```yaml
   template:
     spec:
-      priorityClassName: shop-high
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -215,22 +435,57 @@ kubectl edit deployment stock
 ```
 
 ```bash
-kubectl rollout status deployment stock
-kubectl get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PRIORITY:.spec.priority
+kubectl -n demo rollout status deployment stock
+sleep 10
+kubectl -n demo get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
 ```
 
-Mỗi worker chạy hai Pod, và mọi Pod đều có priority 100000. Một Pod cũ có priority 0 có thể còn trong danh sách thêm vài giây. Có hai dòng dễ bị quên:
+Mỗi worker có hai Pod. Nếu thiếu `nodeTaintsPolicy: Honor`, control plane node cũng được đếm và hai Pod ở mãi trạng thái `Pending`.
 
-- Nếu thiếu `nodeTaintsPolicy: Honor`, control plane node được đếm như một domain có 0 Pod, và hai Pod ở mãi trạng thái `Pending`.
-- Nếu thiếu `matchLabelKeys`, trong lúc rollout scheduler đếm cả các Pod cũ. Khi Pod cũ đã dừng hết, các Pod mới có thể phân bố không đều.
+**Task 2.** "Dù số replica thay đổi" nghĩa là `maxUnavailable`:
+
+```bash
+kubectl -n demo create pdb stock-pdb --selector=app=stock --max-unavailable=1
+kubectl -n demo get pdb
+```
+
+```text
+NAME        MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+shop-pdb    2               N/A               0                     14s
+stock-pdb   N/A             1                 1                     0s
+```
+
+**Task 3.** Thử drain:
+
+```bash
+kubectl drain kind-worker2 --ignore-daemonsets --timeout=30s
+```
+
+Các Pod `stock` lần lượt rời node, còn một Pod `shop` ở lại với thông báo `Cannot evict pod as it would violate the pod's disruption budget`. Bảng trên cho biết lý do: `shop-pdb` giữ 2 Pod, và `shop` chỉ có 2 replica. Bạn không được sửa PDB, nên hãy thêm một replica:
+
+```bash
+kubectl -n demo scale deployment shop --replicas=3
+kubectl -n demo rollout status deployment shop
+kubectl drain kind-worker2 --ignore-daemonsets
+```
+
+**Task 4.** Uncordon không chuyển Pod, vì vậy cần thêm một rollout:
+
+```bash
+kubectl uncordon kind-worker2
+kubectl -n demo rollout restart deployment stock
+kubectl -n demo rollout status deployment stock
+sleep 10
+kubectl -n demo get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+kubectl get nodes
+```
+
+Mỗi worker lại có hai Pod `stock`, và không node nào còn `SchedulingDisabled`.
 
 Dọn dẹp:
 
 ```bash
-kubectl delete pdb shop-pdb
-kubectl delete deployment shop stock
-kubectl delete priorityclass shop-high
-kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
+kubectl delete namespace demo
 ```
 
 </Solution>
@@ -239,6 +494,8 @@ kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
 
 ## Tóm tắt
 
-- Topology spread constraint đếm số Pod khớp selector trong mỗi domain và giữ độ chênh lệch không vượt quá `maxSkew`.
-- `DoNotSchedule` giữ Pod ở trạng thái Pending nếu việc đặt Pod làm vi phạm constraint. `ScheduleAnyway` chỉ ưu tiên cách dàn đều hơn.
-- PodDisruptionBudget giới hạn voluntary eviction qua Eviction API, ví dụ `kubectl drain`. Lệnh delete trực tiếp, scale, taint-based eviction và node-pressure eviction đều bỏ qua PDB.
+- Topology spread constraint đếm Pod trong từng domain và giữ mức chênh không quá `maxSkew`. Domain là một zone hoặc một node, tùy `topologyKey`.
+- `DoNotSchedule` để Pod `Pending` khi không còn chỗ hợp lệ. `ScheduleAnyway` chỉ ưu tiên chỗ ít lệch hơn.
+- Với `kubernetes.io/hostname`, hãy thêm `nodeTaintsPolicy: Honor`, nếu không control plane node cũng được đếm. Thêm `matchLabelKeys: [pod-template-hash]` để Pod vẫn đều sau một rollout.
+- PodDisruptionBudget giới hạn số Pod mà drain được gỡ cùng lúc. Khi `ALLOWED DISRUPTIONS` là 0, drain phải chờ.
+- Muốn drain chạy tiếp, hãy thêm replica, sửa Pod chưa ready hoặc nới PDB. Sau khi uncordon, dàn lại Pod bằng `kubectl rollout restart`.

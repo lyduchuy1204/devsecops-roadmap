@@ -1,15 +1,28 @@
 ---
 title: Topology Spread and Disruption Budgets
-description: Spread Pods evenly across zones and nodes, and keep enough Pods running during a drain with a PodDisruptionBudget.
+description: Spread replicas over zones and nodes, and use a PodDisruptionBudget so that a drain does not remove too many Pods at the same time.
 ---
 
-The earlier lessons chose a node for one Pod. This lesson looks at a group of Pods and at the whole cluster. You will spread replicas across zones, decide which Pods win when the cluster is full, and limit how many Pods a drain can remove at the same time. These are three separate tools. For the CKA, first learn PriorityClass and the drain with a PodDisruptionBudget, then `topologySpreadConstraints`.
+You run 4 replicas so that the application still works when you lose a node. This is only true when you do two things:
 
-## Spread Pods across zones and nodes
+1. **Spread the replicas over several nodes.** If all four are on one node, you lose the whole application with that node. The tool is a **topology spread constraint**.
+2. **Do not remove too many Pods at the same time during maintenance.** A drain evicts every Pod of a node. The tool is a **PodDisruptionBudget**.
 
-If all replicas of a Deployment run in one zone, one zone failure stops the whole application. Pod anti-affinity from [Node Selection](/learn/kubernetes/scheduling/node-selection) allows only one Pod per domain. **Topology spread constraints** are more flexible: they allow many Pods per domain, but keep the numbers close.
+In this lesson, you spread the Deployment `web` over the two workers of the practice cluster. Then you drain one worker and still keep enough Pods.
 
-A **domain** is a group of nodes with the same value for a node label, the **topology key**. With the key `topology.kubernetes.io/zone`, every zone is one domain. With `kubernetes.io/hostname`, every node is one domain.
+## Spread evenly over zones
+
+Pod anti-affinity from [Node Selection](/learn/kubernetes/scheduling/node-selection) allows only one Pod on each node. With 4 replicas on 2 workers, you need another rule: two Pods on each side.
+
+First put each worker into a zone. In a cloud, nodes usually have this label already. On the practice cluster, you add it yourself:
+
+```bash
+kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
+kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
+kubectl get nodes -L topology.kubernetes.io/zone
+```
+
+This Deployment says that the number of Pods in the zones must not differ by more than 1:
 
 ```yaml title="web.yaml" {15-21}
 apiVersion: apps/v1
@@ -17,7 +30,7 @@ kind: Deployment
 metadata:
   name: web
 spec:
-  replicas: 5
+  replicas: 4
   selector:
     matchLabels:
       app: web
@@ -34,118 +47,327 @@ spec:
             matchLabels:
               app: web
       containers:
-        - name: web
+        - name: nginx
           image: nginx:1.29
 ```
 
-The scheduler counts the Pods that match `labelSelector` in each domain. The **skew** of a domain is its count minus the smallest count of all eligible domains. A new Pod may only go to a domain where the skew stays at or below `maxSkew`.
+```bash
+kubectl apply -f web.yaml
+kubectl rollout status deployment web
+kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+```
+
+```text
+NAME                   NODE
+web-5b7fd854cd-db256   kind-worker
+web-5b7fd854cd-n4lrq   kind-worker
+web-5b7fd854cd-pph4h   kind-worker2
+web-5b7fd854cd-qnphn   kind-worker2
+```
+
+Each zone has two Pods. You can read the four fields of the constraint like a sentence:
+
+| Field | The question it answers |
+| --- | --- |
+| `labelSelector` | Which Pods are counted? Usually the Pods of the Deployment itself |
+| `topologyKey` | In which groups are they counted? All nodes with the same value of this label are one group, called a **domain** |
+| `maxSkew` | By how many Pods may the domains differ? |
+| `whenUnsatisfiable` | What if no node can keep this difference? `DoNotSchedule` leaves the Pod `Pending`. `ScheduleAnyway` runs the Pod and only prefers the better place |
+
+### Skew
+
+The **skew** of a domain is its number of Pods minus the number of Pods in the smallest domain. If you scale `web` to 5, one zone has 3 Pods and the other has 2. The diagram shows where a sixth Pod can run:
 
 <Diagram name="topology-spread" />
 
-Zone `zone-c` has the smallest count, 1. A sixth Pod in `zone-a` would make that zone 3, which is 2 more than `zone-c`. That breaks `maxSkew: 1`, so only `zone-c` is allowed.
+In the diagram, `zone-a` already has 3 Pods. If the sixth Pod goes there, `zone-a` has 4 Pods and `zone-b` has 2. The skew is 2, which is above `maxSkew: 1`. So only `zone-b` can take the Pod.
 
-The scheduler knows only the zones that it finds in the node labels. If no node has the label `topology.kubernetes.io/zone`, all Pods of this Deployment stay Pending. If only one node has the label, all Pods go to that node. So label all nodes before you create the Deployment, as in the lab below.
+The control plane node has no zone label, so it is not counted. This also means that you must label all workers first. If no node has the label, all Pods stay `Pending`.
 
-### The fields
+## Spread evenly over nodes
 
-| Field | Meaning |
-| --- | --- |
-| `maxSkew` | The largest allowed difference between domains. Must be greater than 0. |
-| `topologyKey` | The node label that defines the domains. Nodes without this label are skipped. |
-| `whenUnsatisfiable` | `DoNotSchedule` (the default) keeps the Pod Pending. `ScheduleAnyway` still schedules it and only prefers nodes with a lower skew. |
-| `labelSelector` | Which Pods are counted. Usually the labels of the Pod itself. Only Pods in the same namespace count. |
-| `minDomains` | The smallest number of domains you need. Optional, only with `DoNotSchedule`. Example: you set `minDomains: 3`, but there are only 2 zones. The scheduler then acts as if a third zone had 0 Pods, so each zone gets at most `maxSkew` Pods. |
-| `matchLabelKeys` | Optional list of Pod label keys, such as `pod-template-hash`, so that each Deployment revision is counted alone. |
-| `nodeAffinityPolicy`, `nodeTaintsPolicy` | Whether node affinity and taints decide which nodes are counted. The defaults are `Honor` and `Ignore`. |
+A cluster without zones spreads over nodes. Every node already has the label `kubernetes.io/hostname` with its own value, so each node is a domain. The command `sed` copies `web.yaml` to a new file and changes the `topologyKey`:
 
-<Callout type="warning" title="The control plane node counts too">
-With `topologyKey: kubernetes.io/hostname`, every node is a domain, also the control plane node. By default, a constraint ignores taints. So the control plane node is a domain that always has 0 Pods. With `maxSkew: 1` and `DoNotSchedule`, each worker then gets only 1 Pod, and all other Pods stay `Pending`. Set `nodeTaintsPolicy: Honor`, and the scheduler does not count nodes with a taint that the Pod does not tolerate.
-</Callout>
-
-```yaml {5}
-topologySpreadConstraints:
-  - maxSkew: 1
-    topologyKey: kubernetes.io/hostname
-    whenUnsatisfiable: DoNotSchedule
-    nodeTaintsPolicy: Honor
-    labelSelector:
-      matchLabels:
-        app: web
+```bash
+kubectl delete deployment web
+kubectl wait --for=delete pod -l app=web --timeout=60s
+sed 's#topology.kubernetes.io/zone#kubernetes.io/hostname#' web.yaml > web-node.yaml
+kubectl apply -f web-node.yaml
+sleep 5
+kubectl get pods -l app=web -o wide
 ```
 
-You can list several constraints, for example one for zones and one for nodes. A node must pass all of them. If you set no constraint, the scheduler applies built-in defaults with `ScheduleAnyway`, so Pods of a Deployment already tend to spread a little.
+```text
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+web-765984c7bb-cc4jt   1/1     Running   0          5s    10.244.1.4   kind-worker2   <none>           <none>
+web-765984c7bb-jttwt   0/1     Pending   0          5s    <none>       <none>         <none>           <none>
+web-765984c7bb-m6z5d   0/1     Pending   0          5s    <none>       <none>         <none>           <none>
+web-765984c7bb-n5rxb   1/1     Running   0          5s    10.244.2.4   kind-worker    <none>           <none>
+```
 
-Spread is checked only when a Pod is scheduled. When you scale down, the remaining Pods can become uneven, and Kubernetes does not move them back.
+Two Pods are `Pending`, although the two workers have plenty of room. Read the event:
 
-## PodDisruptionBudget
+```bash
+kubectl get events --field-selector reason=FailedScheduling
+```
 
-A **PodDisruptionBudget** (PDB) limits how many Pods of an application can be down at the same time because of a **voluntary disruption**, such as a node drain.
+```text
+0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match pod topology spread constraints. ...
+```
 
-```yaml title="web-pdb.yaml"
-apiVersion: policy/v1
-kind: PodDisruptionBudget
+Count like the scheduler:
+
+| Node | Number of `web` Pods | Can it take one more Pod? |
+| --- | --- | --- |
+| `kind-control-plane` | 0 | No, the node has a taint |
+| `kind-worker` | 1 | No, the skew would be 2 - 0 = 2 |
+| `kind-worker2` | 1 | No, the skew would be 2 - 0 = 2 |
+
+The control plane node is the smallest domain, and it has 0 Pods forever. By default, a constraint also counts nodes with a taint. The field `nodeTaintsPolicy: Honor` changes this: the scheduler does not count a node with a taint that the Pod does not tolerate.
+
+```yaml title="web-node.yaml" {19}
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: web-pdb
+  name: web
 spec:
-  minAvailable: 3
+  replicas: 4
   selector:
     matchLabels:
       app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: web
+      containers:
+        - name: nginx
+          image: nginx:1.29
 ```
 
-Set either `minAvailable` or `maxUnavailable`, not both. Both accept a number or a percentage, and a percentage is rounded up. You can create the same object with one command:
+Create the Deployment again from this file:
 
 ```bash
-kubectl create pdb web-pdb --selector=app=web --min-available=3
+kubectl delete deployment web
+kubectl wait --for=delete pod -l app=web --timeout=60s
+kubectl apply -f web-node.yaml
+kubectl rollout status deployment web
+kubectl get pods -l app=web -o wide
+```
+
+All four Pods run, two on each worker.
+
+## Keep enough Pods during a drain
+
+Now you want to do maintenance on `kind-worker`. `kubectl drain` evicts the two Pods there almost at the same time, and for some seconds the application has only half of its Pods. A **PodDisruptionBudget** (PDB) sets a limit for this.
+
+A colleague wants to be very safe and creates a PDB that keeps all 4 Pods:
+
+```bash
+kubectl create pdb web-pdb --selector=app=web --min-available=4
 kubectl get pdb web-pdb
 ```
 
-The column `ALLOWED DISRUPTIONS` tells you how many matching Pods can be evicted right now. With five healthy replicas and `minAvailable: 3`, it shows 2. Your cluster has no healthy Pod that matches the selector now, so you see 0.
+```text
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web-pdb   4               N/A               0                     0s
+```
 
-A PDB only works through the **Eviction API**. `kubectl drain` uses this API. When an eviction would break the budget, the API server answers with HTTP 429 and the drain retries until the budget allows it. A direct `kubectl delete pod` does not use the Eviction API, so it ignores the PDB. Scaling a Deployment down also ignores it.
+`ALLOWED DISRUPTIONS` is the number of Pods that may be evicted right now. A PDB counts only **healthy** Pods, which means Pods that are ready. There are 4 of them and 4 must stay, so the number is 0.
 
-If `maxUnavailable` is 0, or `minAvailable` equals the number of replicas, the allowed disruptions stay at 0 and a drain never finishes. More on safe drains in [Troubleshoot Nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+### A drain that is blocked
 
-Remove the example, because it also protects Pods of later lessons with the label `app=web`:
+`--ignore-daemonsets` skips the Pods of DaemonSets, and `--timeout=10s` stops the command after 10 seconds. Without `--timeout`, this command waits forever:
 
 ```bash
+kubectl drain kind-worker --ignore-daemonsets --timeout=10s
+```
+
+```text
+node/kind-worker cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-ng6gr, kube-system/kube-proxy-cs7wl
+evicting pod default/web-778c89c685-mhcrh
+evicting pod default/web-778c89c685-5swxq
+error when evicting pods/"web-778c89c685-mhcrh" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+error when evicting pods/"web-778c89c685-5swxq" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+error when evicting pods/"web-778c89c685-5swxq" -n "default": global timeout reached: 10s
+error when evicting pods/"web-778c89c685-mhcrh" -n "default": global timeout reached: 10s
+```
+
+A drain does not delete Pods itself. It sends requests to the **Eviction API** of the API server. The API server checks the PDB and refuses, and the drain tries again every 5 seconds.
+
+When you see this message, run `kubectl get pdb -A` and look for a PDB with 0 `ALLOWED DISRUPTIONS`. There are three ways to get this number above 0:
+
+- Lower `minAvailable`.
+- Add a replica to the Deployment.
+- Fix the Pods that are not ready.
+
+Here it is enough to keep 3 of 4 Pods:
+
+```bash
+kubectl patch pdb web-pdb -p '{"spec":{"minAvailable":3}}'
+kubectl get pdb web-pdb
+kubectl drain kind-worker --ignore-daemonsets
+```
+
+```text
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web-pdb   3               N/A               1                     10s
+node/kind-worker already cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-ng6gr, kube-system/kube-proxy-cs7wl
+evicting pod default/web-778c89c685-mhcrh
+evicting pod default/web-778c89c685-5swxq
+pod/web-778c89c685-mhcrh evicted
+pod/web-778c89c685-5swxq evicted
+node/kind-worker drained
+```
+
+This time the drain finishes. The PDB allows only one eviction at a time: the second Pod has to wait until the replacement of the first Pod is ready. If the replacement starts slowly, you also see some lines with `error ... will retry after 5s`. This is normal, because the drain tries again by itself:
+
+<Diagram name="drain-with-pdb" />
+
+### minAvailable or maxUnavailable
+
+You choose one of them, not both:
+
+- `minAvailable: 3` keeps at least 3 healthy Pods.
+- `maxUnavailable: 1` allows at most 1 Pod to be down. This value is still right when you change the number of replicas, so it is usually the better choice.
+
+Both accept a number or a percentage such as `50%`, and a percentage is rounded up. If `minAvailable` equals the number of replicas, or `maxUnavailable` is 0, a drain never finishes.
+
+### A PDB does not stop everything
+
+A PDB works only for actions that go through the Eviction API:
+
+| Action | Does the PDB stop it? |
+| --- | --- |
+| `kubectl drain` | Yes |
+| `kubectl delete pod` | No |
+| Scaling a Deployment down | No |
+| A rolling update | No, a Deployment follows its own `maxUnavailable` |
+| A node that fails | No |
+
+## Spread again after a drain
+
+The maintenance is over, and the node may take Pods again:
+
+```bash
+kubectl uncordon kind-worker
+kubectl get pods -l app=web -o wide
+```
+
+All four Pods are still on `kind-worker2`. During the drain, the constraint allowed this: a cordoned node has a taint, so with `nodeTaintsPolicy: Honor` the scheduler did not count `kind-worker`. `kind-worker2` was then the only domain.
+
+Uncordon does not bring the Pods back. A constraint is checked only when a Pod is scheduled, and Kubernetes does not move running Pods. You need new Pods, and a rollout creates them. `sleep 10` waits until the old Pods are gone:
+
+```bash
+kubectl rollout restart deployment web
+kubectl rollout status deployment web
+sleep 10
+kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+```
+
+```text
+NAME                  NODE
+web-b7f7b4749-2j4q7   kind-worker
+web-b7f7b4749-hx65s   kind-worker
+web-b7f7b4749-qvd2m   kind-worker
+web-b7f7b4749-w4hnq   kind-worker2
+```
+
+The result is 3 and 1, not 2 and 2. During the rollout, old and new Pods have the same label `app=web`, so the scheduler counts both. `kind-worker2` is still full of old Pods, so the new Pods go to `kind-worker`. When the old Pods are gone, you see the difference.
+
+`matchLabelKeys` fixes this. Each version of a Deployment has its own value in the label `pod-template-hash`. When this key is in the constraint, the scheduler counts only Pods of the same version. Open the Deployment and add the two highlighted lines to the constraint. In the editor, the fields can be in another order:
+
+```bash
+kubectl edit deployment web
+```
+
+```yaml {5-6}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys:
+            - pod-template-hash
+```
+
+This change starts a rollout. When it is finished, each worker has two Pods again:
+
+```bash
+kubectl rollout status deployment web
+sleep 10
+kubectl get pods -l app=web -o wide
+```
+
+<More title="Rare fields of a topology spread constraint">
+
+- `minDomains` is the smallest number of domains, only with `DoNotSchedule`. Example: you set `minDomains: 3`, but there are only 2 zones. The scheduler acts as if a third zone had 0 Pods, so each zone gets at most `maxSkew` Pods.
+- `nodeAffinityPolicy` is `Honor` by default: nodes that do not match the `nodeSelector` or node affinity of the Pod are not counted. `nodeTaintsPolicy` is `Ignore` by default.
+- You can set several constraints, for example one for zones and one for nodes. A node must pass all of them.
+- If a Pod has no constraint, the scheduler uses built-in constraints with `ScheduleAnyway`. So the Pods of a Deployment already spread a little, but nothing guarantees it.
+
+</More>
+
+<Callout type="exam">
+Create a PDB with `kubectl create pdb NAME --selector=app=x --min-available=1` or `--max-unavailable=1`. When a drain hangs with the message `Cannot evict pod`, the cause is a PDB. For a spread constraint, copy an example from the page "Pod Topology Spread Constraints" on kubernetes.io, and use `kubectl explain pod.spec.topologySpreadConstraints` to recall the field names.
+</Callout>
+
+Clean up:
+
+```bash
+kubectl delete deployment web
 kubectl delete pdb web-pdb
+kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
 ```
 
 ## Practice
 
-<Lab title="Spread, prioritize, and protect a Deployment">
+<Lab title="Spread a running Deployment and finish a blocked drain">
 
-Use your practice cluster with the nodes `kind-control-plane`, `kind-worker`, and `kind-worker2`. Create the Deployment `stock` that you change in the last task:
+Create the lab objects:
 
-```bash
-kubectl create deployment stock --image=nginx:1.29 --replicas=4
-```
-
-1. Put `kind-worker` in the zone `zone-a` and `kind-worker2` in the zone `zone-b` with the label `topology.kubernetes.io/zone`.
-2. Create a PriorityClass named `shop-high` with the value `100000`. It must not be the global default.
-3. Create a Deployment named `shop` with 4 replicas of `nginx:1.29` that uses `shop-high`. The number of Pods in the two zones must not differ by more than 1. A Pod that would break this rule must stay `Pending`.
-4. Create a PodDisruptionBudget named `shop-pdb` that keeps at least 3 `shop` Pods available. Check how many Pods a drain could evict now.
-5. Scale `shop` to 3 replicas and check the PDB again.
-6. Change the existing Deployment `stock`. Its Pods use `shop-high` too. The number of Pods on two nodes must not differ by more than 1, and a Pod that would break this rule must stay `Pending`. All 4 Pods must run.
-
-<Solution>
-
-Label the nodes and create the class:
-
-```bash
-kubectl label node kind-worker topology.kubernetes.io/zone=zone-a
-kubectl label node kind-worker2 topology.kubernetes.io/zone=zone-b
-kubectl create priorityclass shop-high --value=100000 --description="Shop services"
-```
-
-```yaml title="shop.yaml"
+```yaml title="lab.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock
+  namespace: demo
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: stock
+  template:
+    metadata:
+      labels:
+        app: stock
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.29
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: shop
+  namespace: demo
 spec:
-  replicas: 4
+  replicas: 2
   selector:
     matchLabels:
       app: shop
@@ -154,54 +376,52 @@ spec:
       labels:
         app: shop
     spec:
-      priorityClassName: shop-high
       topologySpreadConstraints:
         - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
+          topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               app: shop
       containers:
-        - name: web
+        - name: nginx
           image: nginx:1.29
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shop-pdb
+  namespace: demo
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: shop
 ```
 
 ```bash
-kubectl apply -f shop.yaml
-kubectl rollout status deployment shop
-kubectl get pods -l app=shop -o wide
-kubectl get pods -l app=shop -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl apply -f lab.yaml
+kubectl -n demo rollout status deployment stock
+kubectl -n demo rollout status deployment shop
 ```
 
-Two Pods run on `kind-worker` and two on `kind-worker2`. The node `kind-control-plane` has no zone label, so the constraint skips it. Every Pod shows the priority 100000.
+1. Change the Deployment `stock`. The number of Pods on the two workers must not differ by more than 1, and a Pod that would break this rule must stay `Pending`. The rule must also be true after every rollout. All 4 Pods must run.
+2. Create a PodDisruptionBudget `stock-pdb` for `stock`. During maintenance, at most 1 Pod may be down at the same time, also when the number of replicas changes later.
+3. Drain `kind-worker2`. The drain is blocked. Find the cause and make it finish. Do not change or delete any PDB.
+4. Let `kind-worker2` take Pods again, and spread the `stock` Pods evenly again.
 
-Create the PDB and check it:
+<Solution>
 
-```bash
-kubectl create pdb shop-pdb --selector=app=shop --min-available=3
-kubectl get pdb shop-pdb
-```
-
-`ALLOWED DISRUPTIONS` is 1, because 4 Pods run and 3 must stay.
+**Task 1.** The constraint belongs in the Pod template of the Deployment:
 
 ```bash
-kubectl scale deployment shop --replicas=3
-kubectl get pdb shop-pdb
-```
-
-The scale down is not blocked, because scaling does not use the Eviction API. Now `ALLOWED DISRUPTIONS` is 0, so a drain of `kind-worker` or `kind-worker2` would wait until you add replicas or change the PDB.
-
-For the last task, both fields belong in the Pod template of the existing Deployment:
-
-```bash
-kubectl edit deployment stock
+kubectl -n demo edit deployment stock
 ```
 
 ```yaml
   template:
     spec:
-      priorityClassName: shop-high
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -215,22 +435,57 @@ kubectl edit deployment stock
 ```
 
 ```bash
-kubectl rollout status deployment stock
-kubectl get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PRIORITY:.spec.priority
+kubectl -n demo rollout status deployment stock
+sleep 10
+kubectl -n demo get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
 ```
 
-Two Pods run on each worker, and all of them have the priority 100000. An old Pod with the priority 0 can stay in the list for some seconds. Two lines are easy to forget:
+Each worker has two Pods. Without `nodeTaintsPolicy: Honor`, the control plane node is counted too, and two Pods stay `Pending`.
 
-- Without `nodeTaintsPolicy: Honor`, the control plane node counts as a domain with 0 Pods, and two Pods stay `Pending`.
-- Without `matchLabelKeys`, the scheduler also counts the old Pods during the rollout. The new Pods can then end up uneven when the old ones are gone.
+**Task 2.** "Also when the number of replicas changes" means `maxUnavailable`:
+
+```bash
+kubectl -n demo create pdb stock-pdb --selector=app=stock --max-unavailable=1
+kubectl -n demo get pdb
+```
+
+```text
+NAME        MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+shop-pdb    2               N/A               0                     14s
+stock-pdb   N/A             1                 1                     0s
+```
+
+**Task 3.** Try the drain:
+
+```bash
+kubectl drain kind-worker2 --ignore-daemonsets --timeout=30s
+```
+
+The `stock` Pods leave the node one after the other, but one `shop` Pod stays with the message `Cannot evict pod as it would violate the pod's disruption budget`. The table above shows the reason: `shop-pdb` keeps 2 Pods, and `shop` has only 2 replicas. You may not change the PDB, so add a replica:
+
+```bash
+kubectl -n demo scale deployment shop --replicas=3
+kubectl -n demo rollout status deployment shop
+kubectl drain kind-worker2 --ignore-daemonsets
+```
+
+**Task 4.** Uncordon does not move Pods, so you also need a rollout:
+
+```bash
+kubectl uncordon kind-worker2
+kubectl -n demo rollout restart deployment stock
+kubectl -n demo rollout status deployment stock
+sleep 10
+kubectl -n demo get pods -l app=stock -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+kubectl get nodes
+```
+
+Each worker has two `stock` Pods again, and no node shows `SchedulingDisabled`.
 
 Clean up:
 
 ```bash
-kubectl delete pdb shop-pdb
-kubectl delete deployment shop stock
-kubectl delete priorityclass shop-high
-kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
+kubectl delete namespace demo
 ```
 
 </Solution>
@@ -239,6 +494,8 @@ kubectl label node kind-worker kind-worker2 topology.kubernetes.io/zone-
 
 ## Summary
 
-- Topology spread constraints count matching Pods per domain and keep the difference at or below `maxSkew`.
-- `DoNotSchedule` keeps a Pod Pending when the spread would break. `ScheduleAnyway` only prefers a better spread.
-- A PodDisruptionBudget limits voluntary evictions through the Eviction API, such as `kubectl drain`. Direct deletes, scaling, taint-based eviction, and node-pressure eviction ignore it.
+- A topology spread constraint counts the Pods in each domain and keeps the difference at or below `maxSkew`. A domain is a zone or a node, depending on the `topologyKey`.
+- `DoNotSchedule` leaves a Pod `Pending` when no valid place is left. `ScheduleAnyway` only prefers the better place.
+- With `kubernetes.io/hostname`, add `nodeTaintsPolicy: Honor`, or the control plane node is counted too. Add `matchLabelKeys: [pod-template-hash]` to keep the Pods even after a rollout.
+- A PodDisruptionBudget limits how many Pods a drain can remove at the same time. When `ALLOWED DISRUPTIONS` is 0, a drain has to wait.
+- To let a drain continue, add a replica, fix the Pods that are not ready, or relax the PDB. After uncordon, spread the Pods again with `kubectl rollout restart`.
