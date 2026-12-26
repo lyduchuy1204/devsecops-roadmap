@@ -108,6 +108,19 @@ A list of at least 3 questions (4 to 5 is best):
 8. **Plain punctuation.** Do not use en dashes, em dashes, or emoji. Do not use semicolons in prose: write two sentences or use a comma. Semicolons are fine in code. `npm run validate` checks this.
 9. **Name what the exam needs.** Use `<Callout type="exam">` for tips that save time or avoid a common mistake in CKA or CKAD.
 
+### Clear at the first reading
+
+A reader knows the Linux command line, networking basics, and containers. This reader must understand every lesson without reading a paragraph twice.
+
+1. **One lesson, one job.** The introduction says what the reader can do at the end. When a lesson needs more than three new big ideas, split it.
+2. **Example first, rule second.** Show a concrete case with names and numbers, then the general rule. Start a section with the problem that it solves.
+3. **At most three new terms in a section.** Define each one in one sentence when it appears, with an everyday comparison when that helps.
+4. **The main way first.** Show the one way that works in most cases, from start to result. Variants, rare fields, and history come later or in a `<More>` block.
+5. **Apply what you show.** An example manifest can be applied in the practice cluster when the reader reaches it. Say what to look for in the output.
+6. **Small pieces.** A paragraph has at most four short sentences. A bullet has at most two. A table cell has one. A manifest with more than three new fields gets highlighted lines and one sentence for each new field.
+7. **No loose references.** "It" and "this" point to one thing only. Name the thing again when two are possible.
+8. **Short.** Aim at 2,000 words with code, and stay below 2,800. Practice pages can be longer.
+
 ### Vietnamese rules
 
 - Write natural Vietnamese with full sentences. Do not translate word by word.
@@ -223,6 +236,22 @@ Commands and manifests that solve the task, and how to check the result.
 
 - `title` is required and stands on the same line as `<Lab`. It appears in the table of contents, so two labs in one lesson need different titles.
 - Every lesson about a resource or a tool needs at least one lab.
+
+### More
+
+Text that a reader can skip at the first reading, for example rare fields, history, or a comparison with an old version. It is closed until the reader opens it.
+
+```mdx
+<More title="Fields that you rarely need">
+
+Tables, lists, and code blocks.
+
+</More>
+```
+
+- `title` is required and says what is inside.
+- Never hide a fact that a lab, a quiz question, a later lesson, or an exam task needs.
+- No headings inside. At most two blocks in a lesson.
 
 ### Code blocks
 

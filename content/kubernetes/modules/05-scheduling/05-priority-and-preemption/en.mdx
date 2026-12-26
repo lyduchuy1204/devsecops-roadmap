@@ -1,0 +1,215 @@
+---
+title: Priority and Preemption
+description: Give important Pods a higher priority, see how they take the place of other Pods, and compare the ways a Pod can be evicted.
+---
+
+The earlier lessons chose a node for one Pod. This lesson looks at a group of Pods and at the whole cluster. You will spread replicas across zones, decide which Pods win when the cluster is full, and limit how many Pods a drain can remove at the same time. These are three separate tools. For the CKA, first learn PriorityClass and the drain with a PodDisruptionBudget, then `topologySpreadConstraints`.
+
+## Pod priority
+
+When the cluster has no free room, some Pods must wait. **Priority** decides which ones. You define the levels with a **PriorityClass**, a cluster-wide object:
+
+```yaml title="high-priority.yaml"
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: high-priority
+value: 1000000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Customer facing services."
+```
+
+- `value` is an integer. A higher value means a higher priority. User classes can use values up to 1000000000.
+- `globalDefault: true` gives this priority to Pods that name no class. Only one class can be the default. Without a default, such Pods get priority 0.
+- `preemptionPolicy` is `PreemptLowerPriority` by default. `Never` puts the Pod ahead in the queue, but it never removes other Pods.
+
+A Pod uses a class by name:
+
+```yaml
+spec:
+  priorityClassName: high-priority
+```
+
+The Priority admission plugin copies the value into `spec.priority`. If the class does not exist, the Pod is rejected. Pending Pods with a higher priority leave the scheduling queue first.
+
+Kubernetes ships two classes for its own components: `system-cluster-critical` (2000000000) and `system-node-critical` (2000001000). Names that start with `system-` are reserved.
+
+```bash
+kubectl get priorityclasses
+kubectl get pod -n kube-system -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+```
+
+In a Deployment, `priorityClassName` belongs in the Pod template. Running Pods keep their old priority. When you change the template, the Deployment replaces them with new Pods that have the new priority:
+
+```bash
+kubectl apply -f high-priority.yaml
+kubectl create deployment api --image=nginx:1.29
+kubectl patch deployment api -p '{"spec":{"template":{"spec":{"priorityClassName":"high-priority"}}}}'
+kubectl rollout status deployment api
+kubectl get pods -l app=api -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl get priorityclasses --sort-by=.value
+kubectl delete deployment api
+kubectl delete priorityclass high-priority
+```
+
+`--sort-by=.value` puts the highest value last. Look there when a task asks for a value above or below an existing class.
+
+## Preemption
+
+If a Pod with a higher priority cannot be scheduled, the scheduler tries **preemption**: it looks for a node where removing Pods with a lower priority would make room. The diagram calls the new Pod "Pod P". The Pods that must leave are the *victims*.
+
+<Diagram name="preemption" />
+
+Some details matter in practice:
+
+- The victims shut down gracefully. Pod P waits until they are gone, so it is not scheduled at once.
+- The scheduler writes the chosen node into `status.nominatedNodeName` of Pod P. This is only the planned node. If another node becomes free first, the scheduler may place Pod P on that other node.
+- The scheduler tries to choose victims that do not break a PodDisruptionBudget, but this is not guaranteed.
+- It removes Pods from one node only. QoS class does not matter, only priority.
+
+After a preemption, check the status of the new Pod and the events:
+
+```bash
+kubectl get pod <pod-name> -o jsonpath='{.status.nominatedNodeName}'
+kubectl get events --field-selector reason=Preempted
+```
+
+<Callout type="warning" title="A high default priority can remove real workloads">
+If you create a class with `globalDefault: true` and a high value, every new Pod without a class can preempt existing Pods. Keep the default class low, and give high values only to Pods that need them.
+</Callout>
+
+## Ways a Pod can be evicted
+
+| Type | Started by | Respects PDB | Respects the grace period |
+| --- | --- | --- | --- |
+| API-initiated eviction | `kubectl drain` or any client of the Eviction API | Yes | Yes |
+| Preemption | The scheduler, for a Pod with a higher priority | Best effort | Yes |
+| Taint-based eviction | The control plane, when a node gets a `NoExecute` taint that the Pod does not tolerate | No | Yes |
+| Node-pressure eviction | The kubelet, when memory, disk, or PIDs run low | No | Not always |
+
+Node-pressure eviction protects the node itself. The kubelet ignores the PDB. When the node reaches a **hard threshold**, the kubelet kills Pods at once and does not wait for the grace period. A hard threshold is a limit in the kubelet configuration. On Linux, the default for memory is less than `100Mi` available. Requests and limits from [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits) help the kubelet pick the right Pods.
+
+<Callout type="exam">
+Know the fast commands: `kubectl create priorityclass NAME --value=1000 --description="..."` (add `--global-default` or `--preemption-policy=Never` when asked) and `kubectl create pdb NAME --selector=app=x --min-available=1`. Use `kubectl explain pod.spec.topologySpreadConstraints` to recall the field names. A drain that hangs with "Cannot evict pod" points to a PDB.
+</Callout>
+
+## Practice
+
+<Lab title="Let an urgent Pod take the place of another Pod">
+
+In this lab two Pods want the same node, but only one fits. Each requests about 60 percent of the CPU of `kind-worker`. The files use `2400m` for a node with 4 CPUs. Change the number when your node has more or fewer CPUs.
+
+1. Read the allocatable CPU of `kind-worker`. Create the PriorityClasses `low` with the value 1000 and `urgent` with the value 100000. Create a third class `urgent-wait` with the value 100000 that never removes other Pods.
+2. Create a Deployment `filler` with one replica of `nginx:1.29`. It uses the class `low`, runs on `kind-worker`, and requests 60 percent of the CPU.
+3. Create a Pod `pay` with the same image, node, and request, and with the class `urgent`. What happens to the Pod of `filler`? Find the event.
+4. Delete `pay` and wait until `filler` runs again. Create `pay` with the class `urgent-wait`. What is different now?
+
+<Solution>
+
+```bash
+kubectl get node kind-worker -o jsonpath='{.status.allocatable.cpu}{"\n"}'
+kubectl create priorityclass low --value=1000
+kubectl create priorityclass urgent --value=100000
+kubectl create priorityclass urgent-wait --value=100000 --preemption-policy=Never
+```
+
+```yaml title="filler.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: filler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: filler
+  template:
+    metadata:
+      labels:
+        app: filler
+    spec:
+      priorityClassName: low
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
+      containers:
+      - name: nginx
+        image: nginx:1.29
+        resources:
+          requests:
+            cpu: 2400m
+```
+
+```yaml title="pay.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pay
+spec:
+  priorityClassName: urgent
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker
+  containers:
+  - name: nginx
+    image: nginx:1.29
+    resources:
+      requests:
+        cpu: 2400m
+```
+
+Create the Deployment first, and then the urgent Pod:
+
+```bash
+kubectl apply -f filler.yaml
+kubectl rollout status deployment filler
+kubectl apply -f pay.yaml
+kubectl wait --for=condition=Ready pod/pay --timeout=90s
+kubectl get pods
+kubectl get events --field-selector reason=Preempted
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   0/1     Pending   0          36s
+pay                       1/1     Running   0          36s
+LAST SEEN   TYPE     REASON      OBJECT                        MESSAGE
+36s         Normal   Preempted   pod/filler-559b9d6fdc-ptxc4   Preempted by pod 2af8508a-805d-4549-9ab2-7c6a7b4009ae on node kind-worker
+```
+
+The scheduler removed the Pod of `filler`. The Deployment created a new Pod at once, but it has the lower priority and no room, so it stays `Pending`. `pay` runs.
+
+For the last task, change the class and create the Pod again:
+
+```bash
+kubectl delete pod pay
+kubectl rollout status deployment filler
+sed -i 's/priorityClassName: urgent/priorityClassName: urgent-wait/' pay.yaml
+kubectl apply -f pay.yaml
+kubectl get pods
+kubectl describe pod pay | grep FailedScheduling
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   1/1     Running   0          42s
+pay                       0/1     Pending   0          5s
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). preemption: not eligible due to preemptionPolicy=Never.
+```
+
+Now `pay` waits, although its priority is higher. `preemptionPolicy: Never` only puts it first in the queue. Clean up:
+
+```bash
+kubectl delete pod pay
+kubectl delete deployment filler
+kubectl delete priorityclass low urgent urgent-wait
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A PriorityClass gives Pods a priority value. Pods with a higher priority leave the queue first and can preempt Pods with a lower priority.
+- Preemption sets `nominatedNodeName`, lets the victims shut down gracefully, and respects PDBs only on a best effort basis.
+- Next lesson: [Autoscaling](/learn/kubernetes/scheduling/autoscaling).

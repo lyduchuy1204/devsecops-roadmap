@@ -1,4 +1,4 @@
-import { ChevronDown, ExternalLink, FlaskConical } from "lucide-react"
+import { BookOpen, ChevronDown, ExternalLink, FlaskConical } from "lucide-react"
 import Link from "next/link"
 import type { ComponentProps, ReactNode } from "react"
 
@@ -147,6 +147,22 @@ export function getMdxComponents(locale: Locale, diagrams: LessonDiagrams) {
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-sm font-bold [&::-webkit-details-marker]:hidden">
             {title ?? labels.solution}
             <ChevronDown className="size-4 text-muted transition-transform group-open:rotate-180" />
+          </summary>
+          <div className="space-y-4 border-t border-border p-4">{children}</div>
+        </details>
+      )
+    },
+
+    More({ title, children }: BlockProps) {
+      return (
+        <details className="group rounded-xl border border-border bg-bg-soft">
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm [&::-webkit-details-marker]:hidden">
+            <BookOpen className="size-4 shrink-0 text-muted" aria-hidden="true" />
+            <span className="grow">
+              <span className="text-muted">{labels.more}: </span>
+              <span className="font-bold">{title}</span>
+            </span>
+            <ChevronDown className="size-4 shrink-0 text-muted transition-transform group-open:rotate-180" />
           </summary>
           <div className="space-y-4 border-t border-border p-4">{children}</div>
         </details>

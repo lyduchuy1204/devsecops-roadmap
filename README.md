@@ -54,7 +54,7 @@ Each lesson follows the same rules:
 
 ## Kubernetes course
 
-The course covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 70 lessons.
+The course covers the full [CKA](content/kubernetes/exams/cka.json) and [CKAD](content/kubernetes/exams/ckad.json) curriculum in 12 modules and 74 lessons.
 
 | Module | Topics |
 | --- | --- |

@@ -261,62 +261,6 @@ sudo crictl info > /dev/null && echo "crictl can reach containerd"
 
 kubeadm không cài hay upgrade kubelet và kubectl thay bạn. Hãy cài cùng một minor version cho cả ba package. Kubelet được phép cũ hơn kubeadm tối đa ba minor version, nhưng không bao giờ được mới hơn API server. Version kubeadm trên node sắp join phải khớp với version đã tạo ra cluster hoặc đã upgrade cluster lần gần nhất.
 
-## Chuẩn bị một host theo danh sách yêu cầu
-
-Các máy của cluster trong khóa học đã sẵn sàng. Bạn có thể đọc tiếp bài sau và quay lại phần này khi ôn thi.
-
-Curriculum CKA có mục "Prepare underlying infrastructure for installing a Kubernetes cluster". Một task có thể cho bạn một host, một file package và danh sách tham số kernel. Mọi thiết lập phải có hiệu lực ngay bây giờ và cả sau khi reboot:
-
-| | Có hiệu lực ngay | Có hiệu lực sau khi reboot |
-| --- | --- | --- |
-| Service | `systemctl start NAME` | `systemctl enable NAME` |
-| Kernel module | `modprobe NAME` | Một file trong `/etc/modules-load.d/` |
-| Tham số kernel | `sysctl -w NAME=VALUE` | Một file trong `/etc/sysctl.d/` |
-
-Có hai lệnh làm cả hai việc cùng lúc: `systemctl enable --now NAME` cho service, và `sysctl --system` sau khi bạn đã ghi file cho tham số.
-
-### Cài runtime từ một file package
-
-Ví dụ thường gặp là **cri-dockerd**. Docker Engine không hỗ trợ CRI, nên kubelet không dùng trực tiếp được. Service cri-dockerd làm cầu nối giữa hai bên. `dpkg -i` cài một file `.deb` có sẵn trên máy:
-
-```bash
-sudo dpkg -i ./cri-dockerd.deb
-sudo systemctl enable --now cri-docker.service
-systemctl is-active cri-docker.service
-```
-
-Tên của service có thể khác tên của package. `dpkg -L cri-dockerd | grep systemd` liệt kê các unit file mà package đã cài.
-
-### Nạp module và đặt tham số kernel
-
-Các tham số `net.bridge.*` đưa traffic của Linux bridge qua iptables. Chúng chỉ tồn tại khi kernel module `br_netfilter` đã được nạp. Nếu chưa nạp, `sysctl` báo `No such file or directory`.
-
-```bash
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
-sudo modprobe br_netfilter
-cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
-net.ipv4.ip_forward = 1
-net.bridge.bridge-nf-call-iptables = 1
-net.bridge.bridge-nf-call-ip6tables = 1
-EOF
-sudo sysctl --system
-sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
-```
-
-### Chọn runtime cho kubeadm
-
-Package của Docker Engine cài kèm cả containerd. Khi đó kubeadm tìm thấy hai runtime và dừng lại với lỗi `found multiple CRI endpoints on the host`. Hãy ghi rõ socket của runtime mà bạn muốn dùng:
-
-```bash
-sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock
-```
-
-`kubeadm join` và `kubeadm reset` cũng có flag này. Các node trong cluster của khóa học chỉ có containerd, nên không cần đến nó.
-
-<Callout type="exam">
-Trong kỳ thi CKA, các máy thường đã được chuẩn bị sẵn, nhưng một task có thể yêu cầu bạn cài hoặc sửa một phần, ví dụ package bị hold, thiếu một tham số kernel, hoặc kubelet không khởi động vì còn swap. Hãy nhớ mỗi thiết lập nằm ở đâu: `/etc/sysctl.d/`, `/etc/modules-load.d/`, `/etc/fstab`, `/etc/containerd/config.toml` và file repository `pkgs.k8s.io`. Bạn được mở trang "Installing kubeadm" và "Container Runtimes" trên kubernetes.io trong lúc thi.
-</Callout>
-
 ## Kiểm tra một node
 
 <Lab title="Xác nhận cp1 đã sẵn sàng cho kubeadm init">
@@ -362,60 +306,10 @@ Trên `worker1` và `worker2`, chạy các lệnh giống vậy trừ lệnh cu�
 
 </Lab>
 
-<Lab title="Chuẩn bị một host có Docker Engine và cri-dockerd">
-
-Hãy dùng một máy riêng, vì runtime thứ hai sẽ làm rối các node trong cluster của bạn. Với Multipass, tạo máy bằng `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`. Trên máy này, cài Docker Engine và tải file package:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y docker.io
-curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_amd64.deb
-```
-
-Bây giờ hãy chuẩn bị host:
-
-1. Cài file package `/tmp/cri-dockerd.deb`.
-2. Service của nó chạy ngay bây giờ và cả sau mỗi lần reboot.
-3. `net.ipv4.ip_forward` và `net.bridge.bridge-nf-call-iptables` có giá trị `1`, ngay bây giờ và cả sau mỗi lần reboot.
-4. Reboot máy và chứng minh điểm 2 và 3.
-
-<Solution>
-
-Tìm tên service bằng `dpkg -L`, rồi đặt mọi thiết lập để chúng còn hiệu lực sau khi reboot:
-
-```bash
-sudo dpkg -i /tmp/cri-dockerd.deb
-dpkg -L cri-dockerd | grep systemd
-sudo systemctl enable --now cri-docker.service
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
-sudo modprobe br_netfilter
-cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
-net.ipv4.ip_forward = 1
-net.bridge.bridge-nf-call-iptables = 1
-EOF
-sudo sysctl --system
-sudo reboot
-```
-
-Kết nối lại vào máy và kiểm tra:
-
-```bash
-systemctl is-enabled cri-docker.service
-systemctl is-active cri-docker.service
-sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables
-```
-
-Service ở trạng thái `enabled` và `active`, còn cả hai tham số đều bằng `1`. Khi không cần nữa, hãy xóa máy này bằng `multipass delete --purge extra`.
-
-</Solution>
-
-</Lab>
-
 ## Tóm tắt
 
 - Cluster của khóa học gồm các máy `cp1`, `worker1` và `worker2`. Tên `k8s-api` là endpoint cố định của API.
 - Mỗi máy cần hostname, MAC address và `product_uuid` riêng, các port đã mở, swap đã tắt và `net.ipv4.ip_forward = 1`.
 - containerd chạy với `SystemdCgroup = true`. Kubelet tự phát hiện cgroup driver từ containerd.
 - kubeadm, kubelet và kubectl được cài từ `pkgs.k8s.io/core:/stable:/v1.37/` và được hold ở version đã cài.
-- `systemctl enable`, `/etc/modules-load.d/` và `/etc/sysctl.d/` giữ các thiết lập sau khi reboot. `--cri-socket` chọn runtime khi một máy có hai runtime.
 - Bài tiếp theo: [tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).

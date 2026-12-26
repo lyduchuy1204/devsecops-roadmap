@@ -1,0 +1,215 @@
+---
+title: Priority và Preemption
+description: Cho Pod quan trọng priority cao hơn, xem chúng lấy chỗ của Pod khác ra sao, và so sánh các cách một Pod có thể bị evict.
+---
+
+Các bài trước nói về cách chọn node cho từng Pod. Bài này xét một nhóm Pod và cả cluster. Bạn sẽ dàn đều replica qua các zone, quyết định Pod nào được ưu tiên khi cluster đã đầy, và giới hạn số Pod mà một lần drain có thể gỡ cùng lúc. Đây là ba công cụ riêng biệt. Nếu ôn thi CKA, hãy học PriorityClass và cách drain khi có PodDisruptionBudget trước, sau đó tới `topologySpreadConstraints`.
+
+## Pod priority
+
+Khi cluster hết chỗ, một số Pod phải chờ. **Priority** quyết định Pod nào phải chờ. Bạn định nghĩa các mức priority bằng **PriorityClass**, một object ở phạm vi cluster:
+
+```yaml title="high-priority.yaml"
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: high-priority
+value: 1000000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Customer facing services."
+```
+
+- `value` là số nguyên. Giá trị càng cao thì priority càng cao. Class do người dùng tạo có thể dùng giá trị tối đa 1000000000.
+- `globalDefault: true` gán priority này cho những Pod không chỉ định class nào. Chỉ một class được làm mặc định. Nếu không có class mặc định, những Pod đó có priority 0.
+- `preemptionPolicy` mặc định là `PreemptLowerPriority`. Với `Never`, Pod được xếp lên trước trong queue nhưng không bao giờ gỡ Pod khác.
+
+Pod chỉ định class bằng tên:
+
+```yaml
+spec:
+  priorityClassName: high-priority
+```
+
+Admission plugin Priority chép giá trị vào `spec.priority`. Nếu class không tồn tại, Pod bị từ chối. Pod đang Pending có priority cao hơn được lấy ra khỏi scheduling queue trước.
+
+Kubernetes có sẵn hai class cho các component của chính nó: `system-cluster-critical` (2000000000) và `system-node-critical` (2000001000). Tên bắt đầu bằng `system-` được dành riêng.
+
+```bash
+kubectl get priorityclasses
+kubectl get pod -n kube-system -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+```
+
+Với Deployment, `priorityClassName` nằm trong Pod template. Pod đang chạy giữ priority cũ. Khi bạn đổi template, Deployment thay chúng bằng Pod mới có priority mới:
+
+```bash
+kubectl apply -f high-priority.yaml
+kubectl create deployment api --image=nginx:1.29
+kubectl patch deployment api -p '{"spec":{"template":{"spec":{"priorityClassName":"high-priority"}}}}'
+kubectl rollout status deployment api
+kubectl get pods -l app=api -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority
+kubectl get priorityclasses --sort-by=.value
+kubectl delete deployment api
+kubectl delete priorityclass high-priority
+```
+
+`--sort-by=.value` xếp giá trị cao nhất ở cuối. Hãy xem dòng cuối khi task yêu cầu một giá trị cao hơn hoặc thấp hơn class đã có.
+
+## Preemption
+
+Nếu không schedule được một Pod có priority cao hơn, scheduler thử **preemption**: nó tìm một node mà nếu gỡ các Pod có priority thấp hơn trên đó thì sẽ đủ chỗ. Diagram gọi Pod mới này là "Pod P". Những Pod phải nhường chỗ gọi là Pod bị preempt.
+
+<Diagram name="preemption" />
+
+Một số chi tiết quan trọng trong thực tế:
+
+- Các Pod bị preempt được dừng theo cơ chế graceful termination. Pod P phải chờ chúng dừng hẳn, nên không được schedule ngay.
+- Scheduler ghi node đã chọn vào `status.nominatedNodeName` của Pod P. Đây mới chỉ là node dự kiến. Nếu một node khác có chỗ trước, scheduler có thể đặt Pod P lên node khác đó.
+- Scheduler cố gắng chọn Pod để preempt sao cho không vi phạm PodDisruptionBudget, nhưng không bảo đảm điều này.
+- Scheduler chỉ gỡ Pod trên một node. QoS class không được xét đến, chỉ priority mới quan trọng.
+
+Sau một lần preemption, hãy kiểm tra status của Pod mới và các event:
+
+```bash
+kubectl get pod <pod-name> -o jsonpath='{.status.nominatedNodeName}'
+kubectl get events --field-selector reason=Preempted
+```
+
+<Callout type="warning" title="Priority mặc định cao có thể khiến workload thật bị gỡ">
+Nếu bạn tạo một class có `globalDefault: true` và giá trị cao, mọi Pod mới không chỉ định class đều có thể preempt Pod đang chạy. Hãy để class mặc định ở mức thấp, và chỉ dùng giá trị cao cho những Pod thật sự cần.
+</Callout>
+
+## Các cách Pod bị evict
+
+| Loại | Do bên nào kích hoạt | Tôn trọng PDB | Tôn trọng grace period |
+| --- | --- | --- | --- |
+| API-initiated eviction | `kubectl drain` hoặc bất kỳ client nào của Eviction API | Có | Có |
+| Preemption | Scheduler, để nhường chỗ cho Pod có priority cao hơn | Cố gắng nhưng không bảo đảm | Có |
+| Taint-based eviction | Control plane, khi node có taint `NoExecute` mà Pod không tolerate | Không | Có |
+| Node-pressure eviction | Kubelet, khi node thiếu memory, disk hoặc PID | Không | Không phải lúc nào cũng có |
+
+Node-pressure eviction bảo vệ chính node. Kubelet bỏ qua PDB. Khi node chạm một **hard threshold**, kubelet kill Pod ngay và không chờ grace period. Hard threshold là ngưỡng khai báo trong cấu hình của kubelet. Trên Linux, giá trị mặc định cho memory là còn dưới `100Mi`. Request và limit trong bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giúp kubelet chọn đúng Pod để evict.
+
+<Callout type="exam">
+Hãy nhớ các lệnh nhanh: `kubectl create priorityclass NAME --value=1000 --description="..."` (thêm `--global-default` hoặc `--preemption-policy=Never` khi đề yêu cầu) và `kubectl create pdb NAME --selector=app=x --min-available=1`. Dùng `kubectl explain pod.spec.topologySpreadConstraints` để nhớ lại tên các field. Nếu drain bị treo với thông báo "Cannot evict pod", nguyên nhân thường là PDB.
+</Callout>
+
+## Thực hành
+
+<Lab title="Để một Pod khẩn cấp chiếm chỗ của Pod khác">
+
+Trong lab này, hai Pod cùng muốn chạy trên một node nhưng node chỉ đủ chỗ cho một Pod. Mỗi Pod request khoảng 60 phần trăm CPU của `kind-worker`. Các file dùng `2400m` cho node có 4 CPU. Hãy đổi con số này nếu node của bạn có nhiều hoặc ít CPU hơn.
+
+1. Đọc CPU allocatable của `kind-worker`. Tạo PriorityClass `low` với value 1000 và `urgent` với value 100000. Tạo class thứ ba `urgent-wait` với value 100000, class này không bao giờ gỡ Pod khác.
+2. Tạo Deployment `filler` với một replica của `nginx:1.29`. Deployment dùng class `low`, chạy trên `kind-worker` và request 60 phần trăm CPU.
+3. Tạo Pod `pay` có cùng image, node và request, nhưng dùng class `urgent`. Pod của `filler` bị gì? Hãy tìm event cho biết điều đó.
+4. Xóa `pay` và chờ tới khi `filler` chạy lại. Tạo `pay` với class `urgent-wait`. Lần này có gì khác?
+
+<Solution>
+
+```bash
+kubectl get node kind-worker -o jsonpath='{.status.allocatable.cpu}{"\n"}'
+kubectl create priorityclass low --value=1000
+kubectl create priorityclass urgent --value=100000
+kubectl create priorityclass urgent-wait --value=100000 --preemption-policy=Never
+```
+
+```yaml title="filler.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: filler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: filler
+  template:
+    metadata:
+      labels:
+        app: filler
+    spec:
+      priorityClassName: low
+      nodeSelector:
+        kubernetes.io/hostname: kind-worker
+      containers:
+      - name: nginx
+        image: nginx:1.29
+        resources:
+          requests:
+            cpu: 2400m
+```
+
+```yaml title="pay.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pay
+spec:
+  priorityClassName: urgent
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker
+  containers:
+  - name: nginx
+    image: nginx:1.29
+    resources:
+      requests:
+        cpu: 2400m
+```
+
+Tạo Deployment trước, rồi tạo Pod khẩn cấp:
+
+```bash
+kubectl apply -f filler.yaml
+kubectl rollout status deployment filler
+kubectl apply -f pay.yaml
+kubectl wait --for=condition=Ready pod/pay --timeout=90s
+kubectl get pods
+kubectl get events --field-selector reason=Preempted
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   0/1     Pending   0          36s
+pay                       1/1     Running   0          36s
+LAST SEEN   TYPE     REASON      OBJECT                        MESSAGE
+36s         Normal   Preempted   pod/filler-559b9d6fdc-ptxc4   Preempted by pod 2af8508a-805d-4549-9ab2-7c6a7b4009ae on node kind-worker
+```
+
+Scheduler đã gỡ Pod của `filler`. Deployment tạo ngay một Pod mới, nhưng Pod này có priority thấp hơn và node không còn chỗ, nên nó nằm ở `Pending`. Còn `pay` thì chạy.
+
+Với task cuối, hãy đổi class rồi tạo lại Pod:
+
+```bash
+kubectl delete pod pay
+kubectl rollout status deployment filler
+sed -i 's/priorityClassName: urgent/priorityClassName: urgent-wait/' pay.yaml
+kubectl apply -f pay.yaml
+kubectl get pods
+kubectl describe pod pay | grep FailedScheduling
+```
+
+```text
+NAME                      READY   STATUS    RESTARTS   AGE
+filler-559b9d6fdc-tkhss   1/1     Running   0          42s
+pay                       0/1     Pending   0          5s
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). preemption: not eligible due to preemptionPolicy=Never.
+```
+
+Giờ `pay` phải chờ, dù priority của nó cao hơn. `preemptionPolicy: Never` chỉ đưa Pod lên đầu hàng đợi. Dọn dẹp:
+
+```bash
+kubectl delete pod pay
+kubectl delete deployment filler
+kubectl delete priorityclass low urgent urgent-wait
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- PriorityClass gán giá trị priority cho Pod. Pod có priority cao hơn được lấy ra khỏi queue trước và có thể preempt Pod có priority thấp hơn.
+- Preemption đặt `nominatedNodeName`, dừng các Pod bị preempt theo cơ chế graceful termination, và chỉ cố gắng tôn trọng PDB chứ không bảo đảm.
+- Bài tiếp theo: [Autoscaling](/learn/kubernetes/scheduling/autoscaling).

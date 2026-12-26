@@ -1,0 +1,176 @@
+---
+title: "Gateway API: HTTPS, Namespaces, and Migration"
+description: End TLS at a Gateway, share one Gateway between namespaces, redirect and rewrite requests, and move an Ingress to the Gateway API.
+---
+
+## Attach routes across namespaces
+
+Attachment needs agreement from both sides. The route owner asks with `parentRefs`. The Gateway owner allows it with `allowedRoutes`.
+
+<Diagram name="cross-namespace-route" />
+
+To attach routes to `web-gw`, a namespace needs the label from the selector. This is also true for `infra`, the namespace of the Gateway itself, because the redirect route lives there:
+
+```bash
+kubectl label namespace shop gateway-access=true
+kubectl label namespace infra gateway-access=true
+```
+
+A reference from a route to a **backend** in another namespace, or from a Gateway to a **Secret** in another namespace, needs a ReferenceGrant in the target namespace. This one lets HTTPRoutes in `shop` use Services in `payments`:
+
+```yaml title="referencegrant.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: allow-shop-routes
+  namespace: payments
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: shop
+  to:
+  - group: ""
+    kind: Service
+```
+
+## Migrate from Ingress
+
+Gateway API has no Ingress kind, so you convert each Ingress once:
+
+| Ingress | Gateway API |
+| --- | --- |
+| IngressClass, `ingressClassName` | GatewayClass, and `parentRefs` to a Gateway |
+| Implicit ports 80 and 443 of the controller | Explicit listeners on the Gateway |
+| `spec.tls` with `secretName` | Listener with `tls.mode: Terminate` and `certificateRefs` |
+| `rules[].host` | `hostnames` on the HTTPRoute |
+| `pathType: Prefix` / `Exact` | `path.type: PathPrefix` / `Exact` |
+| `backend.service` | `backendRefs` |
+| `defaultBackend` | A rule with no `matches` (prefix `/`) |
+| Controller annotations for redirect, rewrite, header match, canary | Filters, header matches, and `weight` in the HTTPRoute |
+
+The [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) tool from Kubernetes SIG Network reads Ingress objects from the cluster or from files and prints Gateway API objects. It also translates annotations of some providers. Install it from its [releases page](https://github.com/kubernetes-sigs/ingress2gateway/releases) first, and test every result before you use it:
+
+```bash
+ingress2gateway print --providers=ingress-nginx
+```
+
+## Practice
+
+<Lab title="Move an Ingress with TLS to the Gateway API">
+
+The Ingress `books` publishes two Services over HTTPS. Create the start state. No Ingress controller has to run:
+
+```bash
+kubectl create namespace books
+for app in web api; do
+  kubectl create deployment $app -n books \
+    --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+    -- /agnhost serve-hostname --http=true --port=8080
+  kubectl expose deployment $app -n books --port=80 --target-port=8080
+done
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout books.key -out books.crt \
+  -subj "/CN=books.example.com" -addext "subjectAltName=DNS:books.example.com"
+kubectl create secret tls books-tls -n books --cert=books.crt --key=books.key
+kubectl create ingress books -n books \
+  --rule="books.example.com/api*=api:80,tls=books-tls" \
+  --rule="books.example.com/*=web:80,tls=books-tls"
+```
+
+Task:
+
+1. Create a Gateway `books-gw` in the namespace `books`. It has one listener `https` on port 443 with the host name and the certificate of the Ingress.
+2. Create an HTTPRoute `books` that sends the same paths to the same Services as the Ingress.
+3. Prove with HTTPS requests that `/` reaches a Pod of `web` and `/api/list` reaches a Pod of `api`.
+4. Delete the Ingress.
+
+<Solution>
+
+Read the Ingress first. You need the host name, the Secret, the paths with their `pathType`, and the Services with their ports:
+
+```bash
+kubectl get ingress books -n books -o yaml
+```
+
+The Secret goes to the listener, the host name goes to the listener and to the route, and each path becomes one rule. Gateway, Secret, and route are in the same namespace, so no `allowedRoutes` and no ReferenceGrant is needed:
+
+```yaml title="books-gateway.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: books-gw
+  namespace: books
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: books.example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: books-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: books
+  namespace: books
+spec:
+  parentRefs:
+  - name: books-gw
+    sectionName: https
+  hostnames:
+  - books.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: api
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: web
+      port: 80
+```
+
+Apply the file, check the conditions, and forward a local port to the new proxy:
+
+```bash
+kubectl apply -f books-gateway.yaml
+kubectl get httproute books -n books -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=books-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=books-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8443:443
+```
+
+Test both paths in a second terminal:
+
+```bash
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/
+curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/api/list
+```
+
+The first answer is a Pod name that starts with `web-`, the second one starts with `api-`. Now the Ingress can go:
+
+```bash
+kubectl delete ingress books -n books
+kubectl get gateway,httproute,ingress -n books
+```
+
+Clean up with `kubectl delete namespace books`, and delete the files `books.key` and `books.crt`. Envoy Gateway can stay in the cluster, it disturbs no later lesson. To remove it, run `helm uninstall eg -n envoy-gateway-system`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- Cross-namespace attachment needs `allowedRoutes` on the listener. Cross-namespace backend and Secret references need a ReferenceGrant.
+- Debug with the conditions `Accepted`, `Programmed`, and `ResolvedRefs`, and convert old Ingress objects with the mapping table or ingress2gateway.

@@ -35,6 +35,8 @@ const badText = [
   ],
   ["an unknown attribute", '<Lab title="Try" onClick="x">\n\nText.\n\n</Lab>', '<Lab> has no attribute "onClick"'],
   ["a lab without a title", "<Lab>\n\nText.\n\n</Lab>", '<Lab> needs the attribute "title"'],
+  ["a more block without a title", "<More>\n\nText.\n\n</More>", '<More> needs the attribute "title"'],
+  ["a heading in a more block", '<More title="A">\n\n### B\n\n</More>', "a heading inside <More>"],
   ["a Mermaid diagram", "```mermaid\nflowchart LR\n```", "Mermaid is not available"],
   ["a link to a missing track", "[x](/learn/aws)", "link points to a track that does not exist: /learn/aws"],
   ["a link into a missing track", "[x](/learn/aws/none/none)", "link points to a track that does not exist"],

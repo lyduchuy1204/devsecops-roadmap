@@ -15,6 +15,7 @@ const COMPONENTS = new Map([
     { src: REQUIRED, alt: REQUIRED, caption: OPTIONAL, source: OPTIONAL, sourceUrl: OPTIONAL, license: OPTIONAL },
   ],
   ["Lab", { title: REQUIRED }],
+  ["More", { title: REQUIRED }],
   ["Solution", { title: OPTIONAL }],
   ["Steps", {}],
   ["Tab", {}],
@@ -83,7 +84,14 @@ function collectCode(node, found, ancestors) {
   found.codeBlocks.push({ line, lang: node.lang, meta: node.meta, content: node.value, isSolution })
 }
 
+function checkHeading(node, found, ancestors) {
+  if (ancestors.some(({ name }) => name === "More")) {
+    found.problems.push(`line ${lineOf(node)}: a heading inside <More> is hidden from the table of contents`)
+  }
+}
+
 const COLLECTORS = {
+  heading: checkHeading,
   mdxjsEsm: (node, found) => found.problems.push(`line ${lineOf(node)}: import and export are not allowed`),
   mdxFlowExpression: rejectExpression,
   mdxTextExpression: rejectExpression,
