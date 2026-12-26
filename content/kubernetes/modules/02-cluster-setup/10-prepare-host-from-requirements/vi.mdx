@@ -1,39 +1,73 @@
 ---
 title: Chuẩn bị host theo danh sách yêu cầu
-description: Cài runtime từ một file package, nạp kernel module và đặt kernel parameter sao cho mọi thiết lập vẫn còn sau khi reboot.
+description: Cài runtime từ một file package, nạp kernel module và đặt tham số kernel trên một host, sao cho mọi thiết lập vẫn còn sau khi reboot.
 ---
 
-Các máy của cluster trong khóa học đã sẵn sàng. Bạn có thể đọc tiếp bài sau và quay lại phần này khi ôn thi.
+Curriculum CKA có mục "Prepare underlying infrastructure for installing a Kubernetes cluster". Một task của mục này thường cho bạn một host và một danh sách như sau:
 
-Curriculum CKA có mục "Prepare underlying infrastructure for installing a Kubernetes cluster". Một task có thể cho bạn một host, một file package và danh sách tham số kernel. Mọi thiết lập phải có hiệu lực ngay bây giờ và cả sau khi reboot:
+- Cài file package `/tmp/cri-dockerd.deb` và chạy service của nó.
+- Đặt `net.ipv4.ip_forward`, `net.bridge.bridge-nf-call-iptables` và `net.bridge.bridge-nf-call-ip6tables` thành `1`.
+- Mọi thiết lập phải còn sau khi reboot.
 
-| | Có hiệu lực ngay | Có hiệu lực sau khi reboot |
+Dòng cuối là chỗ dễ mất điểm nhất. Trong bài này, bạn làm trọn danh sách trên một máy riêng, rồi reboot máy để chứng minh kết quả. Bạn không cần cluster nào.
+
+## Đúng bây giờ chưa chắc đúng sau khi reboot
+
+Lệnh `sudo sysctl -w net.ipv4.ip_forward=1` đổi giá trị trong kernel đang chạy. Bạn kiểm tra, thấy `1`, và tưởng đã xong. Nhưng kernel không ghi giá trị này xuống ổ đĩa, nên sau khi reboot nó lại là `0`.
+
+Vì vậy, mỗi thiết lập có hai phần:
+
+| Thiết lập | Có hiệu lực ngay | Có hiệu lực sau khi reboot |
 | --- | --- | --- |
-| Service | `systemctl start NAME` | `systemctl enable NAME` |
 | Kernel module | `modprobe NAME` | Một file trong `/etc/modules-load.d/` |
 | Tham số kernel | `sysctl -w NAME=VALUE` | Một file trong `/etc/sysctl.d/` |
+| Service | `systemctl start NAME` | `systemctl enable NAME` |
 
-Có hai lệnh làm cả hai việc cùng lúc: `systemctl enable --now NAME` cho service, và `sysctl --system` sau khi bạn đã ghi file cho tham số.
+Mỗi lần khởi động, Linux đọc phần thứ hai theo đúng thứ tự này:
 
-### Cài runtime từ một file package
+<Diagram name="settings-at-boot" />
 
-Ví dụ thường gặp là **cri-dockerd**. Docker Engine không hỗ trợ CRI, nên kubelet không dùng trực tiếp được. Service cri-dockerd làm cầu nối giữa hai bên. `dpkg -i` cài một file `.deb` có sẵn trên máy:
+Có hai lệnh giúp bạn làm cả hai phần cùng lúc. `systemctl enable --now NAME` vừa bật vừa start một service. `sysctl --system` nạp ngay mọi file trong `/etc/sysctl.d/`, nên bạn chỉ cần viết file rồi chạy lệnh này.
+
+## Làm từng yêu cầu
+
+Tạo một máy riêng tên `extra`. Đừng dùng các node của cluster, vì một runtime thứ hai sẽ làm rối chúng:
 
 ```bash
-sudo dpkg -i ./cri-dockerd.deb
-sudo systemctl enable --now cri-docker.service
-systemctl is-active cri-docker.service
+multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G
 ```
 
-Tên của service có thể khác tên của package. `dpkg -L cri-dockerd | grep systemd` liệt kê các unit file mà package đã cài.
+Đăng nhập bằng `multipass shell extra`. Mọi lệnh còn lại của bài chạy trên máy này.
 
-### Nạp module và đặt tham số kernel
+<Steps>
 
-Các tham số `net.bridge.*` đưa traffic của Linux bridge qua iptables. Chúng chỉ tồn tại khi kernel module `br_netfilter` đã được nạp. Nếu chưa nạp, `sysctl` báo `No such file or directory`.
+### Nạp kernel module
+
+Hãy thử đọc một tham số trong danh sách:
 
 ```bash
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+sysctl net.bridge.bridge-nf-call-iptables
+```
+
+```text
+sysctl: cannot stat /proc/sys/net/bridge/bridge-nf-call-iptables: No such file or directory
+```
+
+Tham số chưa tồn tại, vì nó thuộc về một phần của kernel chưa được nạp. Phần đó là **kernel module** `br_netfilter`. Module này đưa traffic của Linux bridge qua các rule của iptables. Hãy nạp nó ngay, rồi ghi tên nó vào file cho những lần khởi động sau:
+
+```bash
 sudo modprobe br_netfilter
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+lsmod | grep br_netfilter
+```
+
+`lsmod` liệt kê các module đang được nạp. Nếu thấy một dòng bắt đầu bằng `br_netfilter`, bước này đã xong.
+
+### Đặt tham số kernel
+
+Viết cả ba tham số vào một file, nạp file rồi đọc lại giá trị:
+
+```bash
 cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
 net.ipv4.ip_forward = 1
 net.bridge.bridge-nf-call-iptables = 1
@@ -43,66 +77,156 @@ sudo sysctl --system
 sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
 ```
 
-### Chọn runtime cho kubeadm
+Ba dòng cuối của output phải là:
 
-Package của Docker Engine cài kèm cả containerd. Khi đó kubeadm tìm thấy hai runtime và dừng lại với lỗi `found multiple CRI endpoints on the host`. Hãy ghi rõ socket của runtime mà bạn muốn dùng:
-
-```bash
-sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock
+```text
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
 ```
 
-`kubeadm join` và `kubeadm reset` cũng có flag này. Các node trong cluster của khóa học chỉ có containerd, nên không cần đến nó.
+### Cài runtime từ file package
 
-<Callout type="exam">
-Trong kỳ thi CKA, các máy thường đã được chuẩn bị sẵn, nhưng một task có thể yêu cầu bạn cài hoặc sửa một phần, ví dụ package bị hold, thiếu một tham số kernel, hoặc kubelet không khởi động vì còn swap. Hãy nhớ mỗi thiết lập nằm ở đâu: `/etc/sysctl.d/`, `/etc/modules-load.d/`, `/etc/fstab`, `/etc/containerd/config.toml` và file repository `pkgs.k8s.io`. Bạn được mở trang "Installing kubeadm" và "Container Runtimes" trên kubernetes.io trong lúc thi.
-</Callout>
+Task này dùng Docker Engine làm runtime. Kubelet chỉ nói chuyện với runtime qua CRI, mà Docker Engine không có CRI. Service **cri-dockerd** đứng giữa và dịch cho hai bên.
 
-## Thực hành
-
-<Lab title="Chuẩn bị một host có Docker Engine và cri-dockerd">
-
-Hãy dùng một máy riêng, vì runtime thứ hai sẽ làm rối các node trong cluster của bạn. Với Multipass, tạo máy bằng `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`. Trên máy này, cài Docker Engine và tải file package:
+Trong kỳ thi, Docker Engine và file package có sẵn trên host. Ở đây bạn tự chuẩn bị chúng:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y docker.io
-curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_amd64.deb
+curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_$(dpkg --print-architecture).deb
 ```
 
-Bây giờ hãy chuẩn bị host:
-
-1. Cài file package `/tmp/cri-dockerd.deb`.
-2. Service của nó chạy ngay bây giờ và cả sau mỗi lần reboot.
-3. `net.ipv4.ip_forward` và `net.bridge.bridge-nf-call-iptables` có giá trị `1`, ngay bây giờ và cả sau mỗi lần reboot.
-4. Reboot máy và chứng minh điểm 2 và 3.
-
-<Solution>
-
-Tìm tên service bằng `dpkg -L`, rồi đặt mọi thiết lập để chúng còn hiệu lực sau khi reboot:
+`dpkg -i` cài một file `.deb` nằm sẵn trên máy. Tên service có thể khác tên package, nên hãy hỏi `dpkg` xem package đã cài những file nào cho systemd:
 
 ```bash
 sudo dpkg -i /tmp/cri-dockerd.deb
 dpkg -L cri-dockerd | grep systemd
+```
+
+```text
+/lib/systemd
+/lib/systemd/system
+/lib/systemd/system/cri-docker.service
+/lib/systemd/system/cri-docker.socket
+```
+
+Service tên là `cri-docker.service`, không có chữ `d` ở cuối. Hãy bật và start nó:
+
+```bash
 sudo systemctl enable --now cri-docker.service
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
-sudo modprobe br_netfilter
-cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+systemctl is-enabled cri-docker.service
+systemctl is-active cri-docker.service
+```
+
+```text
+enabled
+active
+```
+
+### Reboot và chứng minh
+
+```bash
+sudo reboot
+```
+
+Đăng nhập lại rồi kiểm tra cả danh sách:
+
+```bash
+systemctl is-active cri-docker.service
+sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
+```
+
+```text
+active
 net.ipv4.ip_forward = 1
 net.bridge.bridge-nf-call-iptables = 1
-EOF
+net.bridge.bridge-nf-call-ip6tables = 1
+```
+
+Bạn không sửa gì sau khi reboot mà mọi yêu cầu vẫn đúng. Task đã xong.
+
+</Steps>
+
+## Chọn runtime cho kubeadm
+
+Package `docker.io` cài kèm cả containerd, nên máy `extra` có hai runtime. kubeadm không tự chọn giúp bạn. Khi thấy hai runtime, `kubeadm init` dừng lại:
+
+```text
+error: found multiple CRI endpoints on the host. Please define which one do you wish to use by setting the 'criSocket' field in the kubeadm configuration file: unix:///var/run/containerd/containerd.sock, unix:///var/run/cri-dockerd.sock
+```
+
+Hãy ghi rõ socket của runtime mà bạn muốn dùng, ví dụ `sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock`. `kubeadm join` và `kubeadm reset` cũng có flag này.
+
+Các node trong cluster của khóa học chỉ có containerd, nên bạn không cần flag này ở đó. Muốn thấy lỗi trên máy `extra`, bạn phải cài kubeadm như trong bài [Chuẩn bị các node](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes).
+
+<Callout type="exam">
+Trong kỳ thi, bạn không cần reboot để kiểm tra. Hãy xem ba nơi: `systemctl is-enabled NAME` in `enabled`, file trong `/etc/modules-load.d/` có tên module, và file trong `/etc/sysctl.d/` có mọi tham số. Hai trang "Container Runtimes" và "Installing kubeadm" trên kubernetes.io được phép mở trong lúc thi.
+</Callout>
+
+## Thực hành
+
+<Lab title="Sửa một host chỉ đúng tới lần reboot tiếp theo">
+
+Một đồng nghiệp đã thay đổi máy `extra`. Chạy các lệnh sau để tạo tình huống này:
+
+```bash
+sudo systemctl disable cri-docker.service
+sudo rm /etc/modules-load.d/k8s.conf
+sudo sysctl -w net.ipv6.conf.all.forwarding=1
+```
+
+Lệnh đầu in ra một lưu ý về `cri-docker.socket`. Bạn bỏ qua được. Host phải đạt các yêu cầu sau, bây giờ và cả sau khi reboot:
+
+- `cri-docker.service` đang chạy.
+- Kernel module `br_netfilter` đã được nạp.
+- `net.bridge.bridge-nf-call-iptables` và `net.ipv6.conf.all.forwarding` có giá trị `1`.
+
+Các bước:
+
+1. Kiểm tra xem lúc này host có đạt mọi yêu cầu hay không.
+2. Tìm ba điểm sẽ sai sau khi reboot, mà không reboot máy.
+3. Sửa cả ba điểm, reboot rồi chứng minh kết quả.
+
+<Solution>
+
+Lúc này host trông hoàn toàn ổn. Service đang chạy, module đã nạp, cả hai tham số là `1`:
+
+```bash
+systemctl is-active cri-docker.service
+lsmod | grep br_netfilter
+sysctl net.bridge.bridge-nf-call-iptables net.ipv6.conf.all.forwarding
+```
+
+Bây giờ xem phần dành cho lần khởi động sau:
+
+```bash
+systemctl is-enabled cri-docker.service
+ls /etc/modules-load.d/
+cat /etc/sysctl.d/k8s.conf
+```
+
+Service in ra `disabled`. File `k8s.conf` không còn trong `/etc/modules-load.d/`. File trong `/etc/sysctl.d/` không có dòng nào cho `net.ipv6.conf.all.forwarding`. Hãy sửa cả ba:
+
+```bash
+sudo systemctl enable cri-docker.service
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+echo 'net.ipv6.conf.all.forwarding = 1' | sudo tee -a /etc/sysctl.d/k8s.conf
 sudo sysctl --system
 sudo reboot
 ```
 
-Kết nối lại vào máy và kiểm tra:
+`tee -a` thêm dòng vào cuối file. Nếu thiếu `-a`, lệnh sẽ xóa ba tham số đã có. Đăng nhập lại và kiểm tra:
 
 ```bash
-systemctl is-enabled cri-docker.service
 systemctl is-active cri-docker.service
-sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables
+lsmod | grep br_netfilter
+sysctl net.bridge.bridge-nf-call-iptables net.ipv6.conf.all.forwarding
 ```
 
-Service ở trạng thái `enabled` và `active`, còn cả hai tham số đều bằng `1`. Khi không cần nữa, hãy xóa máy này bằng `multipass delete --purge extra`.
+Kết quả giống như trước khi reboot, và lần này nó sẽ giữ nguyên.
+
+Bài tiếp theo dùng lại máy `extra`. Nếu không học tiếp ngay, bạn xóa máy bằng `multipass delete --purge extra`.
 
 </Solution>
 
@@ -110,4 +234,8 @@ Service ở trạng thái `enabled` và `active`, còn cả hai tham số đều
 
 ## Tóm tắt
 
-- `systemctl enable`, `/etc/modules-load.d/` và `/etc/sysctl.d/` giữ các thiết lập sau khi reboot. `--cri-socket` chọn runtime khi một máy có hai runtime.
+- Mỗi thiết lập có hai phần: một phần cho hệ thống đang chạy, một phần cho những lần khởi động sau.
+- Kernel module: `modprobe` và một file trong `/etc/modules-load.d/`. Các tham số `net.bridge.*` cần module `br_netfilter`.
+- Tham số kernel: viết file trong `/etc/sysctl.d/`, rồi chạy `sysctl --system`.
+- Service: `systemctl enable --now`. `dpkg -L` cho biết tên service của một package.
+- Khi máy có hai runtime, `--cri-socket` cho kubeadm biết phải dùng runtime nào.
