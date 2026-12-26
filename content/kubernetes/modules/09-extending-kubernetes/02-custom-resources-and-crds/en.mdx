@@ -1,21 +1,21 @@
 ---
 title: Custom Resources and CRDs
-description: Add your own resource types to the Kubernetes API with a CustomResourceDefinition, validate them with a schema, and manage custom objects with kubectl.
+description: Find the resource types that a tool has added to your cluster, create objects of them, and write a small CustomResourceDefinition yourself.
 ---
 
-A **custom resource** is a resource type that is not part of a default Kubernetes installation. You add it with a **CustomResourceDefinition** (CRD). After that, the API server stores and serves your objects the same way it serves Pods and Deployments. Many tools that you install in a cluster, such as cert-manager or the Gateway API, bring their own CRDs.
+`kubectl get pods` works because the API server knows the kind `Pod`. You can teach it new kinds, for example `Website` or `Backup`. Tools such as cert-manager and Gateway API do exactly this when you install them. After this lesson you can find the kinds that a tool has added, read their documentation, create objects, and write a small definition of your own.
 
-## How a CRD extends the API
+## A CRD adds a kind to the API
 
-Built-in resources such as Pods are compiled into `kube-apiserver`. A CRD is an object that you create at runtime. It tells the API server the name of a new resource type, its API group and versions, and the schema of its objects.
+A **CustomResourceDefinition** (CRD) is an object that describes a new kind. It works like `CREATE TABLE` in a database: the CRD is the table, and every object of the new kind is one row. These objects are called **custom resources**.
 
 <Diagram name="crd-new-endpoint" />
 
-When the CRD is created, the API server starts to serve a new REST path for each version in the CRD. You do not restart or reconfigure the API server. Custom objects get the standard features of the API: `kubectl`, RBAC, namespaces, labels, watches, and storage in `etcd`.
+You create a CRD while the cluster runs, and no component needs a restart. After that, the new kind works like a built-in one: with `kubectl`, namespaces, labels, and [RBAC](/learn/kubernetes/security/rbac). The objects are stored in etcd.
 
-## Write a CustomResourceDefinition
+## The smallest useful CRD
 
-This CRD defines a namespaced resource with the kind `Website`:
+A team wants to describe its websites as Kubernetes objects. This CRD adds the kind `Website`:
 
 ```yaml title="website-crd.yaml"
 apiVersion: apiextensions.k8s.io/v1
@@ -26,13 +26,11 @@ spec:
   group: demo.example.com
   scope: Namespaced
   names:
+    kind: Website
     plural: websites
     singular: website
-    kind: Website
     shortNames:
       - ws
-    categories:
-      - demo
   versions:
     - name: v1
       served: true
@@ -40,76 +38,30 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
-          required: ["spec"]
           properties:
             spec:
               type: object
-              required: ["image"]
               properties:
                 image:
                   type: string
                 replicas:
                   type: integer
-                  minimum: 1
-                  maximum: 10
-                  default: 1
-                tier:
-                  type: string
-                  enum: ["dev", "prod"]
-                  default: dev
-              x-kubernetes-validations:
-                - rule: "self.tier != 'prod' || self.replicas >= 2"
-                  message: "a prod website needs at least 2 replicas"
-            status:
-              type: object
-              properties:
-                replicas:
-                  type: integer
-                phase:
-                  type: string
-      subresources:
-        status: {}
-        scale:
-          specReplicasPath: .spec.replicas
-          statusReplicasPath: .status.replicas
-      additionalPrinterColumns:
-        - name: Image
-          type: string
-          jsonPath: .spec.image
-        - name: Replicas
-          type: integer
-          jsonPath: .spec.replicas
-        - name: Tier
-          type: string
-          jsonPath: .spec.tier
-        - name: Age
-          type: date
-          jsonPath: .metadata.creationTimestamp
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `metadata.name` | Must be `<plural>.<group>`. |
-| `spec.group` | The API group. Use a domain that you own. Objects use `apiVersion: <group>/<version>`. |
-| `spec.scope` | `Namespaced` or `Cluster`. |
-| `spec.names` | `kind` is used in manifests. `plural` is used in the URL. `singular` and `shortNames` are extra names for `kubectl`. `categories` puts the resource into a group such as `kubectl get demo`. |
-| `spec.versions` | One entry for each version. `served` turns the version on or off in the API. Exactly one version has `storage: true`. |
-| `schema.openAPIV3Schema` | The structure of an object. The API server rejects objects that do not match it. |
-| `x-kubernetes-validations` | Optional. A rule that compares several fields. [Validation](#validation-schema-defaults-and-cel-rules) explains it. |
-| `subresources` | Turns on the `/status` and `/scale` endpoints. |
-| `additionalPrinterColumns` | Columns that `kubectl get` shows. |
+| `metadata.name` | Always `<plural>.<group>`. Another name is rejected. |
+| `group` | The API group. Use a domain that you own, so that no other tool has the same group. |
+| `scope` | `Namespaced` or `Cluster`. |
+| `names` | `kind` is for manifests. The other names are for `kubectl` commands. |
+| `versions` | At least one version. `served: true` means that clients can use it. Exactly one version has `storage: true`, and all objects are stored in etcd in that version. |
+| `schema` | The fields of an object and their types, here `spec.image` and `spec.replicas`. |
 
-Create the CRD and wait until the API server serves it:
+Create the CRD and wait until the API server serves the new kind:
 
 ```bash
 kubectl apply -f website-crd.yaml
 kubectl wait --for=condition=Established crd/websites.demo.example.com
-```
-
-Check that the new resource type exists:
-
-```bash
-kubectl get crd websites.demo.example.com
 kubectl api-resources --api-group=demo.example.com
 ```
 
@@ -118,7 +70,43 @@ NAME       SHORTNAMES   APIVERSION            NAMESPACED   KIND
 websites   ws           demo.example.com/v1   true         Website
 ```
 
-`kubectl explain` reads the schema of the CRD, so it works for custom resources too:
+## Create an object of the new kind
+
+The `apiVersion` of the object is `<group>/<version>` from the CRD:
+
+```yaml title="blog.yaml"
+apiVersion: demo.example.com/v1
+kind: Website
+metadata:
+  name: blog
+  namespace: demo
+spec:
+  image: nginx:1.29
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f blog.yaml
+kubectl get websites -n demo
+kubectl get ws blog -n demo -o yaml
+kubectl get pods -n demo
+```
+
+The first two `get` commands show your object. The last one prints `No resources found`, although the object names an nginx image. A CRD only stores data. A program must watch the objects and do the work, for example create a Deployment. Such a program is a **controller**, and the lesson [Operators](/learn/kubernetes/extending-kubernetes/operators) installs one.
+
+## Work with a kind that you do not know
+
+In the exam and at work, you usually do not write a CRD. You find one in the cluster and must create an object of its kind. Three commands are enough.
+
+**1. Which kinds were added?** Every CRD is in this list:
+
+```bash
+kubectl get crd
+```
+
+**2. What are the names, and does the kind belong to a namespace?** `kubectl api-resources --api-group=<group>` shows it, as above. Take the group from the name of the CRD: it is everything after the first dot.
+
+**3. Which fields does an object have?** `kubectl explain` reads the schema of the CRD:
 
 ```bash
 kubectl explain website.spec
@@ -135,141 +123,184 @@ FIELD: spec <Object>
 DESCRIPTION:
     <empty>
 FIELDS:
-  image	<string> -required-
+  image	<string>
     <no description>
 
   replicas	<integer>
     <no description>
-
-  tier	<string>
-  enum: dev, prod
-    <no description>
 ```
 
-Each entry has a field name, its type, and its description from the schema. `-required-` marks a required field, and `enum` lists the allowed values. With `--recursive` you see all nested fields at once, without the descriptions. You can save the output to a file, for example `kubectl explain website.spec > website-spec.txt`.
+The mark `-required-` stands behind each field that you must set. This CRD has none yet. `kubectl explain website.spec.image` shows one field. With `--recursive` you see all nested fields at once, but without descriptions. To save the text for a task, redirect it: `kubectl explain website.spec > website-spec.txt`.
 
-## Create custom objects
+There is no `kubectl create website`. For a custom resource, you always write a manifest.
 
-A custom object is a normal manifest with your group, version, and kind:
+## Let the API server check the values
 
-```yaml title="blog.yaml"
-apiVersion: demo.example.com/v1
-kind: Website
+The schema knows only the types so far. So the API server accepts nonsense. The command needs `--type=merge`, because custom resources do not support the default patch type of `kubectl`:
+
+```bash
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"replicas":-5}}'
+```
+
+```text
+website.demo.example.com/blog patched
+```
+
+Add rules to the schema. The highlighted lines are new, and there is also a new field `tier`:
+
+```yaml title="website-crd.yaml" {24,30-36}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
 metadata:
-  name: blog
-  namespace: demo
+  name: websites.demo.example.com
 spec:
-  image: nginx:1.29
+  group: demo.example.com
+  scope: Namespaced
+  names:
+    kind: Website
+    plural: websites
+    singular: website
+    shortNames:
+      - ws
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: ["image"]
+              properties:
+                image:
+                  type: string
+                replicas:
+                  type: integer
+                  minimum: 1
+                  maximum: 10
+                  default: 1
+                tier:
+                  type: string
+                  enum: ["dev", "prod"]
+                  default: dev
+```
+
+- `required` lists the fields that every object must have.
+- `minimum`, `maximum`, and `enum` limit the values.
+- `default` is the value when the field is missing.
+
+Apply the CRD. `kubectl replace` writes the object again as it is in the file, so the `-5` is gone. Then send two wrong values:
+
+```bash
+kubectl apply -f website-crd.yaml
+kubectl replace -f blog.yaml
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"replicas":-5}}'
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"tier":"test"}}'
+kubectl get website blog -n demo -o jsonpath='{.spec}{"\n"}'
+```
+
+```text
+The Website "blog" is invalid: spec.replicas: Invalid value: -5: spec.replicas in body should be greater than or equal to 1
+The Website "blog" is invalid: spec.tier: Unsupported value: "test": supported values: "dev", "prod"
+{"image":"nginx:1.29","replicas":1,"tier":"dev"}
+```
+
+Both changes are rejected, and the message names the field. The last line shows the defaults: `blog.yaml` contains only the image.
+
+## Show more columns
+
+`kubectl get websites` shows only `NAME` and `AGE`. A CRD can add columns. Add this part to the end of `website-crd.yaml`. It belongs to the version `v1` and is on the same level as `schema`:
+
+```yaml
+      additionalPrinterColumns:
+        - name: Image
+          type: string
+          jsonPath: .spec.image
+        - name: Replicas
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
 ```
 
 ```bash
-kubectl create namespace demo
-kubectl apply -f blog.yaml
+kubectl apply -f website-crd.yaml
 kubectl get websites -n demo
 ```
 
 ```text
-NAME   IMAGE        REPLICAS   TIER   AGE
-blog   nginx:1.29   1          dev    5s
+NAME   IMAGE        REPLICAS   AGE
+blog   nginx:1.29   1          2m
 ```
 
-The API server filled in `replicas: 1` and `tier: dev` from the `default` values of the schema. All the usual commands work with the plural name, the singular name, the kind, or the short name:
+Each `jsonPath` points to a value in the object. With your own columns, `AGE` disappears unless you list it too.
 
-```bash
-kubectl get ws blog -n demo -o yaml
-kubectl describe website blog -n demo
-kubectl get demo -A
-```
+<More title="More features of a CRD: status, scale, CEL rules, and several versions">
 
-RBAC rules for custom resources use the group and the plural name, for example `apiGroups: ["demo.example.com"]` and `resources: ["websites"]`. See [RBAC](/learn/kubernetes/security/rbac).
+Authors of operators use these features. You meet the names when you read a CRD.
 
-## Validation: schema, defaults, and CEL rules
+| Field | What it does |
+| --- | --- |
+| `subresources.status` | Gives the object a separate endpoint `/status`. Users write `spec`, and the controller writes `status`. |
+| `subresources.scale` | Makes `kubectl scale` and the HorizontalPodAutoscaler work with the kind. |
+| `x-kubernetes-validations` | Rules in the language CEL that compare several fields, for example `self.tier != 'prod' \|\| self.replicas >= 2`. |
+| `categories` | Puts several kinds into one group for `kubectl get <category>`. |
+| `conversion` | Says how the API server converts objects between versions. `None` changes only `apiVersion`. `Webhook` calls a service that converts the fields. |
 
-The schema is the contract of your API. Every CRD in `apiextensions.k8s.io/v1` needs a schema where each field has a `type`. The API server uses it in three ways:
+A CRD can serve several versions at the same time, for example `v1beta1` and `v1`. Each version has its own schema. All objects are stored in the one version with `storage: true`. [API versions and deprecations](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) explains the idea for the built-in APIs.
 
-- **Validation**: `required`, `enum`, `minimum`, `maximum`, `pattern`, and similar keywords reject wrong values.
-- **Defaulting**: `default` sets a value when the field is missing.
-- **Pruning**: fields that are not in the schema are not stored. By default `kubectl` reports such a field as an error before the object is saved.
+</More>
 
-Some rules need more than one field. Write them in the Common Expression Language (CEL) under `x-kubernetes-validations`. In a rule, `self` is the value at the place where the rule is written. The rule in the example CRD compares two fields of `spec`. Try to break it:
+## Delete objects and CRDs
 
-```bash
-kubectl patch website blog -n demo --type=merge -p '{"spec":{"tier":"prod"}}'
-```
-
-The output is similar to this:
-
-```text
-The Website "blog" is invalid: spec: Invalid value: a prod website needs at least 2 replicas
-```
-
-The API server runs these checks itself before it stores the object. You do not need a webhook for them. Validation rules are stable since v1.29.
-
-## Subresources and printer columns
-
-**Status.** With `subresources.status`, the object gets a separate `/status` endpoint. A normal update of the object ignores changes to `.status`, and an update of `/status` ignores everything else. This lets users own `.spec` and lets a controller own `.status`, with different RBAC rules for each.
-
-**Scale.** With `subresources.scale`, the object gets a `/scale` endpoint. `kubectl scale` and the HorizontalPodAutoscaler can then change the replica count without knowing your schema:
-
-```bash
-kubectl scale website blog -n demo --replicas=3
-```
-
-An HPA also needs the optional `labelSelectorPath` field of the scale subresource.
-
-**Printer columns.** Without `additionalPrinterColumns`, `kubectl get` shows only `NAME` and `AGE`. Each column has a `name`, a `type`, and a `jsonPath` into the object. When you define columns, add `Age` yourself if you want to keep it. A column with `priority: 1` appears only with `-o wide`.
-
-## A CRD stores data, a controller acts
-
-Look at the `blog` object again. It asks for an nginx image and replicas, but no Pod runs. A CRD only gives you an API to store and validate objects. Something must watch these objects and do the work: create a Deployment, a Service, and update `.status`. That program is a **controller**. A CRD together with its controller is the operator pattern, which is the topic of [Operators](/learn/kubernetes/extending-kubernetes/operators).
-
-A CRD without a controller is still useful as a typed place for configuration that other programs read.
-
-## Versions and conversion
-
-An API changes over time. A CRD can serve several versions at once, for example `v1beta1` and `v1`:
-
-- Every version in `spec.versions` has its own schema and its own `served` flag.
-- Exactly one version is the **storage version**. Objects are written to `etcd` in that version.
-- `spec.conversion.strategy` says how the API server converts between versions. `None` (the default) only changes the `apiVersion` field, so it fits versions with the same schema. `Webhook` calls a service that you run to convert objects with different schemas.
-- To retire a version, first set `served: false`, migrate the stored objects, and only then remove the version from the list.
-
-[API versions and deprecations](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) explains the same ideas for built-in APIs.
-
-## Deleting CRDs and finalizers
-
-<Callout type="warning" title="Deleting a CRD deletes its objects">
-When you delete a CustomResourceDefinition, the API server removes the endpoint and deletes every custom object of that type in all namespaces. If you create the same CRD again, it starts empty. Back up the objects first, for example with `kubectl get websites -A -o yaml`.
+<Callout type="warning" title="Deleting a CRD deletes all its objects">
+`kubectl delete crd` removes every object of this kind in all namespaces. When you create the CRD again, it is empty. Save the objects first, for example with `kubectl get websites -A -o yaml > websites.yaml`.
 </Callout>
 
-Custom objects support **finalizers** like built-in objects. A finalizer is an entry in `metadata.finalizers` that a controller adds. When you delete the object, the API server only sets `metadata.deletionTimestamp`. The controller does its cleanup, removes its finalizer, and then the object is deleted.
+Sometimes `kubectl delete` hangs, and the object does not go away. The usual reason is a **finalizer**, an entry in `metadata.finalizers`. A controller puts it there to say: "wait until I have cleaned up". Kubernetes then only marks the object as deleted. The controller cleans up and removes its entry, and then the object is gone.
 
-If the controller is not running, nobody removes the finalizer, and the object stays in `Terminating`. The deletion of the CRD or of the namespace then also waits. Start the controller again if you can. As a last resort, remove the finalizer yourself, and accept that the cleanup does not happen:
+When the controller does not run, nobody removes the entry. Try it with a finalizer that no controller knows:
+
+```bash
+kubectl patch website blog -n demo --type=merge -p '{"metadata":{"finalizers":["demo.example.com/cleanup"]}}'
+kubectl delete website blog -n demo --wait=false
+kubectl get website blog -n demo -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{"\n"}'
+```
+
+```text
+2026-12-26T03:12:40Z ["demo.example.com/cleanup"]
+```
+
+The object has a deletion time, but it still exists. The best repair is to start the controller again. If that is not possible, remove the finalizer yourself. The cleanup of the controller then never happens:
 
 ```bash
 kubectl patch website blog -n demo --type=merge -p '{"metadata":{"finalizers":null}}'
+kubectl get websites -n demo
 ```
 
+The list is empty now. A CRD or a namespace that hangs during the deletion often waits for such an object.
+
 <Callout type="exam">
-Exam tasks often use resources that you have never seen. You do not need to know them. Use `kubectl get crd` to find the type, `kubectl api-resources --api-group=<group>` for its names and scope, and `kubectl explain <kind>.spec --recursive` for the fields. Then write the manifest. The Kubernetes documentation has a full CRD example on the page "Extend the Kubernetes API with CustomResourceDefinitions".
+Tasks often use kinds that you have never seen. Use `kubectl get crd`, `kubectl api-resources --api-group=<group>`, and `kubectl explain <kind>.spec --recursive`, then write the manifest. If the API server rejects it, read the message: it names the field. The Kubernetes documentation has a full CRD example on the page "Extend the Kubernetes API with CustomResourceDefinitions".
 </Callout>
 
 ## Practice
 
-<Lab title="Create a CRD, an object, and a printer column">
+<Lab title="Create a CRD, an object, and printer columns">
 
-Complete these tasks:
-
-1. Create a CustomResourceDefinition `backups.demo.example.com` with the group `demo.example.com`, the kind `Backup`, the plural name `backups`, the singular name `backup`, and the short name `bk`. The resource is namespaced. Version `v1` is served and is the storage version.
-2. The schema has `spec.schedule` (string, required) and `spec.retentionDays` (integer, at least 1, default 7).
-3. Create a Backup named `nightly` in the namespace `demo` with the schedule `0 2 * * *`.
+1. Create the CustomResourceDefinition `backups.demo.example.com` with the kind `Backup`, the plural name `backups`, the singular name `backup`, and the short name `bk`. Objects belong to a namespace. The version `v1` is served and stored.
+2. `spec.schedule` is a required string. `spec.retentionDays` is an integer of at least 1, and the default is 7.
+3. Create the Backup `nightly` in the namespace `demo` with the schedule `0 2 * * *`. Do not set the retention.
 4. Change the CRD so that `kubectl get backups` shows the columns `SCHEDULE` and `RETENTION`.
-5. Show that the API server rejects a Backup with `retentionDays: 0`.
+5. Show that the API server rejects `retentionDays: 0`.
 6. Save the documentation of the field `spec` of the kind Backup to the file `backup-spec.txt`.
 
 <Solution>
 
-Write the CRD. There is no `kubectl create crd` command, so copy an example from the documentation and edit it:
+Write the CRD. `kubectl` has no command that creates one, so copy an example from the documentation or `website-crd.yaml` and change it:
 
 ```yaml title="backup-crd.yaml"
 apiVersion: apiextensions.k8s.io/v1
@@ -280,9 +311,9 @@ spec:
   group: demo.example.com
   scope: Namespaced
   names:
+    kind: Backup
     plural: backups
     singular: backup
-    kind: Backup
     shortNames:
       - bk
   versions:
@@ -306,13 +337,15 @@ spec:
                   default: 7
 ```
 
+`required: ["spec"]` rejects an object without any `spec`. Without this line, the rule for `schedule` is only checked when `spec` exists.
+
 ```bash
 kubectl apply -f backup-crd.yaml
 kubectl wait --for=condition=Established crd/backups.demo.example.com
 kubectl api-resources --api-group=demo.example.com
 ```
 
-Create the object:
+Create the object. The namespace `demo` exists from the lesson:
 
 ```yaml title="nightly.yaml"
 apiVersion: demo.example.com/v1
@@ -325,14 +358,11 @@ spec:
 ```
 
 ```bash
-kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f nightly.yaml
 kubectl get bk -n demo
 ```
 
-The first command works with and without an existing namespace. If you already created `demo` in this lesson, it prints a warning about a missing `last-applied-configuration` annotation. This is normal: `kubectl apply` adds the annotation itself.
-
-Add the printer columns. Put this block under the `v1` version, at the same level as `schema`, and apply the file again:
+Add the columns to the end of the file, on the same level as `schema`:
 
 ```yaml
       additionalPrinterColumns:
@@ -354,29 +384,22 @@ NAME      SCHEDULE    RETENTION
 nightly   0 2 * * *   7
 ```
 
-The value `7` comes from the default in the schema. Now test the validation with a server-side dry run:
+The `7` is the default from the schema. Now try the wrong value and save the documentation:
 
 ```bash
-kubectl patch backup nightly -n demo --type=merge -p '{"spec":{"retentionDays":0}}' --dry-run=server
+kubectl patch backup nightly -n demo --type=merge -p '{"spec":{"retentionDays":0}}'
+kubectl explain backup.spec > backup-spec.txt
+cat backup-spec.txt
 ```
-
-The API server rejects the change with a message similar to this:
 
 ```text
 The Backup "nightly" is invalid: spec.retentionDays: Invalid value: 0: spec.retentionDays in body should be greater than or equal to 1
 ```
 
-Save the documentation of the field and check the file:
+Clean up. The object `nightly` disappears together with its CRD:
 
 ```bash
-kubectl explain backup.spec > backup-spec.txt
-grep FIELD: backup-spec.txt
-```
-
-Clean up. Deleting a CRD also deletes its objects, here `nightly` and the `blog` object from the lesson:
-
-```bash
-kubectl delete crd backups.demo.example.com websites.demo.example.com --ignore-not-found
+kubectl delete crd backups.demo.example.com websites.demo.example.com
 kubectl delete namespace demo
 ```
 
@@ -386,8 +409,8 @@ kubectl delete namespace demo
 
 ## Summary
 
-- A CRD adds a new resource type to the API at runtime. The API server serves it at `/apis/<group>/<version>/...` and stores the objects in `etcd`.
-- The OpenAPI v3 schema validates objects, sets defaults, and removes unknown fields. CEL rules in `x-kubernetes-validations` check relations between fields.
-- The `status` and `scale` subresources and `additionalPrinterColumns` make custom objects behave like built-in ones in `kubectl`.
-- A CRD only stores data. A controller is needed to act on the objects.
-- Deleting a CRD deletes all its objects, and a finalizer blocks deletion until its controller removes it.
+- A CRD adds a new kind to the API while the cluster runs. Its name is `<plural>.<group>`, and its objects use the `apiVersion` `<group>/<version>`.
+- `kubectl get crd`, `kubectl api-resources --api-group=<group>`, and `kubectl explain <kind>.spec` tell you everything that you need to write an object of an unknown kind.
+- The schema checks the values with `required`, `minimum`, `maximum`, and `enum`, and fills in a `default`. Printer columns change the output of `kubectl get`.
+- A CRD only stores data. A controller must act on the objects.
+- Deleting a CRD deletes all its objects. A finalizer keeps an object until a controller removes the entry.
