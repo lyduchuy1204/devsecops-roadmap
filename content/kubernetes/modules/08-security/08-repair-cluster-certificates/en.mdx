@@ -1,0 +1,299 @@
+---
+title: Repair Cluster Certificates
+description: Give a kubelet a new client certificate when its own one is no longer valid, and add a new name to the certificate of the API server.
+---
+
+`kubeadm certs renew` solves most certificate problems, as you saw in [Cluster certificates](/learn/kubernetes/security/cluster-certificates). Two problems are left. A node was off for so long that the certificate of its kubelet has expired. Or the API server gets a new name, and its certificate does not contain this name. After this lesson you can repair both.
+
+You need the kubeadm cluster with `cp1` and `worker1`. Both repairs use the same fact: `cp1` has the private key of the cluster CA, so it can sign any certificate that the cluster needs.
+
+## A kubelet without a valid certificate
+
+The kubelet renews its own client certificate, and it uses the old certificate to ask for the new one. A kubelet with an expired certificate cannot ask anymore. `kubeadm certs renew` does not help, because it does not touch the files of a kubelet. So the node stays `NotReady`.
+
+You do not have to wait a year to see this. For the kubelet, a missing certificate is the same problem as an expired one. On `worker1`, delete the link to the certificate and start the kubelet again:
+
+```bash
+sudo systemctl stop kubelet
+sudo rm /var/lib/kubelet/pki/kubelet-client-current.pem
+sudo systemctl start kubelet
+sleep 5
+sudo journalctl -u kubelet --no-pager | grep 'command failed' | tail -n 1
+```
+
+The kubelet stops right after the start. The end of the line shows the reason:
+
+```text
+"command failed" err="failed to run Kubelet: unable to load bootstrap kubeconfig: stat /etc/kubernetes/bootstrap-kubelet.conf: no such file or directory"
+```
+
+The kubelet finds no valid certificate, so it wants to join the cluster like a new node. The file for this exists only while `kubeadm join` runs. When the certificate has expired, one line above says so: `client certificate in /etc/kubernetes/kubelet.conf is expired`.
+
+After about a minute, `kubectl get nodes` on `cp1` shows `worker1` as `NotReady`.
+
+### How the repair works
+
+`cp1` signs a certificate for `worker1` and puts it into a new `kubelet.conf`. With this certificate, the kubelet can connect again and request its own one.
+
+<Diagram name="kubelet-certificate-repair" />
+
+<Steps>
+
+### Create a kubelet.conf on cp1
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+sudo kubeadm kubeconfig user --config kubeadm.yaml --org system:nodes --client-name system:node:worker1 > kubelet.conf
+```
+
+- The first command saves the kubeadm configuration of the cluster. kubeadm needs it for the address of the API server.
+- `--client-name` and `--org` are the user and the group in the certificate. The API server accepts a kubelet only with the name `system:node:<node name>` in the group `system:nodes`.
+
+Copy the file to `worker1`. It contains a private key, so delete the copies that you do not need any more. `scp` needs an SSH login from `cp1` to `worker1`. Multipass machines do not have one, so there your own computer passes the file on:
+
+<Tabs labels={["scp on cp1", "Multipass, on your computer"]}>
+<Tab>
+
+```bash
+scp kubelet.conf worker1:
+rm kubelet.conf
+```
+
+</Tab>
+<Tab>
+
+```bash
+multipass transfer cp1:kubelet.conf .
+multipass transfer kubelet.conf worker1:.
+rm kubelet.conf
+multipass exec cp1 -- rm /home/ubuntu/kubelet.conf
+```
+
+</Tab>
+</Tabs>
+
+### Start the kubelet with this file
+
+On `worker1`, move the old files away. Then install the new `kubelet.conf` and start the kubelet:
+
+```bash
+sudo systemctl stop kubelet
+sudo mkdir -p /root/kubelet-old
+sudo sh -c 'mv /etc/kubernetes/kubelet.conf /var/lib/kubelet/pki/kubelet-client* /root/kubelet-old/'
+sudo install -m 600 kubelet.conf /etc/kubernetes/kubelet.conf
+rm kubelet.conf
+sudo systemctl start kubelet
+sleep 10
+sudo ls /var/lib/kubelet/pki
+```
+
+```text
+kubelet-client-2026-12-25-21-37-40.pem  kubelet-client-current.pem  kubelet.crt  kubelet.key
+```
+
+`kubelet-client-current.pem` is back. The kubelet used the certificate from `cp1` to request its own certificate.
+
+### Let kubelet.conf point to the new certificate
+
+One step is left. `kubelet.conf` still holds the certificate from `cp1`, and nobody renews that one. Replace the two lines with the data by the path of the file that the kubelet renews:
+
+```bash
+sudo sed -i -E 's#client-(certificate|key)-data: .*#client-\1: /var/lib/kubelet/pki/kubelet-client-current.pem#' /etc/kubernetes/kubelet.conf
+sudo grep kubelet-client /etc/kubernetes/kubelet.conf
+sudo systemctl restart kubelet
+```
+
+```text
+    client-certificate: /var/lib/kubelet/pki/kubelet-client-current.pem
+    client-key: /var/lib/kubelet/pki/kubelet-client-current.pem
+```
+
+### Check the node
+
+On `cp1`, wait until `worker1` is `Ready`:
+
+```bash
+kubectl wait --for=condition=Ready node/worker1 --timeout=120s
+kubectl get nodes
+```
+
+On `worker1`, remove the old files with `sudo rm -r /root/kubelet-old`.
+
+</Steps>
+
+`cp1` has a kubelet too. In a cluster without an upgrade for more than a year, all certificates can be expired, also the one of the kubelet on `cp1`. Then work in this order:
+
+1. On `cp1`, run `sudo kubeadm certs renew all` and copy `admin.conf` to your kubeconfig again.
+2. Repair the kubelet of `cp1` with the steps above, and then each worker.
+3. Stop and start the control plane as in [Cluster certificates](/learn/kubernetes/security/cluster-certificates). This step needs the kubelet of `cp1`, so it comes last.
+
+For a worker there is another way: [reset the node and join it again](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+
+## A new name for the API server
+
+Your team wants to reach the API server as `k8s-api.example.com`. Try it on `cp1`. The first line replaces the DNS record. If your `cp1` has another address, use that one:
+
+```bash
+echo '10.0.0.11 k8s-api.example.com' | sudo tee -a /etc/hosts
+kubectl --server=https://k8s-api.example.com:6443 get nodes
+```
+
+The connection reaches the API server, but `kubectl` does not trust the answer. This is the last line of the output:
+
+```text
+Unable to connect to the server: tls: failed to verify certificate: x509: certificate is valid for cp1, k8s-api, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, not k8s-api.example.com
+```
+
+The message lists the names in the certificate, and the new name is missing. `kubeadm certs renew` copies the old names, so it does not help. You need a new certificate from a changed configuration.
+
+<Steps>
+
+### Add the name to the configuration
+
+Save the current configuration of the cluster to a file:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+```
+
+Open `kubeadm.yaml` and replace the line `apiServer: {}` with these lines:
+
+```yaml
+apiServer:
+  certSANs:
+    - k8s-api.example.com
+```
+
+You do not have to list the other names. kubeadm adds the default ones itself.
+
+### Create the new certificate
+
+kubeadm does not overwrite an existing certificate. So move the old files away first:
+
+```bash
+sudo mkdir -p /root/pki-old
+sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old/
+sudo kubeadm init phase certs apiserver --config kubeadm.yaml
+```
+
+```text
+[certs] Generating "apiserver" certificate and key
+[certs] apiserver serving cert is signed for DNS names [cp1 k8s-api k8s-api.example.com kubernetes kubernetes.default kubernetes.default.svc kubernetes.default.svc.cluster.local] and IPs [10.96.0.1 10.0.0.11]
+```
+
+Read the output. The new name is there. The list of IPs must still contain the address of this node that the other nodes use, here `10.0.0.11`.
+
+### Check the running API server
+
+The API server loads a new `apiserver.crt` by itself within about a minute. This loop tries until the new name works:
+
+```bash
+until kubectl --server=https://k8s-api.example.com:6443 get nodes 2>/dev/null; do sleep 5; done
+```
+
+The loop ends with the list of the nodes. If it still runs after two minutes, stop it with Ctrl+C and restart the API server, as in [Cluster certificates](/learn/kubernetes/security/cluster-certificates).
+
+### Save the configuration in the cluster
+
+```bash
+sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
+```
+
+The cluster stores its kubeadm configuration in the ConfigMap `kubeadm-config`. The next control plane node that joins reads it, and then its certificate has the new name too.
+
+</Steps>
+
+Other control plane nodes that already exist have their own `apiserver.crt`. Repeat the second and the third step on each of them with the same `kubeadm.yaml`.
+
+<More title="The address of the node is missing in the new certificate">
+
+kubeadm uses the address of the network interface with the default route. A machine with two interfaces can use the other one for the cluster. `sudo grep advertise-address /etc/kubernetes/manifests/kube-apiserver.yaml` shows the address that the cluster uses. If it is missing in the output of kubeadm, add this part with your address to the end of `kubeadm.yaml` and create the certificate again:
+
+```yaml
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: 10.0.0.11
+```
+
+</More>
+
+<Callout type="exam">
+Read the error text before you act. `certificate has expired` needs a renewal. `certificate is valid for ..., not ...` needs a new certificate with `kubeadm init phase certs apiserver`. The official steps are in the pages "Troubleshooting kubeadm" and "Reconfiguring a kubeadm cluster" of the Kubernetes documentation, which you can open in the exam.
+</Callout>
+
+## Practice
+
+<Lab title="Add a second name to the certificate of the API server">
+
+Another team reaches the API server as `cluster.internal.example`. Work on `cp1`. Prepare the name:
+
+```bash
+echo '10.0.0.11 cluster.internal.example' | sudo tee -a /etc/hosts
+kubectl --server=https://cluster.internal.example:6443 get nodes
+```
+
+1. Make the last command work. Do not use a flag that switches off the check of the certificate.
+2. All names that worked before must still work, also `k8s-api.example.com`.
+3. A control plane node that joins later must also get the new name.
+
+<Solution>
+
+The error says `certificate is valid for ..., not cluster.internal.example`, so the name is missing in the SAN list. Save the configuration of the cluster:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+```
+
+The file already has `certSANs` with the name from this lesson. Add the second name below it. If you replaced the list, the first name would be lost:
+
+```yaml
+apiServer:
+  certSANs:
+  - k8s-api.example.com
+  - cluster.internal.example
+```
+
+Move the old files away and create the certificate. The folder needs a new name, because `/root/pki-old` already has files from the lesson:
+
+```bash
+sudo mkdir -p /root/pki-old-2
+sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old-2/
+sudo kubeadm init phase certs apiserver --config kubeadm.yaml
+sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName
+```
+
+Wait until the new name works, then test the other name and the normal way:
+
+```bash
+until kubectl --server=https://cluster.internal.example:6443 get nodes 2>/dev/null; do sleep 5; done
+kubectl --server=https://k8s-api.example.com:6443 get nodes
+kubectl get nodes
+```
+
+Save the configuration for the control plane nodes that join later, and check it:
+
+```bash
+sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
+kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -A 3 certSANs
+```
+
+Clean up. The two names can stay in the certificate, they do no harm:
+
+```bash
+sudo sed -i '/k8s-api.example.com/d; /cluster.internal.example/d' /etc/hosts
+sudo rm -r /root/pki-old /root/pki-old-2
+rm kubeadm.yaml
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- A kubelet with an expired or missing client certificate cannot request a new one. Its log says `unable to load bootstrap kubeconfig`, and the node is `NotReady`.
+- `kubeadm kubeconfig user --org system:nodes --client-name system:node:<node>` on a control plane node creates a new `kubelet.conf`. The kubelet uses it once to request its own certificate, then `kubelet.conf` must point to `kubelet-client-current.pem` again.
+- `certificate is valid for ..., not <name>` means that the name is missing in the SAN list. A renewal does not add names.
+- For a new name, change `certSANs`, move the old files away, run `kubeadm init phase certs apiserver --config <file>`, and save the configuration with `upload-config`.
