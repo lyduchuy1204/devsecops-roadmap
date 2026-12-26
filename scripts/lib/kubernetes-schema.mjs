@@ -1,8 +1,11 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 
 const DOWNLOAD_TIMEOUT = 60_000
+const DOWNLOAD_ATTEMPTS = 4
+const RETRY_DELAY = 5_000
 const INT_OR_STRING = "io.k8s.apimachinery.pkg.util.intstr.IntOrString"
 const QUANTITY = "io.k8s.apimachinery.pkg.api.resource.Quantity"
 const QUANTITY_PATTERN = /^[+-]?(\d+(\.\d*)?|\.\d+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?\d+)?$/
@@ -86,10 +89,20 @@ async function download(url) {
   return text
 }
 
+async function downloadWithRetry(url, attempts = DOWNLOAD_ATTEMPTS) {
+  try {
+    return await download(url)
+  } catch (error) {
+    if (attempts <= 1) throw error
+    await sleep(RETRY_DELAY)
+    return downloadWithRetry(url, attempts - 1)
+  }
+}
+
 export async function loadKubernetesSchema(release) {
   const file = path.join(tmpdir(), `kubernetes-${release}-swagger.json`)
   if (!existsSync(file)) {
-    const text = await download(
+    const text = await downloadWithRetry(
       `https://raw.githubusercontent.com/kubernetes/kubernetes/release-${release}/api/openapi-spec/swagger.json`,
     )
     const partFile = `${file}.${process.pid}`
