@@ -1,59 +1,15 @@
 ---
 title: Certificate của cluster
-description: Đọc hiểu PKI của cluster dựng bằng kubeadm, kiểm tra certificate bằng openssl, xem ngày hết hạn và gia hạn certificate bằng kubeadm certs.
+description: Xem certificate của cluster dựng bằng kubeadm khi nào hết hạn, gia hạn bằng kubeadm certs, và cho các component đang chạy dùng file mới.
 ---
 
-Mọi kết nối giữa các component của cluster đều dùng TLS, và phần lớn dùng mutual TLS: cả hai bên cùng trình certificate. `kubeadm init` tạo một PKI (public key infrastructure) riêng cho việc này. Certificate có hạn sử dụng, nên bạn cần biết chúng nằm ở đâu, đọc chúng thế nào và gia hạn chúng ra sao.
+Các component của cluster nói chuyện với nhau qua TLS, và mỗi component trình một certificate để chứng minh mình là ai. `kubeadm init` tạo các certificate này với hạn một năm. Khi một certificate hết hạn, `kubectl` hoặc cả một node ngừng hoạt động. Học xong bài này, bạn tìm được ngày hết hạn, gia hạn được certificate và chứng minh được cluster đang chạy đã dùng bản mới.
 
-## PKI của cluster dựng bằng kubeadm
+Hãy chạy các lệnh trên `cp1`, control plane node của cluster kubeadm. Cluster kind cũng dùng được: mở shell bằng `docker exec -it kind-control-plane bash` và bỏ `sudo`.
 
-kubeadm tạo ba certificate authority (CA). Mỗi CA ký certificate cho một khu vực riêng, nhờ vậy certificate của khu vực này không được tin cậy ở khu vực khác.
+## Đọc một certificate
 
-<Diagram name="trust-chain" />
-
-Mọi file nằm trong `/etc/kubernetes/pki` trên từng control plane node. File `.crt` là certificate và có thể công khai. File `.key` đi kèm là private key và phải được giữ bí mật.
-
-| CA | File | Ký cho |
-| --- | --- | --- |
-| Cluster CA | `ca.crt`, `ca.key` | Serving certificate của API server và client certificate của các user, component gọi tới API server. |
-| etcd CA | `etcd/ca.crt`, `etcd/ca.key` | Certificate của các etcd member và của các client gọi etcd. |
-| Front proxy CA | `front-proxy-ca.crt`, `front-proxy-ca.key` | Client certificate mà API server dùng khi chuyển tiếp request tới một extension API server, ví dụ metrics-server. |
-
-Mặc định, certificate của CA có hạn 10 năm, mọi certificate khác có hạn 1 năm.
-
-### Component nào dùng certificate nào
-
-| File trong `/etc/kubernetes/pki` | Ký bởi | Dùng để |
-| --- | --- | --- |
-| `apiserver.crt` | Cluster CA | `kube-apiserver` phục vụ HTTPS trên port 6443. |
-| `apiserver-kubelet-client.crt` | Cluster CA | `kube-apiserver` làm client của từng kubelet, phục vụ `kubectl logs` và `kubectl exec`. |
-| `apiserver-etcd-client.crt` | etcd CA | `kube-apiserver` làm client của etcd. |
-| `front-proxy-client.crt` | Front proxy CA | `kube-apiserver` gọi các extension API server. |
-| `etcd/server.crt` | etcd CA | etcd phục vụ client port 2379. |
-| `etcd/peer.crt` | etcd CA | Các etcd member nói chuyện với nhau trên port 2380. |
-| `etcd/healthcheck-client.crt` | etcd CA | Client certificate dùng cho health check. Rất tiện khi chạy `etcdctl`. |
-
-Các flag trong static Pod manifest trỏ tới những file này. Ví dụ, `grep crt /etc/kubernetes/manifests/kube-apiserver.yaml` liệt kê mọi certificate mà API server nạp.
-
-### File kubeconfig chứa client certificate
-
-Các component còn lại của control plane và quản trị viên đều là client của API server. Client certificate và key của mỗi client được lưu bên trong một file kubeconfig ở `/etc/kubernetes`, dưới dạng chuỗi base64. API server lấy username từ field CN và lấy group từ field O, như đã trình bày trong bài [Authentication](/learn/kubernetes/security/authentication).
-
-| File | CN và O trong certificate | Ai dùng |
-| --- | --- | --- |
-| `admin.conf` | CN `kubernetes-admin`, O `kubeadm:cluster-admins` | Quản trị viên dùng với `kubectl`. Group này được bind với ClusterRole `cluster-admin`. |
-| `super-admin.conf` | CN `kubernetes-super-admin`, O `system:masters` | Quyền truy cập khẩn cấp, bỏ qua RBAC. File chỉ có trên node đã chạy `kubeadm init`. Hãy cất file ở nơi an toàn. |
-| `controller-manager.conf` | CN `system:kube-controller-manager` | `kube-controller-manager` |
-| `scheduler.conf` | CN `system:kube-scheduler` | `kube-scheduler` |
-| `kubelet.conf` | CN `system:node:<nodeName>`, O `system:nodes` | Kubelet. File này không chứa certificate mà trỏ tới một file trong `/var/lib/kubelet/pki`. |
-
-### Cặp key của ServiceAccount
-
-`sa.key` và `sa.pub` cũng nằm trong `/etc/kubernetes/pki`. Đây là một cặp key thông thường chứ không phải certificate. Private key ký token của [ServiceAccount](/learn/kubernetes/security/service-accounts), public key dùng để xác minh token. Cặp key này không có ngày hết hạn, và `kubeadm certs` không tác động tới nó.
-
-## Kiểm tra certificate bằng openssl
-
-`openssl x509` đọc một file certificate. In ra các field quan trọng:
+Bắt đầu với certificate mà API server trình cho mọi client. `openssl x509` đọc file này:
 
 ```bash
 sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -subject -issuer -dates
@@ -66,10 +22,11 @@ notBefore=Aug 14 09:02:11 2026 GMT
 notAfter=Aug 14 09:07:11 2027 GMT
 ```
 
-- `subject` là danh tính của chủ certificate. `issuer` là CA đã ký nó.
-- `notAfter` là ngày hết hạn. Dùng `-enddate` nếu chỉ muốn in dòng này.
+- `subject` là chủ của certificate.
+- `issuer` là certificate authority (CA) đã ký nó. Client tin certificate này vì nó tin CA đó.
+- `notAfter` là ngày hết hạn. Option `-enddate` chỉ in dòng này, còn `-text` in toàn bộ certificate.
 
-Server certificate còn có danh sách Subject Alternative Name (SAN). Client chỉ chấp nhận certificate khi host name hoặc IP address mà nó kết nối tới nằm trong danh sách này:
+Certificate của một server còn liệt kê mọi tên và địa chỉ mà client có thể dùng để gọi server. Danh sách này gọi là Subject Alternative Name (SAN):
 
 ```bash
 sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName
@@ -80,27 +37,62 @@ X509v3 Subject Alternative Name:
     DNS:cp1, DNS:k8s-api, DNS:kubernetes, DNS:kubernetes.default, DNS:kubernetes.default.svc, DNS:kubernetes.default.svc.cluster.local, IP Address:10.96.0.1, IP Address:10.0.0.11
 ```
 
-Thêm vài lệnh dùng hằng ngày:
+Trên cluster kubeadm, `kubectl` kết nối tới `k8s-api`. Tên này có trong danh sách nên `kubectl` chấp nhận certificate. Nếu bạn dùng một tên không có trong danh sách, kết nối sẽ lỗi. Bài tiếp theo, [Sửa certificate của cluster](/learn/kubernetes/security/repair-cluster-certificates), hướng dẫn cách thêm tên.
+
+## Có những certificate nào
+
+Một cluster dựng bằng kubeadm có ba CA. Mỗi CA ký certificate cho một khu vực, và certificate của khu vực này không được tin ở khu vực khác:
+
+- **Cluster CA** lo phần API server, các kubelet và các file kubeconfig.
+- **etcd CA** lo phần etcd và các client của nó.
+- **Front proxy CA** chỉ lo một việc. API server chuyển một số request sang server khác, gọi là extension API server, ví dụ metrics-server. Server đó nhận ra API server nhờ certificate do CA này ký.
+
+<Diagram name="trust-chain" />
+
+Các file nằm trong `/etc/kubernetes/pki` trên từng control plane node. File `.crt` là certificate và có thể công khai. File `.key` đi kèm là private key và phải được giữ bí mật.
+
+| File | Ai trình | Trình cho ai |
+| --- | --- | --- |
+| `apiserver.crt` | `kube-apiserver` | Mọi client gọi vào port 6443 |
+| `apiserver-kubelet-client.crt` | `kube-apiserver` | Các kubelet, khi bạn chạy `kubectl logs` và `kubectl exec` |
+| `apiserver-etcd-client.crt` | `kube-apiserver` | etcd |
+| `front-proxy-client.crt` | `kube-apiserver` | Các extension API server, ví dụ metrics-server |
+| `etcd/server.crt` | etcd | Các client gọi vào port 2379 |
+| `etcd/peer.crt` | etcd | Các etcd member khác, ở port 2380 |
+| `etcd/healthcheck-client.crt` | Health check. `etcdctl` cũng dùng được file này thay cho `etcd/server.crt`. | etcd |
+
+Bạn không cần học thuộc bảng này. `sudo grep crt /etc/kubernetes/manifests/kube-apiserver.yaml` in ra các file certificate mà API server dùng.
+
+Thư mục này còn có `sa.key` và `sa.pub`, cặp key dành cho token của [ServiceAccount](/learn/kubernetes/security/service-accounts). Chúng không phải certificate và không có ngày hết hạn.
+
+### Certificate nằm trong file kubeconfig
+
+Các component còn lại là client của API server, và bạn cũng vậy. Certificate của các client này không phải là một file riêng. Nó là đoạn text base64 nằm trong một file kubeconfig ở `/etc/kubernetes`. API server lấy user từ field CN và lấy group từ field O, như bạn đã thấy trong bài [Authentication](/learn/kubernetes/security/authentication).
+
+| File | User (CN) | Group (O) | Ai dùng |
+| --- | --- | --- | --- |
+| `admin.conf` | `kubernetes-admin` | `kubeadm:cluster-admins` | Bạn, khi chạy `kubectl` |
+| `super-admin.conf` | `kubernetes-super-admin` | `system:masters` | Bạn, trong tình huống khẩn cấp |
+| `controller-manager.conf` | `system:kube-controller-manager` | không có | `kube-controller-manager` |
+| `scheduler.conf` | `system:kube-scheduler` | không có | `kube-scheduler` |
+| `kubelet.conf` | `system:node:<nodeName>` | `system:nodes` | Kubelet |
+
+Có hai file đặc biệt. `super-admin.conf` bỏ qua RBAC và chỉ có trên node mà bạn đã chạy `kubeadm init`. Hãy cất nó ở nơi an toàn. `kubelet.conf` không chứa certificate mà chỉ ghi đường dẫn tới một file certificate. Phần về kubelet bên dưới giải thích lý do.
+
+Lệnh sau lấy certificate ra khỏi một file kubeconfig rồi đọc nó:
 
 ```bash
-# Toàn bộ nội dung certificate, kể cả key usage
-sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text
-
-# Certificate này có phải do CA này ký không?
-sudo openssl verify -CAfile /etc/kubernetes/pki/ca.crt /etc/kubernetes/pki/apiserver.crt
-
-# Client certificate nằm trong một kubeconfig file
 sudo grep client-certificate-data /etc/kubernetes/admin.conf | awk '{print $2}' | base64 -d | openssl x509 -noout -subject -enddate
-
-# Certificate mà API server đang chạy trình ra
-echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
 ```
 
-## Kiểm tra và gia hạn bằng kubeadm
+```text
+subject=O = kubeadm:cluster-admins, CN = kubernetes-admin
+notAfter=Aug 14 09:07:11 2027 GMT
+```
 
-### Xem ngày hết hạn
+## Xem certificate nào sắp hết hạn
 
-Bạn chỉ cần một lệnh để xem mọi certificate do kubeadm quản lý:
+Bạn không phải đọc từng file một. kubeadm in ra mọi ngày hết hạn:
 
 ```bash
 sudo kubeadm certs check-expiration
@@ -126,69 +118,95 @@ etcd-ca                 Aug 11, 2036 09:02 UTC   9y              no
 front-proxy-ca          Aug 11, 2036 09:02 UTC   9y              no
 ```
 
-Lệnh này đọc các file trên đĩa. `kubelet.conf` không có trong danh sách, vì kubelet tự gia hạn certificate của nó (xem bên dưới).
+- `RESIDUAL TIME` là thời gian còn lại.
+- Tên ở cột đầu cũng là tên dùng cho lệnh gia hạn ở bên dưới.
+- Ba certificate của CA có hạn 10 năm.
+- `kubelet.conf` không có trong danh sách, vì kubelet tự gia hạn certificate của mình.
 
-### Tự động gia hạn khi upgrade
+Bảng này đọc các file trên đĩa. Component đang chạy có thể vẫn dùng bản cũ hơn. Muốn biết API server đang chạy trình certificate nào, hãy kết nối tới nó bằng `openssl s_client`. Lệnh này in ra certificate mà server gửi về. `echo |` đóng kết nối ngay, nếu không lệnh sẽ chờ bạn gõ tiếp:
 
-`kubeadm upgrade apply` và `kubeadm upgrade node` gia hạn mọi certificate trên control plane node. Nếu bạn [upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) cluster ít nhất mỗi năm một lần, certificate sẽ không bao giờ tới ngày hết hạn. Flag `--certificate-renewal=false` tắt hành vi này.
+```bash
+echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
+```
 
-### Gia hạn thủ công
+## Gia hạn certificate
+
+Thường thì bạn không phải làm gì: `kubeadm upgrade` gia hạn mọi certificate của control plane node. Cluster được [upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) ít nhất mỗi năm một lần sẽ không bao giờ gặp ngày hết hạn. Nếu ngày đó tới trước lần upgrade kế tiếp thì bạn tự gia hạn:
 
 <Steps>
 
-### Gia hạn certificate
-
-Gia hạn toàn bộ, hoặc chỉ định tên một certificate trong danh sách:
+### Gia hạn các file
 
 ```bash
 sudo kubeadm certs renew all
-sudo kubeadm certs renew apiserver
 ```
 
-Việc gia hạn không xét ngày hết hạn. Lệnh luôn ghi ra certificate mới, do CA trong `/etc/kubernetes/pki` ký, với cùng tên và SAN như certificate cũ.
+Dòng cuối của output cho biết việc cần làm tiếp theo:
 
-### Restart các Pod của control plane
+```text
+Done renewing certificates. You must restart the kube-apiserver, kube-controller-manager, kube-scheduler and etcd, so that they can use the new certificates.
+```
 
-File trên đĩa đã mới, nhưng phần lớn component chỉ đọc certificate lúc start. Vì vậy hãy restart các Pod của control plane sau mỗi lần gia hạn. Chúng là static Pod, và `kubectl delete pod` không restart được chúng. Hãy chuyển manifest ra khỏi thư mục, chờ kubelet dừng các Pod rồi chuyển manifest trở lại:
+Mỗi certificate mới có hạn một năm kể từ bây giờ, kể cả khi bản cũ vẫn còn hạn. Tên và SAN giữ nguyên.
+
+Để gia hạn riêng một certificate, hãy lấy tên của nó trong bảng: `sudo kubeadm certs renew apiserver`.
+
+### Dừng control plane
+
+Phần lớn component chỉ đọc certificate lúc start, nên bây giờ chúng vẫn dùng bản cũ. Các component này là static Pod, và `kubectl delete pod` không restart được static Pod. Thay vào đó, hãy chuyển các manifest ra khỏi thư mục của chúng:
 
 ```bash
 sudo mkdir -p /root/manifests-off
 sudo sh -c 'mv /etc/kubernetes/manifests/*.yaml /root/manifests-off/'
-sleep 20
+while sudo crictl ps | grep kube-apiserver; do sleep 5; done
+sudo crictl ps
+```
+
+Kubelet thấy các manifest không còn nên dừng các Pod. API server cần nhiều thời gian nhất, có khi tới một phút, vì nó xử lý nốt các request đang mở. Vòng lặp chờ tới khi container của nó biến mất. Sau đó danh sách của `crictl ps` không còn `kube-apiserver`, `kube-controller-manager`, `kube-scheduler` và `etcd`.
+
+Vòng lặp chạy quá hai phút nghĩa là kubelet trên node này không hoạt động, vì chỉ kubelet mới dừng được static Pod. Hãy nhấn Ctrl+C, chuyển các manifest về lại chỗ cũ, sửa kubelet theo bài [Sửa certificate của cluster](/learn/kubernetes/security/repair-cluster-certificates), rồi làm lại bước này.
+
+### Start lại control plane
+
+```bash
 sudo sh -c 'mv /root/manifests-off/*.yaml /etc/kubernetes/manifests/'
 ```
 
-Kubelet kiểm tra thư mục này 20 giây một lần (`fileCheckFrequency`). Có một ngoại lệ: API server theo dõi serving certificate của chính nó và tự nạp file mới sau vài giây. Các certificate khác vẫn cần bước restart.
-
 ### Cập nhật kubeconfig của bạn
 
-`admin.conf` giờ chứa client certificate mới. Nếu bạn dùng một bản copy trong thư mục home, hãy copy lại:
+`admin.conf` đã có client certificate mới. `kubectl` của bạn dùng một bản copy của file này, nên hãy copy lại:
 
 ```bash
 sudo cp /etc/kubernetes/admin.conf $HOME/.kube/config
 sudo chown $(id -u):$(id -g) $HOME/.kube/config
 ```
 
-### Kiểm tra lại
+Với cluster kind, hãy chạy `kind export kubeconfig` trên máy của bạn thay cho hai lệnh này.
 
-API server cần vài giây để start. Nếu `kubectl` báo `connection refused`, hãy chờ rồi chạy lại:
+### Kiểm tra cluster đang chạy
+
+API server cần tới một phút để start. Nếu `kubectl` báo lỗi, ví dụ `connection refused`, hãy chờ rồi chạy lại các lệnh:
 
 ```bash
-sudo kubeadm certs check-expiration
 kubectl get nodes
+echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
 ```
+
+Mọi node đều `Ready`, và ngày hết hạn của API server đang chạy là một năm kể từ bây giờ.
 
 </Steps>
 
-Với cluster có nhiều control plane node, hãy lặp lại các bước này lần lượt trên từng node, không làm đồng thời. Bước restart cũng dừng etcd member trên node đó, trong khi etcd cần đa số member hoạt động.
+Nếu cluster có nhiều control plane node, hãy làm hết các bước trên một node rồi mới sang node tiếp theo. Khi bạn restart, etcd member trên node đó cũng dừng, mà etcd cần đa số member hoạt động.
+
+Quy tắc restart có vài ngoại lệ. API server tự nạp `apiserver.crt` mới trong khoảng một phút, còn etcd nạp lại certificate ở mỗi kết nối mới. Không phải component và certificate nào cũng được như vậy, nên tài liệu của kubeadm yêu cầu restart các Pod của control plane. Hãy restart sau mỗi lần gia hạn, khi đó bạn không cần nhớ file nào là ngoại lệ.
 
 <Callout type="warning" title="Certificate của CA không được gia hạn">
-`kubeadm certs renew` gia hạn các certificate do CA ký, không gia hạn ba certificate của CA. Hãy giữ một bản backup của `/etc/kubernetes/pki` và bảo vệ nó như bảo vệ mật khẩu: ai có `ca.key` cũng tạo được certificate quản trị viên. Nếu mất `ca.key`, bạn không ký được certificate mới nào cho cluster nữa.
+`kubeadm certs renew` dùng các CA để ký certificate mới. Nó không gia hạn chính các CA. Hãy backup `/etc/kubernetes/pki` và bảo vệ bản backup như bảo vệ mật khẩu: ai có `ca.key` cũng tạo được certificate của quản trị viên. Nếu mất `ca.key`, không ai ký được certificate mới cho cluster nữa.
 </Callout>
 
-## Certificate của kubelet
+## Kubelet tự gia hạn certificate của mình
 
-Mỗi kubelet có hai certificate trong `/var/lib/kubelet/pki`:
+Kubelet trên mỗi node cũng là client của API server. Certificate của nó nằm ngay trên node, trong `/var/lib/kubelet/pki`:
 
 ```bash
 sudo ls /var/lib/kubelet/pki
@@ -198,236 +216,120 @@ sudo ls /var/lib/kubelet/pki
 kubelet-client-2026-08-14-09-07-40.pem  kubelet-client-current.pem  kubelet.crt  kubelet.key
 ```
 
-**Client certificate.** Kubelet dùng nó để nói chuyện với API server. `kubelet-client-current.pem` là symbolic link trỏ tới file mới nhất, và `/etc/kubernetes/kubelet.conf` trỏ tới link này. kubeadm đặt `rotateCertificates: true` trong `/var/lib/kubelet/config.yaml`. Khi certificate chỉ còn từ 30% đến 10% thời hạn, kubelet tạo key mới và một CertificateSigningRequest. `kube-controller-manager` duyệt và ký yêu cầu đó, rồi kubelet chuyển sang file mới. Bạn không cần làm gì.
+`kubelet-client-current.pem` là link tới client certificate mới nhất, và `/etc/kubernetes/kubelet.conf` trỏ tới link này. Khi thời hạn chỉ còn 10% đến 30%, kubelet xin API server một certificate mới, lưu nó vào đây rồi đổi link. Bạn không phải làm gì.
 
-**Serving certificate.** Kubelet phục vụ API của chính nó trên port 10250 bằng `kubelet.crt`. Mặc định kubelet tự ký certificate này, nên client không xác minh được nó bằng cluster CA. Đó là lý do metrics-server trên cluster lab cần `--kubelet-insecure-tls` (xem bài [Monitoring với metrics-server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server)).
+Cách này chỉ hoạt động khi node đang chạy. Một node bị tắt quá lâu sẽ trở lại với certificate đã hết hạn và không xin được bản mới. Bài [Sửa certificate của cluster](/learn/kubernetes/security/repair-cluster-certificates) hướng dẫn cách cứu node đó.
 
-Để có serving certificate do cluster CA ký, hãy đặt `serverTLSBootstrap: true` trong cấu hình kubelet. Khi đó kubelet tạo một CSR với signer `kubernetes.io/kubelet-serving`. Loại CSR này không được duyệt tự động. Bạn phải tự duyệt:
+<More title="Serving certificate của kubelet">
 
-```bash
+`kubelet.crt` là certificate thứ hai. Kubelet trình nó cho các client gọi vào port 10250, ví dụ API server và metrics-server. Mặc định kubelet tự ký certificate này, nên client không kiểm tra được nó bằng cluster CA. Đó là lý do metrics-server trên cluster lab cần `--kubelet-insecure-tls`, xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server).
+
+Để cluster CA ký certificate này, hãy thêm dòng `serverTLSBootstrap: true` vào `/var/lib/kubelet/config.yaml` rồi restart kubelet. Khi đó kubelet tạo một CertificateSigningRequest với signer `kubernetes.io/kubelet-serving`. Không có gì tự động duyệt loại request này, nên bạn phải tự duyệt:
+
+```text
 kubectl get csr
 kubectl certificate approve <csr-name>
 ```
 
-## Khi certificate đã hết hạn
+</More>
 
-Một cluster không được upgrade suốt một năm, hoặc một node bị tắt trong thời gian dài, sẽ có các dấu hiệu sau:
+## Certificate hết hạn trông như thế nào
 
-| Dấu hiệu | Nguyên nhân |
+| Bạn thấy gì | Cái gì đã hết hạn |
 | --- | --- |
-| `kubectl` in ra `Unable to connect to the server` kèm `x509: certificate has expired or is not yet valid` | Serving certificate của API server đã hết hạn. |
-| `kubectl` in ra `error: You must be logged in to the server`, theo sau là `(Unauthorized)` hoặc `(the server has asked for the client to provide credentials)` | Client certificate trong kubeconfig của bạn đã hết hạn. |
-| Container `kube-apiserver` restart liên tục, log của nó có lỗi x509 liên quan tới port 2379 | Certificate của etcd hoặc `apiserver-etcd-client.crt` đã hết hạn. |
-| Một node ở trạng thái `NotReady`. Sau khi restart kubelet của nó, `journalctl -u kubelet` hiện `part of the existing bootstrap client certificate in /etc/kubernetes/kubelet.conf is expired` | Client certificate của kubelet đã hết hạn vì việc rotate không diễn ra. |
+| `kubectl` in ra `x509: certificate has expired or is not yet valid`. | Certificate của API server |
+| `kubectl` in ra `You must be logged in to the server`. | Client certificate trong kubeconfig của bạn |
+| Container `kube-apiserver` restart liên tục. Log của nó có lỗi x509 với port 2379. | Một certificate của etcd, hoặc `apiserver-etcd-client.crt` |
+| Một node ở trạng thái `NotReady`. Log của kubelet trên node đó ghi `client certificate in /etc/kubernetes/kubelet.conf is expired`. | Client certificate của kubelet đó |
 
-Cùng thông báo lỗi đó cũng xuất hiện khi đồng hồ của máy bị sai, nên hãy kiểm tra `date` trước tiên.
+Trước tiên hãy kiểm tra đồng hồ bằng `date`. Đồng hồ sai cũng gây ra các lỗi này.
 
-Cách sửa trên control plane node là quy trình gia hạn thủ công ở trên: `kubeadm certs check-expiration`, `kubeadm certs renew all`, restart các static Pod, copy lại `admin.conf`. Các lệnh kubeadm này làm việc với file trên máy, nên vẫn chạy được khi API server đã dừng. Trong lúc `kubectl` không hoạt động, hãy đọc log container bằng `crictl`, như trong bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components).
-
-### Cấp client certificate mới cho kubelet
-
-`kubeadm certs renew` không tác động tới certificate của kubelet, còn kubelet có certificate đã hết hạn thì không tự xin certificate mới được. Vì vậy sau khi gia hạn, một node vẫn có thể ở trạng thái `NotReady`, kể cả chính `cp1`. Với worker, bạn cũng có thể [reset node rồi join lại](/learn/kubernetes/troubleshooting/troubleshoot-nodes). Để sửa node mà không reset, hãy tạo certificate trên control plane node. Ví dụ này sửa `worker1`. Hãy lặp lại cho từng node cần sửa.
-
-<Steps>
-
-### Tạo kubelet.conf trên cp1
-
-`cp1` giữ key của cluster CA, nên nó ký được certificate cho `worker1`:
-
-```bash
-kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
-sudo kubeadm kubeconfig user --config kubeadm.yaml --org system:nodes --client-name system:node:worker1 > kubelet.conf
-scp kubelet.conf worker1:
-rm kubelet.conf
-```
-
-`--client-name` thành CN và `--org` thành O của certificate, như trong bảng ở đầu bài. `--config` giúp kubeadm ghi đúng địa chỉ API server của bạn vào file. File này chứa private key, vì vậy hãy xóa các bản copy.
-
-### Thay các file cũ trên worker1
-
-Chuyển các file cũ đi rồi start kubelet với file mới:
-
-```bash
-sudo systemctl stop kubelet
-sudo mkdir -p /root/kubelet-old
-sudo sh -c 'mv /etc/kubernetes/kubelet.conf /var/lib/kubelet/pki/kubelet-client* /root/kubelet-old/'
-sudo install -m 600 kubelet.conf /etc/kubernetes/kubelet.conf
-rm kubelet.conf
-sudo systemctl start kubelet
-sleep 10
-sudo ls /var/lib/kubelet/pki
-```
-
-Sau vài giây, `kubelet-client-current.pem` xuất hiện trở lại: kubelet đã dùng certificate từ `cp1` để xin certificate của riêng nó.
-
-### Dùng certificate do kubelet gia hạn
-
-`kubelet.conf` vẫn chứa certificate từ `cp1`, và không ai gia hạn certificate đó. Hãy thay cả hai dòng `-data` bằng đường dẫn tới file mà kubelet tự gia hạn, rồi restart kubelet:
-
-```bash
-sudo sed -i -E 's#client-(certificate|key)-data: .*#client-\1: /var/lib/kubelet/pki/kubelet-client-current.pem#' /etc/kubernetes/kubelet.conf
-sudo systemctl restart kubelet
-sudo openssl x509 -in /var/lib/kubelet/pki/kubelet-client-current.pem -noout -subject -enddate
-```
-
-### Kiểm tra node
-
-```bash
-kubectl get nodes
-```
-
-`worker1` đã `Ready` trở lại.
-
-</Steps>
-
-Các bước chính thức nằm ở trang [Troubleshooting kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/#kubelet-client-cert).
-
-## Thêm tên vào certificate của API server
-
-Khi bạn truy cập API server qua một DNS name mới hoặc địa chỉ của load balancer, `kubectl` có thể báo lỗi như sau:
-
-```text
-Unable to connect to the server: tls: failed to verify certificate: x509: certificate is valid for cp1, k8s-api, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, not k8s-api.example.com
-```
-
-Lý do là tên này chưa có trong danh sách SAN. `kubeadm certs renew` không giúp được, vì nó copy lại danh sách cũ. Bạn cần một certificate mới. Hãy làm các bước sau trên `cp1`. Nếu cluster có nhiều control plane node, hãy làm bước tạo certificate và bước restart trên từng node.
-
-<Steps>
-
-### Thêm tên vào cấu hình kubeadm
-
-Ghi cấu hình hiện tại của cluster ra file:
-
-```bash
-kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
-```
-
-Thay dòng `apiServer: {}` trong `kubeadm.yaml` bằng đoạn sau:
-
-```yaml
-apiServer:
-  certSANs:
-    - k8s-api.example.com
-```
-
-Bạn không cần liệt kê các tên mặc định, kubeadm tự thêm chúng. kubeadm cũng thêm IP address của network interface có default route. Nếu `--advertise-address` trong `/etc/kubernetes/manifests/kube-apiserver.yaml` là một địa chỉ khác, hãy thêm đoạn này vào cuối file với địa chỉ của bạn:
-
-```yaml
----
-apiVersion: kubeadm.k8s.io/v1beta4
-kind: InitConfiguration
-localAPIEndpoint:
-  advertiseAddress: 10.0.0.11
-```
-
-### Tạo certificate mới
-
-kubeadm không ghi đè certificate đã có. Trước tiên hãy chuyển các file cũ đi:
-
-```bash
-sudo mkdir -p /root/pki-old
-sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old/
-sudo kubeadm init phase certs apiserver --config kubeadm.yaml
-sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName
-```
-
-```text
-X509v3 Subject Alternative Name:
-    DNS:cp1, DNS:k8s-api, DNS:k8s-api.example.com, DNS:kubernetes, DNS:kubernetes.default, DNS:kubernetes.default.svc, DNS:kubernetes.default.svc.cluster.local, IP Address:10.96.0.1, IP Address:10.0.0.11
-```
-
-### Restart API server
-
-API server cũng tự nạp file mới sau vài giây. Nhưng khi restart, bạn biết chắc rằng nó dùng file này:
-
-```bash
-sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
-sleep 20
-sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
-```
-
-Chờ tới khi `kubectl get nodes` chạy được. Sau đó kiểm tra các tên mà API server đang chạy trình ra:
-
-```bash
-echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -ext subjectAltName
-```
-
-### Lưu cấu hình vào cluster
-
-```bash
-sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
-```
-
-Lệnh này ghi `kubeadm.yaml` trở lại ConfigMap `kubeadm-config`. Nếu bỏ qua bước này, control plane node tiếp theo khi join sẽ nhận certificate không có tên mới.
-
-</Steps>
-
-Bạn có thể đọc thêm ở trang [Reconfiguring a kubeadm cluster](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/).
+Ba vấn đề đầu có cùng một cách sửa: gia hạn như ở trên. Các lệnh kubeadm làm việc với file trên node nên vẫn chạy được khi API server đã dừng. Trong lúc `kubectl` không hoạt động, hãy đọc log bằng `crictl`, như trong bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components). Vấn đề cuối cần các bước của bài tiếp theo.
 
 <Callout type="exam">
-Với câu hỏi "certificate X khi nào hết hạn", `kubeadm certs check-expiration` là cách trả lời nhanh nhất trên control plane node. Nếu task yêu cầu dùng `openssl`, hãy chạy `openssl x509 -in <file> -noout -enddate`, hoặc `-text` khi cần issuer, subject hay SAN. Sau khi gia hạn, bạn phải restart component, nếu không thì task chưa hoàn thành. Việc gia hạn không bao giờ thêm tên: muốn có tên mới, bạn cần `kubeadm init phase certs apiserver`. Trang "Certificate Management with kubeadm" nằm trong tài liệu được phép dùng.
+Với câu hỏi "certificate này khi nào hết hạn", `kubeadm certs check-expiration` cho câu trả lời nhanh nhất. Nếu task yêu cầu dùng `openssl`, hãy chạy `openssl x509 -in <file> -noout -enddate`. Đọc lại đề trước khi gia hạn: `renew all` là sai khi đề chỉ cho phép đổi một certificate. Gia hạn xong phải restart component, nếu không thì task chưa hoàn thành. Trang "Certificate Management with kubeadm" nằm trong tài liệu được phép dùng.
 </Callout>
 
 ## Thực hành
 
-<Lab title="Tìm ngày hết hạn của certificate API server và gia hạn nó">
+<Lab title="Gia hạn một certificate trước, rồi tới các certificate còn lại">
 
-Làm việc trên control plane node `cp1` của một cluster dựng bằng kubeadm.
+Làm việc trên control plane node `cp1` của cluster kubeadm.
 
-1. Dùng `openssl` tìm ngày hết hạn của serving certificate của API server. Ghi dòng kết quả vào `/root/apiserver-expiry.txt`.
-2. Xác nhận ngày đó bằng một lệnh kubeadm.
-3. Chỉ gia hạn certificate này.
-4. Đảm bảo API server đang chạy dùng certificate mới, và chứng minh điều đó.
+1. Dùng `openssl` đọc ngày hết hạn của certificate của API server. Ghi dòng đó vào `/root/apiserver-expiry.txt`.
+2. Chỉ gia hạn certificate này, và chỉ restart API server. Chứng minh rằng API server đang chạy dùng certificate mới, còn certificate `etcd-server` không đổi.
+3. Bây giờ gia hạn mọi certificate. Cuối cùng, etcd đang chạy và `kubectl` của bạn cũng phải dùng certificate mới. Chứng minh cả hai. etcd trả lời ở port 2379.
+4. Ghi bảng ngày hết hạn của mọi certificate vào `/root/expiration.txt`.
 
 <Solution>
 
-**Phần 1.** Serving certificate là `/etc/kubernetes/pki/apiserver.crt`. Bạn có thể xác nhận đường dẫn bằng `grep tls-cert-file /etc/kubernetes/manifests/kube-apiserver.yaml`.
+**Phần 1.** Lưu ngày hết hạn trước khi thay đổi gì:
 
 ```bash
 sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate | sudo tee /root/apiserver-expiry.txt
 ```
 
-```text
-notAfter=Aug 14 09:07:11 2027 GMT
-```
-
-**Phần 2.** Dòng `apiserver` cho thấy đúng ngày đó:
-
-```bash
-sudo kubeadm certs check-expiration | grep -E 'CERTIFICATE|apiserver '
-```
-
-**Phần 3.** Gia hạn một certificate theo tên của nó trong danh sách trên:
+**Phần 2.** Gia hạn một certificate theo tên của nó, rồi chỉ restart API server:
 
 ```bash
 sudo kubeadm certs renew apiserver
-```
-
-File trên đĩa giờ đã mới. So sánh ngày của nó với certificate mà API server đang chạy trình ra:
-
-```bash
-sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate
-echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
-```
-
-Hai ngày trùng nhau sau vài giây, vì API server theo dõi file này và tự nạp nó. Bạn vẫn nên restart: tài liệu kubeadm yêu cầu như vậy, vì cơ chế tự nạp không áp dụng cho mọi certificate.
-
-**Phần 4.** Restart static Pod. Chuyển manifest ra khỏi thư mục, chờ rồi chuyển lại:
-
-```bash
 sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/
-sleep 20
+while sudo crictl ps | grep kube-apiserver; do sleep 5; done
+```
+
+Khi vòng lặp kết thúc, API server đã dừng. Hãy start nó lại:
+
+```bash
 sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
 ```
 
-Chờ tới khi API server phản hồi, rồi so sánh lại:
+Chờ tới khi `kubectl` chạy được, rồi so sánh file với server đang chạy:
 
 ```bash
 kubectl get nodes
+sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate
 echo | openssl s_client -connect 127.0.0.1:6443 2>/dev/null | openssl x509 -noout -enddate
+sudo kubeadm certs check-expiration | grep -E 'EXPIRES|apiserver |etcd-server'
 ```
 
-Ngày hết hạn là một năm sau thời điểm gia hạn. `kubectl` vẫn chạy mà không cần kubeconfig mới, vì bạn chỉ gia hạn server certificate. Client certificate trong `admin.conf` không thay đổi.
+Hai ngày giống nhau, và đều là một năm kể từ bây giờ. Trong bảng, `apiserver` có ngày hết hạn muộn hơn `etcd-server`. Nếu bạn mới dựng cluster hôm nay thì chỉ có giờ là khác.
+
+**Phần 3.** Gia hạn mọi certificate và restart cả control plane:
+
+```bash
+sudo kubeadm certs renew all
+sudo mkdir -p /root/manifests-off
+sudo sh -c 'mv /etc/kubernetes/manifests/*.yaml /root/manifests-off/'
+while sudo crictl ps | grep kube-apiserver; do sleep 5; done
+sudo crictl ps
+```
+
+Khi bốn component không còn trong danh sách, hãy start chúng và copy kubeconfig mới:
+
+```bash
+sudo sh -c 'mv /root/manifests-off/*.yaml /etc/kubernetes/manifests/'
+sudo cp /etc/kubernetes/admin.conf $HOME/.kube/config
+sudo chown $(id -u):$(id -g) $HOME/.kube/config
+```
+
+Lệnh `openssl s_client` hỏi etcd đang chạy. Lệnh cuối đọc client certificate mà `kubectl` của bạn dùng:
+
+```bash
+kubectl get nodes
+echo | openssl s_client -connect 127.0.0.1:2379 2>/dev/null | openssl x509 -noout -enddate
+kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d | openssl x509 -noout -enddate
+```
+
+Cả hai ngày đều là một năm sau lần gia hạn trong phần này.
+
+**Phần 4.** Lưu bảng, xem hai file rồi xóa chúng:
+
+```bash
+sudo kubeadm certs check-expiration | sudo tee /root/expiration.txt
+sudo cat /root/apiserver-expiry.txt
+sudo rm /root/apiserver-expiry.txt /root/expiration.txt
+sudo rmdir /root/manifests-off
+```
 
 </Solution>
 
@@ -436,7 +338,7 @@ Ngày hết hạn là một năm sau thời điểm gia hạn. `kubectl` vẫn c
 ## Tóm tắt
 
 - Cluster dựng bằng kubeadm có ba CA trong `/etc/kubernetes/pki`: cluster CA, etcd CA và front proxy CA. Certificate của CA có hạn 10 năm, mọi certificate khác có hạn 1 năm.
-- `openssl x509 -in <file> -noout -subject -issuer -dates` cho biết certificate thuộc về ai, do ai ký và khi nào hết hạn.
-- `kubeadm certs check-expiration` liệt kê mọi ngày hết hạn. `kubeadm certs renew all` gia hạn certificate, còn `kubeadm upgrade` tự làm việc này.
-- Sau khi gia hạn thủ công, hãy restart các static Pod và copy lại `admin.conf`.
-- Kubelet tự rotate client certificate. Muốn có serving certificate do cluster CA ký, bạn cần `serverTLSBootstrap: true` và tự chạy `kubectl certificate approve`.
+- `kubeadm certs check-expiration` liệt kê các ngày hết hạn. `openssl x509 -in <file> -noout -subject -issuer -enddate` đọc một file.
+- `kubeadm certs renew all` ghi ra các file mới. Sau đó hãy restart các static Pod của control plane và copy lại `admin.conf`. `kubeadm upgrade` tự gia hạn certificate.
+- `openssl s_client -connect <host>:<port>` cho biết server đang chạy dùng certificate nào.
+- Kubelet tự gia hạn client certificate của nó, miễn là node đang chạy.
