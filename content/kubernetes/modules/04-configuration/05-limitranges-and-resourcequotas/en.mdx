@@ -1,29 +1,60 @@
 ---
 title: LimitRanges and ResourceQuotas
-description: Give a namespace default requests and limits with a LimitRange, and cap its total usage and object counts with a ResourceQuota.
+description: Cap the total resources and the number of objects of a namespace with a ResourceQuota, and give containers default requests and limits with a LimitRange.
 ---
 
-When several teams share a cluster, one namespace can take all the CPU, memory, or storage. Two namespaced objects prevent this. A **LimitRange** sets rules for each single object. A **ResourceQuota** sets a ceiling for the whole namespace. This lesson builds on [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+Two teams share a cluster, and each team has a namespace. One day team A scales its application to 50 replicas, and the Pods of team B have no room to run. Kubernetes has two objects to prevent this:
 
-## Two objects, two jobs
+- A **ResourceQuota** sets a ceiling for the whole namespace.
+- A **LimitRange** sets rules for each container, and fills in the requests and limits that you forgot.
 
-| | LimitRange | ResourceQuota |
-| --- | --- | --- |
-| Applies to | Each container, Pod, or PersistentVolumeClaim | The sum of all objects in the namespace |
-| Can change the object | Yes, it adds default requests and limits | No, it only accepts or rejects |
-| Typical rule | "A container gets 100m CPU by default and may use 1 CPU at most" | "This namespace may request 4 CPU in total and hold 20 Pods" |
+This lesson starts with a quota, meets an error that the quota causes, and then uses a LimitRange to fix it. If the two numbers request and limit are not familiar, read [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits) again.
 
-Both are enforced by admission plugins in `kube-apiserver`: `LimitRanger` and `ResourceQuota`. They are enabled by default. They check a request at the moment an object is created or updated. They never touch Pods that already run.
+## ResourceQuota: a ceiling for the whole namespace
 
-## Order of the admission checks
+Create the namespace `team-a` and a quota for it. Each key in `--hard` is one ceiling:
 
-<Diagram name="pod-admission" />
+```bash
+kubectl create namespace team-a
+kubectl create quota team-quota -n team-a --hard=requests.cpu=2,requests.memory=2Gi,limits.cpu=4,limits.memory=4Gi,pods=10
+kubectl describe quota team-quota -n team-a
+```
 
-The order explains how the two objects work together. `LimitRanger` fills in the defaults first. `ResourceQuota` runs last and counts the values that are in the Pod at that point. The general admission flow is in [Admission control](/learn/kubernetes/security/admission-control).
+```text
+Name:            team-quota
+Namespace:       team-a
+Resource         Used  Hard
+--------         ----  ----
+limits.cpu       0     4
+limits.memory    0     4Gi
+pods             0     10
+requests.cpu     0     2
+requests.memory  0     2Gi
+```
 
-## LimitRange
+`Hard` is the ceiling. `Used` is the sum over all Pods in the namespace that have not ended. If a new Pod would push `Used` above `Hard`, the API server rejects this Pod with the error `403 Forbidden`.
 
-```yaml title="limitrange.yaml"
+A quota is a fixed number. It does not grow when you add nodes, and it does not reserve room on any node.
+
+### A quota forces every Pod to set its resources
+
+Try to create a Pod without requests and limits:
+
+```bash
+kubectl run web -n team-a --image=nginx:1.28
+```
+
+```text
+Error from server (Forbidden): pods "web" is forbidden: failed quota: team-quota: must specify limits.cpu for: web; limits.memory for: web; requests.cpu for: web; requests.memory for: web
+```
+
+The quota must add up the requests and limits of this Pod, but the Pod has no numbers to add. So when a quota has the key `requests.cpu`, every container must have a CPU request. The same is true for `requests.memory`, `limits.cpu`, and `limits.memory`.
+
+You can add `resources` to every manifest, but some day somebody forgets it. A LimitRange fills in the missing part.
+
+## LimitRange: default values for containers
+
+```yaml title="limitrange.yaml" {8-13}
 apiVersion: v1
 kind: LimitRange
 metadata:
@@ -32,173 +63,212 @@ metadata:
 spec:
   limits:
   - type: Container
-    default:
-      cpu: 500m
-      memory: 256Mi
     defaultRequest:
       cpu: 100m
       memory: 128Mi
+    default:
+      cpu: 500m
+      memory: 256Mi
+```
+
+- `defaultRequest` is the request for a container that sets no request.
+- `default` is the limit for a container that sets no limit.
+
+There is no `kubectl create limitrange` command, so you always write a manifest. Apply the file, and run the command again that was rejected before:
+
+```bash
+kubectl apply -f limitrange.yaml
+kubectl run web -n team-a --image=nginx:1.28
+kubectl get pod web -n team-a -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+```
+
+```text
+pod/web created
+{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}
+```
+
+This time the Pod is created, although the command has no numbers. The LimitRange wrote the default values into the Pod before the quota added up the total:
+
+<Diagram name="pod-admission" />
+
+Read the diagram from top to bottom. `LimitRanger` and `ResourceQuota` are two admission plugins in `kube-apiserver`, which means two checks before an object is saved. `LimitRanger` fills in values and checks the rules, and `ResourceQuota` runs last. The lesson [Admission Control](/learn/kubernetes/security/admission-control) shows the whole path.
+
+The two plugins work only when an object is created or changed. Pods that already run keep their values.
+
+### When a container sets only a part
+
+| The container sets | The container gets |
+| --- | --- |
+| Nothing | The request from `defaultRequest`, the limit from `default` |
+| Only a limit | A request that equals this limit. `defaultRequest` is not used |
+| Only a request | The limit from `default`. If the request is larger than `default`, the Pod is rejected |
+
+### Smallest and largest values
+
+A LimitRange can also stop containers that ask for too little or too much. Add `min` and `max` to the file:
+
+```yaml title="limitrange.yaml" {15-20}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: container-limits
+  namespace: team-a
+spec:
+  limits:
+  - type: Container
+    defaultRequest:
+      cpu: 100m
+      memory: 128Mi
+    default:
+      cpu: 500m
+      memory: 256Mi
     min:
       cpu: 50m
       memory: 64Mi
     max:
       cpu: "1"
       memory: 1Gi
-    maxLimitRequestRatio:
-      cpu: "5"
-  - type: PersistentVolumeClaim
-    min:
-      storage: 1Gi
-    max:
-      storage: 10Gi
 ```
 
-| Field | Effect |
-| --- | --- |
-| `default` | Limit for a container that sets no limit |
-| `defaultRequest` | Request for a container that sets no request |
-| `min` | Smallest value allowed |
-| `max` | Largest value allowed |
-| `maxLimitRequestRatio` | The limit divided by the request cannot be larger than this value. Both must be set |
-
-The `type` of an item says what it applies to:
-
-- `Container`: each container. All five fields are allowed.
-- `Pod`: the sum over all containers of a Pod. Only `min`, `max`, and `maxLimitRequestRatio` are allowed.
-- `PersistentVolumeClaim`: the `storage` request of each claim, with `min` and `max`.
-
-Apply and inspect it. There is no `kubectl create limitrange` command, so you always write a manifest.
-
 ```bash
-kubectl create namespace team-a
 kubectl apply -f limitrange.yaml
 kubectl describe limitrange container-limits -n team-a
 ```
 
 ```text
-Name:                  container-limits
-Namespace:             team-a
-Type                   Resource  Min   Max   Default Request  Default Limit  Max Limit/Request Ratio
-----                   --------  ---   ---   ---------------  -------------  -----------------------
-Container              cpu       50m   1     100m             500m           5
-Container              memory    64Mi  1Gi   128Mi            256Mi          -
-PersistentVolumeClaim  storage   1Gi   10Gi  -                -              -
+Name:       container-limits
+Namespace:  team-a
+Type        Resource  Min   Max  Default Request  Default Limit  Max Limit/Request Ratio
+----        --------  ---   ---  ---------------  -------------  -----------------------
+Container   cpu       50m   1    100m             500m           -
+Container   memory    64Mi  1Gi  128Mi            256Mi          -
 ```
 
-A request that breaks a rule fails with `403 Forbidden` and a message such as `maximum cpu usage per Container is 1, but limit is 2`.
+A container with a CPU limit of 2 is now rejected with the message `maximum cpu usage per Container is 1, but limit is 2`.
 
-### Details that cause problems
+- The last column belongs to the field `maxLimitRequestRatio`. If you set this field, the limit divided by the request cannot be larger than it.
+- Do not set `max` and leave `default` empty. The `max` value then becomes the default limit and the default request.
+- Keep the default values of a namespace in one LimitRange. With several of them, you cannot predict which value is used.
 
-- **Only new objects.** A LimitRange is checked when a Pod is created and when its resources are changed with an in-place resize. Pods that existed before the LimitRange keep their values.
-- **A limit without a request.** The request becomes equal to the limit of the container. `defaultRequest` is not used.
-- **A request without a limit.** The container gets the `default` limit. If the request is larger than that default, the Pod is rejected, because a request cannot be larger than its limit.
-- **`max` without `default`.** The `max` value becomes the default limit, and the default request follows it. Set `default` and `defaultRequest` yourself.
-- **More than one LimitRange.** With several LimitRanges in a namespace, you cannot predict which default is applied. Keep the defaults in one object.
+Besides `Container`, the field `type` accepts two other values. `Pod` looks at the sum over all containers of a Pod, and accepts only `min`, `max`, and `maxLimitRequestRatio`. `PersistentVolumeClaim` looks at the `storage` size of each claim, with `min` and `max`.
 
-## ResourceQuota
+## When a quota stops a Deployment
 
-```yaml title="quota.yaml"
-apiVersion: v1
-kind: ResourceQuota
-metadata:
-  name: team-quota
-  namespace: team-a
-spec:
-  hard:
-    requests.cpu: "2"
-    requests.memory: 2Gi
-    limits.cpu: "4"
-    limits.memory: 4Gi
-    requests.storage: 20Gi
-    persistentvolumeclaims: "5"
-    pods: "10"
-    count/deployments.apps: "5"
-    services.nodeports: "0"
-```
-
-The keys of `spec.hard` belong to three groups:
-
-| Group | Keys | Counts |
-| --- | --- | --- |
-| Compute | `requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory` | The sum over all Pods that have not ended. Pods with the phase `Succeeded` or `Failed` do not count. `cpu` and `memory` mean the same as `requests.cpu` and `requests.memory` |
-| Storage | `requests.storage`, `persistentvolumeclaims`, `<class>.storageclass.storage.k8s.io/requests.storage` | The sum of the storage requests of all claims, the number of claims, and the same for one StorageClass (one type of storage) |
-| Object count | `count/<resource>.<group>`, for example `count/deployments.apps`, `count/jobs.batch`, `count/secrets` | The number of objects of that kind. Short forms exist for some kinds: `pods`, `services`, `configmaps`, `secrets`, `services.nodeports`, `services.loadbalancers` |
-
-`kubectl create quota` creates a ResourceQuota without a manifest. The third command below creates a quota with the same name as `quota.yaml` above. If you applied that file, run `kubectl delete quota team-quota -n team-a` first. The first two commands create a Deployment, so that there is something to count. Its Pods get the defaults of the LimitRange:
+The error in the first part appears on your terminal, because you create the Pod yourself. A Deployment is different. Delete the Pod `web`, create a Deployment, and scale it above the quota:
 
 ```bash
+kubectl delete pod web -n team-a
 kubectl create deployment web -n team-a --image=nginx:1.28 --replicas=2
 kubectl rollout status deployment web -n team-a
-kubectl create quota team-quota -n team-a --hard=requests.cpu=2,requests.memory=2Gi,limits.cpu=4,limits.memory=4Gi,pods=10
+kubectl scale deployment web -n team-a --replicas=12
+```
+
+`kubectl scale` reports success. Wait some seconds and look at the Deployment:
+
+```bash
+kubectl get deployment web -n team-a
 kubectl describe quota team-quota -n team-a
 ```
 
 ```text
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    8/12    8            8           9s
 Name:            team-quota
 Namespace:       team-a
-Resource         Used   Hard
---------         ----   ----
-limits.cpu       1      4
-limits.memory    512Mi  4Gi
-pods             2      10
-requests.cpu     200m   2
-requests.memory  256Mi  2Gi
+Resource         Used  Hard
+--------         ----  ----
+limits.cpu       4     4
+limits.memory    2Gi   4Gi
+pods             8     10
+requests.cpu     800m  2
+requests.memory  1Gi   2Gi
 ```
 
-A request that would bring `Used` above `Hard` is rejected with `403 Forbidden`. The message names the quota and the key: `exceeded quota: team-quota, requested: pods=1, used: pods=10, limited: pods=10`. A quota is a fixed number. It does not grow when you add nodes, and it does not reserve capacity on any node.
+There are only 8 Pods, and no Pod shows an error. Eight Pods with a CPU limit of 500m use all 4 CPUs of `limits.cpu`. The other four Pods were never created, so there is no Pod that could show you the error. The ReplicaSet creates the Pods, so the reason is in the events of the ReplicaSet:
 
-### A compute quota needs requests and limits
-
-When a quota has `requests.cpu`, every container of a new Pod must have a CPU request. The same is true for `requests.memory`, `limits.cpu`, and `limits.memory`. Without the value, the API server rejects the Pod:
+```bash
+kubectl describe replicaset -n team-a -l app=web --show-events=true
+```
 
 ```text
-Error from server (Forbidden): pods "web" is forbidden: failed quota: team-quota: must specify limits.cpu for: web; limits.memory for: web; requests.cpu for: web; requests.memory for: web
+Warning  FailedCreate  6s  replicaset-controller  Error creating: pods "web-6f9bcdc979-wd2pf" is forbidden: exceeded quota: team-quota, requested: limits.cpu=500m, used: limits.cpu=4, limited: limits.cpu=4
 ```
 
-This is why a compute quota and a LimitRange with defaults belong together. `LimitRanger` adds the missing values before `ResourceQuota` counts them.
+The message names the quota, the key, and three numbers: what the Pod asks for, what is used, and the ceiling. When a LimitRange stops the Pods of a Deployment, you find the reason in the same place.
 
-### Scopes
+A rolling update also needs free room in the quota, because the Deployment creates new Pods before it stops old ones.
 
-The CKA curriculum does not name this part. If you take only the CKA, you can read it later.
+## What a quota can count
 
-A quota with `scopes` counts only the Pods that match. `BestEffort` and `NotBestEffort` select by QoS class. `Terminating` and `NotTerminating` select Pods with and without `activeDeadlineSeconds`. `PriorityClass` selects by priority class through `scopeSelector`.
+| Group | Keys |
+| --- | --- |
+| CPU and memory | `requests.cpu` (or `cpu`), `requests.memory` (or `memory`), `limits.cpu`, `limits.memory` |
+| Number of common objects | `pods`, `services`, `configmaps`, `secrets`, `persistentvolumeclaims`, `services.nodeports`, `services.loadbalancers` |
+| Number of objects of any kind | `count/<resource>.<group>`, for example `count/deployments.apps` or `count/jobs.batch` |
+| Storage | `requests.storage`, the total size of all claims |
+
+You change an existing quota with `kubectl edit quota` or `kubectl patch`. This command adds a ceiling of 5 Deployments:
+
+```bash
+kubectl patch quota team-quota -n team-a -p '{"spec":{"hard":{"count/deployments.apps":"5"}}}'
+kubectl get quota team-quota -n team-a -o yaml
+```
+
+In the YAML output, the keys are under `spec.hard`. You write them the same way in a manifest:
+
+```yaml
+spec:
+  hard:
+    count/deployments.apps: "5"
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    pods: "10"
+    requests.cpu: "2"
+    requests.memory: 2Gi
+```
+
+<More title="A quota for one group of Pods or one StorageClass">
+
+The CKA curriculum does not name this part.
+
+A quota with `scopes` counts only the Pods that match the scope:
+
+| Scope | Pods that count |
+| --- | --- |
+| `BestEffort`, `NotBestEffort` | By QoS class |
+| `Terminating`, `NotTerminating` | With or without `activeDeadlineSeconds` |
+| `PriorityClass` | By priority class, set in `scopeSelector` |
 
 ```bash
 kubectl create quota best-effort -n team-a --hard=pods=5 --scopes=BestEffort
 ```
 
-### Quota and Deployments
+The key `<class>.storageclass.storage.k8s.io/requests.storage` limits the size of one StorageClass, which is one type of storage.
 
-A Deployment does not create Pods itself. Its ReplicaSet does. When the quota is full, `kubectl apply` and `kubectl scale` still succeed, because the Deployment object is valid. The ReplicaSet then fails to create Pods and tries again later. You see fewer Pods than replicas and no Pod with an error. Scale the Deployment `web` above the quota:
-
-```bash
-kubectl scale deployment web -n team-a --replicas=12
-kubectl get deployment web -n team-a
-kubectl describe replicaset -n team-a -l app=web --show-events=true
-```
-
-```text
-Warning  FailedCreate  8s  replicaset-controller  Error creating: pods "web-5c8d6fb9d7-k2n8x" is forbidden: exceeded quota: team-quota, requested: limits.cpu=500m, used: limits.cpu=4, limited: limits.cpu=4
-```
-
-After an update, a Deployment has several ReplicaSets. `kubectl describe` hides the events when it finds more than one object, and `--show-events=true` shows them. `kubectl describe deployment` shows the condition `ReplicaFailure` with reason `FailedCreate`. A rolling update needs room too: the extra Pods from `maxSurge` count against the quota.
+</More>
 
 <Callout type="exam">
-When a task says that a Deployment has fewer Pods than replicas and `kubectl get pods` shows nothing wrong, check the quota with `kubectl describe quota -n <namespace>`. Then read the events with `kubectl get events -n <namespace> --field-selector reason=FailedCreate`. For a LimitRange, copy the manifest from the "Limit Ranges" page of the Kubernetes documentation. For a quota, `kubectl create quota` is faster than YAML.
+When a Deployment has fewer Pods than replicas and `kubectl get pods` shows nothing wrong, check the quota with `kubectl describe quota -n <namespace>`. Then read the events with `kubectl get events -n <namespace> --field-selector reason=FailedCreate`. For a LimitRange, copy the manifest from the "Limit Ranges" page in the Kubernetes documentation. For a quota, `kubectl create quota` is faster than YAML.
 </Callout>
+
+Delete the examples:
+
+```bash
+kubectl delete namespace team-a
+```
 
 ## Practice
 
-<Lab title="Namespace with a quota and default limits">
+<Lab title="A namespace with a quota and default limits">
 
-Create this setup:
+Create the following:
 
 1. Namespace `team-b`.
 2. ResourceQuota `team-quota` in `team-b`: CPU requests 1, memory requests 1Gi, CPU limits 2, memory limits 2Gi, at most 5 Pods.
-3. LimitRange `defaults` in `team-b`: each container gets a default request of 100m CPU and 128Mi memory and a default limit of 200m CPU and 256Mi memory. No container may have a limit above 500m CPU or 512Mi memory.
-4. Deployment `web` in `team-b` with image `nginx:1.28` and 3 replicas. Do not set `resources` in the Deployment.
+3. LimitRange `defaults` in `team-b`: a container gets a default request of 100m CPU and 128Mi memory, and a default limit of 200m CPU and 256Mi memory. No container may have a limit above 500m CPU or 512Mi memory.
+4. Deployment `web` in `team-b` with the image `nginx:1.28` and 3 replicas. Do not set `resources` in the Deployment.
 
-Then scale `web` to 8 replicas. How many Pods run, and which rule stops the others? At the end, make all 8 Pods run. Do not change the LimitRange or the resources of the Pods.
+Then scale `web` to 8 replicas. How many Pods run, and which rule stops the rest? At the end, make all 8 Pods run. Do not change the LimitRange or the resources of the Pods.
 
 <Solution>
 
@@ -234,13 +304,14 @@ spec:
 ```bash
 kubectl apply -f defaults.yaml
 kubectl create deployment web -n team-b --image=nginx:1.28 --replicas=3
+kubectl rollout status deployment web -n team-b
 ```
 
-Check that the Pods run and that the defaults are in the Pod spec:
+Check the Pods, the default values in the Pod spec, and the quota:
 
 ```bash
 kubectl get pods -n team-b
-kubectl get pods -n team-b -l app=web -o jsonpath='{.items[0].spec.containers[0].resources}'
+kubectl get pods -n team-b -l app=web -o jsonpath='{.items[0].spec.containers[0].resources}{"\n"}'
 kubectl describe quota team-quota -n team-b
 ```
 
@@ -256,24 +327,31 @@ requests.cpu     300m   1
 requests.memory  384Mi  1Gi
 ```
 
-Without the LimitRange, the Pods would be rejected with `must specify`, because the quota tracks CPU and memory.
-
 Scale the Deployment:
 
 ```bash
 kubectl scale deployment web -n team-b --replicas=8
 ```
 
-Wait a few seconds and look at the result:
+Wait some seconds and look at the result:
 
 ```bash
 kubectl get deployment web -n team-b
 kubectl describe replicaset -n team-b -l app=web --show-events=true
 ```
 
-The Deployment shows `5/8`. The events of the ReplicaSet contain `exceeded quota: team-quota, requested: pods=1, used: pods=5, limited: pods=5`. Five Pods request 500m CPU and 640Mi memory, so the compute keys still have room. The `pods` key stops Pod number six.
+The Deployment shows `5/8`. The events of the ReplicaSet have a line with `exceeded quota: team-quota, requested: pods=1, used: pods=5, limited: pods=5`. The key `pods` stops the sixth Pod, and the keys for CPU and memory still have room.
 
-Eight Pods need `800m` CPU requests, `1Gi` memory requests, `1600m` CPU limits, and `2Gi` memory limits. These values fit into the quota. Only the key `pods` is too small, so change it. The ReplicaSet tries again later, with a growing delay. If you do not want to wait, scale to 5 and back to 8:
+Calculate whether 8 Pods fit into the other keys:
+
+| Key | 8 Pods need | Ceiling |
+| --- | --- | --- |
+| `requests.cpu` | `8 x 100m = 800m` | `1` |
+| `requests.memory` | `8 x 128Mi = 1Gi` | `1Gi` |
+| `limits.cpu` | `8 x 200m = 1600m` | `2` |
+| `limits.memory` | `8 x 256Mi = 2Gi` | `2Gi` |
+
+All of them fit, so you only need to change the key `pods`. The ReplicaSet tries again by itself, but the waiting time grows. If you do not want to wait, scale to 5 and back to 8:
 
 ```bash
 kubectl patch quota team-quota -n team-b -p '{"spec":{"hard":{"pods":"8"}}}'
@@ -295,11 +373,10 @@ requests.cpu     800m   1
 requests.memory  1Gi    1Gi
 ```
 
-Clean up. The namespace `team-a` comes from the examples of this lesson:
+Clean up:
 
 ```bash
 kubectl delete namespace team-b
-kubectl delete namespace team-a --ignore-not-found
 ```
 
 </Solution>
@@ -308,8 +385,8 @@ kubectl delete namespace team-a --ignore-not-found
 
 ## Summary
 
-- A LimitRange works on single objects: it adds default requests and limits and enforces `min`, `max`, and `maxLimitRequestRatio`.
-- A ResourceQuota works on the namespace total: compute, storage, and object counts in `spec.hard`.
-- Both act only at admission. Existing Pods do not change, and a rejected request gets `403 Forbidden`.
-- A quota on CPU or memory forces every new Pod to set those values. A LimitRange with defaults fills them in first.
-- When a quota blocks a Deployment, the error is in the events of the ReplicaSet, not on a Pod.
+- A ResourceQuota limits the totals of a namespace: CPU, memory, storage, and the number of objects, in `spec.hard`. Create it quickly with `kubectl create quota`.
+- A quota on CPU or memory forces every new Pod to set these values.
+- A LimitRange works on each container: `defaultRequest` and `default` fill in missing values, and `min` and `max` stop values that are too small or too large.
+- Both check only when an object is created or changed. Running Pods are not affected.
+- When a quota or a LimitRange stops the Pods of a Deployment, the reason is in the events of the ReplicaSet.
