@@ -1,17 +1,26 @@
 ---
 title: Debugging Pods
-description: Find out why a Pod does not run with a fixed method, read Pod states and exit codes, and use kubectl exec, kubectl debug, and port-forward to look inside.
+description: Find out why a Pod does not run with one fixed order of commands (get, describe, logs, exec), read states and exit codes, and repair six broken objects.
 ---
 
-A Pod that does not work always leaves a trace: a status, an event, a log line, or an exit code. The skill is to read these traces in the same order every time. This lesson gives you that order, explains each Pod state, and shows the tools for the cases where logs are not enough.
+A broken Pod always leaves a trace: a status, an event, a log line, or an exit code. You get fast when you read these traces in the same order every time. In this lesson you go this way once from the symptom to the repair. Then you repair six broken objects on your own.
 
-## A method: get, describe, logs, exec, debug
+## One way from the symptom to the repair
 
-Go from the cheapest command to the most expensive one. Stop when you know the cause.
-
-The examples in this lesson use a Pod `web` with one container named `app`. Create it to run them yourself. The last command stops the main process, so the container restarts and has a previous run:
+This Pod runs nginx with its own configuration from a ConfigMap. The configuration has a mistake:
 
 ```yaml title="web.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-conf
+data:
+  default.conf: |
+    server {
+      lisen 80;
+      root /usr/share/nginx/html;
+    }
+---
 apiVersion: v1
 kind: Pod
 metadata:
@@ -21,124 +30,161 @@ metadata:
 spec:
   containers:
   - name: app
-    image: nginx:1.27
+    image: nginx:1.29
+    volumeMounts:
+    - name: conf
+      mountPath: /etc/nginx/conf.d
+  volumes:
+  - name: conf
+    configMap:
+      name: web-conf
 ```
+
+Create both objects and wait about 30 seconds:
 
 ```bash
 kubectl apply -f web.yaml
-kubectl wait --for=condition=Ready pod/web --timeout=60s
-kubectl exec web -- sh -c 'kill 1'
 ```
 
-Now go through the five steps:
+<Steps>
+
+### get: what is the state?
 
 ```bash
-# 1. What is the state? Look at STATUS, READY, and RESTARTS
-kubectl get pod web -o wide
-
-# 2. What did the cluster do with the Pod? Read the events at the end
-kubectl describe pod web
-
-# 3. What did the application say?
-kubectl logs web
-kubectl logs web --previous
-
-# 4. What does the container see from inside?
-kubectl exec -it web -- sh
-
-# 5. No shell in the image? (A container that keeps crashing needs --copy-to, see below)
-kubectl debug -it web --image=busybox:1.36 --target=app
+kubectl get pod web
 ```
 
-The status from step 1 tells you which of the next steps is useful:
+```text
+NAME   READY   STATUS   RESTARTS      AGE
+web    0/1     Error    2 (24s ago)   30s
+```
+
+`Error` means that the container stopped with an error. `RESTARTS` shows that this has happened again and again. The kubelet waits longer before each new start, up to 5 minutes, and during this time the status can also be `CrashLoopBackOff`. The container did start, so its program had a chance to say something.
+
+### describe: what did the cluster do?
+
+```bash
+kubectl describe pod web
+```
+
+Two parts of the long output matter: the state of the container, and the events at the end. This is a short version:
+
+```text
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+...
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  31s                default-scheduler  Successfully assigned default/web to kind-worker
+  Normal   Pulled     27s                kubelet            Successfully pulled image "nginx:1.29" in 2.985s
+  Normal   Started    13s (x3 over 27s)  kubelet            Container started
+  Warning  BackOff    12s (x2 over 24s)  kubelet            Back-off restarting failed container app in pod web_default
+```
+
+`State` is the current run, and `Last State` is the run before. The events show that the node, the image, and the volume are fine, because the container was started three times. The exit code is 1, so the program itself ended with an error. The next question goes to the program.
+
+### logs: what did the program say?
+
+```bash
+kubectl logs web --tail=1
+```
+
+```text
+nginx: [emerg] unknown directive "lisen" in /etc/nginx/conf.d/default.conf:2
+```
+
+The last line names the mistake and its place: `lisen` in line 2.
+
+This works while the container waits for its next start. When the container already runs again, add `--previous` to see the run that crashed. In doubt, try both, as in the lesson [Logs](/learn/kubernetes/troubleshooting/logs).
+
+### Repair and check
+
+Correct the word in the file. `replace --force` deletes both objects and creates them again:
+
+```bash
+sed -i 's/lisen/listen/' web.yaml
+kubectl replace --force -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+kubectl get pod web
+```
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+web    1/1     Running   0          1s
+```
+
+### exec: what does the container see?
+
+A Pod can be `Running` and still give wrong answers. `kubectl exec` runs a command inside the container, so you see what the program sees:
+
+```bash
+kubectl exec web -- cat /etc/nginx/conf.d/default.conf
+kubectl exec web -- curl -sI http://localhost
+```
+
+The first command shows the file with `listen 80;`, and the second one shows the answer `HTTP/1.1 200 OK`. Use `kubectl exec -it web -- sh` for a shell, and leave it with `exit`.
+
+</Steps>
+
+Keep this order: `get`, `describe`, `logs`, `exec`. Each command costs more time than the one before, so stop as soon as you know the cause.
+
+## The status says which command helps
+
+A container starts in stages. First the Pod gets a node. Then the kubelet prepares the image and the volumes. Only then the program runs. The status tells you at which stage it stopped, and this decides where the reason is:
 
 <Diagram name="pod-status-decision" />
 
-A container that never started has no logs. For the first two branches the events are the only source. [Logs](/learn/kubernetes/troubleshooting/logs) covers `kubectl logs` in detail.
+### Before the container starts
 
-## Pod states and what they mean
+There is no log at this stage. Read the events with `kubectl describe pod`:
 
-The `STATUS` column of `kubectl get pods` is a summary. It shows the Pod phase (`Pending`, `Running`, `Succeeded`, `Failed`) or, when a container has a problem, the reason of that container state.
-
-| Status | Meaning | Usual cause | Fix |
-| --- | --- | --- | --- |
-| `Pending` | The Pod has no node yet. | Not enough CPU or memory, a taint without a toleration, a selector that matches no node, an unbound PersistentVolumeClaim. | Read the `FailedScheduling` event. Lower the requests or fix the selector. |
-| `ContainerCreating` | The kubelet prepares volumes, network, and images. | A volume refers to a missing ConfigMap, Secret, or claim (`FailedMount`), or the CNI plugin fails (`FailedCreatePodSandBox`). | Create the missing object or repair the network plugin. |
-| `ErrImagePull`, `ImagePullBackOff` | The image cannot be pulled. The kubelet tries again with a growing delay. | Wrong image name or tag, or a private registry without `imagePullSecrets`. | `kubectl set image`, or add the pull secret. |
-| `CrashLoopBackOff` | The container starts and exits again and again. The kubelet waits longer before each restart, up to 5 minutes. | An application error, wrong `command` or `args`, missing configuration, a failing liveness probe. | `kubectl logs --previous`, the exit code, the events. If the log is empty, see the section about containers without a log. |
-| `RunContainerError` | The container runtime cannot start the process. Between two attempts the status is `CrashLoopBackOff`. | The command is not in the image or is not executable. | Read the `Failed` event, fix `command`. |
-| `CreateContainerConfigError` | The kubelet cannot build the container configuration. | An `env` entry refers to a ConfigMap, a Secret, or a key that does not exist. | Create the object, or fix the name or the key. |
-| `OOMKilled` | The container used more memory than its limit. | The limit is too low, or the application leaks memory. | Raise the limit or repair the application. |
-| `Completed` | All containers ended with exit code 0. | Normal for a Job. In a Deployment, the main process ends where it should keep running. | Fix the command, or use a Job. |
-| `Evicted` | The kubelet stopped the Pod to protect the node. | The node is low on memory or disk space. | Check the node conditions. Delete the evicted Pod objects. |
-| `Terminating` for a long time | The Pod is marked for deletion but still exists. | A finalizer that nothing removes, or a node that does not answer. | Check `metadata.finalizers` and the node. |
-| `Init:Error`, `Init:CrashLoopBackOff` | An init container fails. The app containers wait. | The init command fails. | `kubectl logs <pod> -c <init-container>` |
-| `Init:0/1` for a long time | An init container runs and does not end. | It waits for a Service, a database, or a file that does not exist. | `kubectl logs <pod> -c <init-container>`, then check the thing that it waits for. |
-| `Running` with `0/1` in `READY` | The readiness probe fails. Services send no traffic to the Pod. | Wrong path or port in the probe, or the application is not ready. | Read the `Unhealthy` events. |
-
-Other lessons go deeper: [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works) for `Pending`, [Container images](/learn/kubernetes/workloads/container-images) for pull errors, [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits) for `OOMKilled`, and [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks) for probes.
-
-<Callout type="warning" title="Force deletion">
-`kubectl delete pod web --grace-period=0 --force` removes the Pod object from the API at once. It does not wait for the kubelet to confirm that the containers stopped. On a node that does not answer, the containers may still run. Use it only when you know why the Pod is stuck.
-</Callout>
-
-## Read the status fields
-
-`kubectl describe` prints the status in a readable form. The source is the `status` block of the Pod object:
-
-```yaml
-# kubectl get pod web -o yaml (part of the status block)
-status:
-  phase: Running
-  conditions:
-  - type: Ready
-    status: "False"
-    reason: ContainersNotReady
-  containerStatuses:
-  - name: app
-    ready: false
-    restartCount: 4
-    state:
-      waiting:
-        reason: CrashLoopBackOff
-    lastState:
-      terminated:
-        exitCode: 137
-        reason: OOMKilled
-```
-
-`state` is what the container does now. `lastState` is how the previous run ended. For a container that restarts, the answer is usually in `lastState`. Print one field with JSONPath:
-
-```bash
-kubectl get pod web -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}'
-kubectl get pod web -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
-```
-
-### Exit codes
-
-The exit code is the number that the main process of the container returned. A code above 128 means that a signal ended the process: the code is 128 plus the signal number.
-
-| Exit code | Meaning | Typical cause in a Pod |
+| Status | What is missing | Event |
 | --- | --- | --- |
-| `0` | The process ended without an error. | A command that finishes, for example a script and not a server. |
-| `1` | General error of the application. | Read the logs of the previous run. |
-| `126` | The command was found but cannot be executed. | The file is not executable. |
-| `127` | The command was not found. | A typo in a shell command, or a tool that is not in the image. |
-| `128` | The runtime could not start the process. The reason is `StartError`. | A wrong name or path in `command`, or a file that is not executable. The container has no log. |
-| `137` | Killed by `SIGKILL` (128 + 9). | Out of memory (`OOMKilled`), or the kubelet killed the container after the grace period. |
-| `143` | Ended by `SIGTERM` (128 + 15). | A normal stop request: the Pod was deleted or the container was restarted. |
+| `Pending` | A node that fits: CPU, memory, labels, taints, or a bound claim | `FailedScheduling` |
+| `ContainerCreating` for a long time | A ConfigMap, Secret, or claim that a volume uses | `FailedMount` |
+| `ContainerCreating` for a long time | The Pod network | `FailedCreatePodSandBox` |
+| `ErrImagePull`, `ImagePullBackOff` | The image: wrong name, wrong tag, or no pull secret | `Failed` with the image |
+| `CreateContainerConfigError` | A ConfigMap, Secret, or key that `env` uses | `Failed` with the name |
 
-Codes 126 and 127 come from a shell inside the container. With `command: ["sh", "-c", "slep 3600"]`, the shell starts, writes `sh: slep: not found` to the log, and ends with 127. With `command: ["slep", "3600"]`, there is no shell. The runtime cannot start the container, so the code is 128 and the log is empty.
+### After the start
 
-### When a crashing container has no log
+Now the log and the last state of the container help:
 
-An empty log does not mean that you have no information. Look at the last state of the container:
+| Status | Meaning | Where to look |
+| --- | --- | --- |
+| `CrashLoopBackOff`, `Error` | The program ends with an error. | Log and exit code |
+| `RunContainerError` | The runtime cannot start the command. | `Last State` in `describe` |
+| `OOMKilled` | The container used more memory than its limit. | Memory limit |
+| `Completed` in a Deployment | The program ends, but it should keep running. | `command` and `args` |
+| `Running`, but `0/1` | The readiness probe fails, so Services send no traffic. | `Unhealthy` events |
+| `Init:0/1` for a long time | An init container waits for something. | Log of the init container |
+| `Init:Error`, `Init:CrashLoopBackOff` | An init container fails. | Log of the init container |
+
+Read the log of an init container with `kubectl logs <pod> -c <init-container>`.
+
+Two more states belong to the end of a Pod. `Evicted` means that the kubelet stopped the Pod because the node was short of memory or disk space, see [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes). `Terminating` for a long time means that a finalizer still blocks the deletion (`metadata.finalizers`), or that the node does not answer.
+
+These lessons have more details: [How scheduling works](/learn/kubernetes/scheduling/how-scheduling-works), [Container images](/learn/kubernetes/workloads/container-images), [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits), and [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks).
+
+## When the log is empty: exit codes
+
+Sometimes a container crashes and its log is empty. Then the exit code is your best trace. This Pod has a typing error in its command:
 
 ```bash
-kubectl describe pod web
+kubectl run typo --image=busybox:1.36 --command -- slep 3600
 ```
 
-This is the output for a container with a wrong `command`:
+Wait some seconds, then read the log and the last state:
+
+```bash
+kubectl logs typo
+kubectl describe pod typo | grep -A 3 "Last State"
+```
 
 ```text
     Last State:     Terminated
@@ -147,134 +193,43 @@ This is the output for a container with a wrong `command`:
       Exit Code:    128
 ```
 
-- **`StartError` and code 128**: read the end of the message. It names the program that the runtime did not find or could not execute. Correct `command`.
-- **`OOMKilled` or code 137**: the application was killed before it could write anything. Check the memory limit and the events of the liveness probe.
-- **Another code**: the program ran and wrote nothing. Start the same image with a shell in a copy of the Pod, run the original command there by hand, and read its message. `kubectl debug` with `--copy-to` creates such a copy, as shown below.
+The log has no line of the program, because the program never started. The end of the message gives the reason: the image has no program `slep`.
 
-If `--previous` prints `unable to retrieve container logs`, the last run ended a moment ago and is still the current container. Read its log without `--previous`.
+The exit code tells you what kind of problem you have:
 
-## Look inside with kubectl exec
+| Exit code | Meaning | What to check |
+| --- | --- | --- |
+| `0` | The program ended without an error. | Should it keep running? Then correct `command`. |
+| `1` | The program ended with an error. | The log |
+| `126` | A shell found the command, but the file is not executable. | The file mode in the image |
+| `127` | A shell did not find the command. | The log, for example `sh: slep: not found` |
+| `128` | The runtime could not start the program (`StartError`). | The message in `describe` |
+| `137` | The program was killed (`SIGKILL`). | The memory limit (`OOMKilled`), then the events of the liveness probe |
+| `143` | The program was asked to stop (`SIGTERM`). | Usually normal: the Pod was deleted or restarted |
 
-`kubectl exec` runs a command in a running container:
+A code above 128 means that a signal ended the program: 137 is 128 + 9, and 143 is 128 + 15.
 
-```bash
-# One command
-kubectl exec web -- env
-kubectl exec web -c app -- cat /etc/nginx/nginx.conf
+The same typing error can give 127 or 128. With `command: ["sh", "-c", "slep 3600"]`, a shell starts, writes the error to the log, and ends with 127. With `command: ["slep", "3600"]`, there is no shell, so you get 128 and an empty log.
 
-# An interactive shell
-kubectl exec -it web -c app -- sh
-```
+When a program ends with another code and says nothing, start it by hand in a copy of the Pod. [Debug running containers](/learn/kubernetes/troubleshooting/debug-running-containers) shows how.
 
-Use it to check what the container really sees: environment variables, mounted files, DNS, and connections to other services. It has two limits. The container must be running, and the image must contain the tool. Minimal images often have no shell at all.
+## When there are no events
 
-## kubectl debug
+Events are missing in three situations:
 
-`kubectl debug` covers the cases that `kubectl exec` cannot handle. It has three modes.
+- **A Deployment creates no Pod at all.** Then there is no Pod to describe. The reason is in the events of the ReplicaSet: `kubectl describe rs -l app=<name> --show-events=true`. A ResourceQuota that rejects the Pods is a common cause.
+- **You describe several objects at once.** With a label such as `-l app=web`, `kubectl describe` leaves out the events and does not tell you. Give the name of one object, or add `--show-events=true`.
+- **The problem is older than one hour.** The API server deletes old events. Delete the Pod or restart the Deployment, and read the new events.
 
-### Add an ephemeral container
-
-An ephemeral container is a temporary container that you add to a running Pod. The Pod is not restarted. You bring your own image with the tools that you need:
-
-```bash
-kubectl debug -it web --image=busybox:1.36 --target=app
-```
-
-- `--image` is the image of the debug container.
-- The debug container shares the network of the Pod, so `wget -qO- http://localhost:80` reaches the application.
-- `--target=app` puts the debug container in the process namespace of the container `app`. `ps` then shows the processes of the application. The container runtime must support this option.
-
-Ephemeral containers are never restarted, and you cannot change or remove them. They stay until the Pod is deleted. They have no ports, no probes, and no resource requests. Static Pods do not support them. Adding one needs permission on the `pods/ephemeralcontainers` subresource, which is not part of the default `edit` and `admin` roles.
-
-A **profile** sets the security settings of the debug container:
-
-| `--profile` | Effect |
-| --- | --- |
-| `general` | The default. A reasonable set of properties for each kind of debugging. |
-| `baseline` | Compatible with the `baseline` Pod Security Standard. |
-| `restricted` | Compatible with the `restricted` Pod Security Standard. Use it in namespaces that enforce this standard. |
-| `netadmin` | Adds network administrator privileges. |
-| `sysadmin` | Adds system administrator (root) privileges. The debug container is privileged. |
+Delete the examples:
 
 ```bash
-kubectl debug -it web --image=busybox:1.36 --target=app --profile=restricted
-```
-
-The `restricted` profile sets `runAsNonRoot: true`. The `busybox` image runs as root by default, so this command works only when the Pod sets `runAsUser` in its `securityContext`. Otherwise the debug container does not start, and `kubectl` waits until you press Ctrl+C. Use an image with a non-root user, or set `runAsUser` with `--custom`. This flag takes a file with a partial container spec (JSON or YAML) that adjusts a profile. [Pod Security Standards](/learn/kubernetes/security/pod-security-standards) explains the Pod Security Standards.
-
-### Debug a copy of the Pod
-
-When the container crashes at start, there is nothing to attach to. Create a copy of the Pod with a change that keeps it alive:
-
-```bash
-# Copy with an extra debug container that sees all processes
-kubectl debug web -it --image=busybox:1.36 --copy-to=web-debug --share-processes
-
-# Copy in which the container app starts a shell and not its normal command
-kubectl debug web -it --copy-to=web-shell --container=app -- sh
-
-# Copy in which the container app runs another image
-kubectl debug web --copy-to=web-image --set-image=app=nginx:1.27-alpine
-```
-
-The original Pod is not touched. By default the copy does not keep the labels and the probes of the original, so no Service sends traffic to it and no probe restarts it. Flags such as `--keep-labels` and `--keep-liveness` change this. Delete the copies when you finish:
-
-```bash
-kubectl delete pod web-debug web-shell web-image
-```
-
-### Debug a node
-
-With a node as the target, `kubectl debug` creates a Pod on that node. On the kind cluster, use `kind-worker` in place of `worker1`:
-
-```bash
-kubectl debug node/worker1 -it --image=busybox:1.36
-```
-
-The container runs in the host network, PID, and IPC namespaces, and the root file system of the node is mounted at `/host`. The Pod is not privileged, so `chroot /host` can fail. Add `--profile=sysadmin` when you need full access. Delete the Pod, named `node-debugger-worker1-` plus a random suffix, after the session. [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes) continues from here.
-
-## Test the application with port-forward
-
-`kubectl port-forward` opens a local port and sends it to a port of a Pod through the API server. It needs no Service and no Ingress:
-
-```bash
-kubectl port-forward pod/web 8080:80
-```
-
-In a second terminal:
-
-```bash
-curl -i http://localhost:8080/
-```
-
-If the Pod answers here but not through its Service, the application is fine and the problem is in the network path. Continue with [Troubleshoot Services and networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
-
-## Events of one object
-
-`kubectl events` filters events by object and can follow them live:
-
-```bash
-kubectl events --for pod/web
-kubectl events --for pod/web --watch
-kubectl events --for deployment/web --types=Warning
-```
-
-When a Deployment creates no Pod at all, there is no Pod to describe. Look at the events of its ReplicaSet with `kubectl describe rs <name>`. A ResourceQuota that rejects the Pods reports its reason there.
-
-When `kubectl describe` finds several objects, for example with a label, it leaves out the events without a warning. Give the name of the object, or add `--show-events=true`:
-
-```bash
-kubectl describe pods -l app=web --show-events=true
-```
-
-Delete the Pod of the examples:
-
-```bash
-kubectl delete pod web
+kubectl delete -f web.yaml
+kubectl delete pod typo
 ```
 
 <Callout type="exam">
-Most fields of a running Pod cannot be changed. `kubectl edit pod` accepts a new image, but it rejects changes to `command`, `env`, probes, and volumes. The fast way is to export, fix, and recreate: `kubectl get pod web -o yaml > web.yaml`, edit the file, then `kubectl replace --force -f web.yaml`. For a Pod that belongs to a Deployment, change the Deployment and not the Pod. Always finish with `kubectl get pod` to confirm `Running` and the `READY` count.
+In a running Pod you can change the image, but not `command`, `env`, probes, or volumes. The fast way is to export, edit, and create it again: `kubectl get pod web -o yaml > web.yaml`, edit the file, `kubectl replace --force -f web.yaml`. When a Deployment owns the Pod, change the Deployment. At the end, `kubectl get pod` must show `Running` and a full `READY` count.
 </Callout>
 
 ## Practice
@@ -569,88 +524,10 @@ kubectl delete namespace debug-lab
 
 </Lab>
 
-<Lab title="Look into a container without a shell and into a node">
-
-The image of CoreDNS contains only the program itself. Use one CoreDNS Pod of your practice cluster:
-
-1. Show that `kubectl exec` cannot start a shell in the container `coredns`.
-2. Find out on which TCP ports CoreDNS listens. Write the list to `/tmp/coredns-ports.txt`.
-3. Read the line `staticPodPath` from the file `/var/lib/kubelet/config.yaml` of a worker node. Do not log in to the node. Write the line to `/tmp/static-pod-path.txt`.
-4. Read the log of the container `coredns` of this Pod with `crictl` on its node, and write it to `/tmp/coredns.log` on your own machine. Find the runtime type of the container.
-5. Remove the debug containers and Pods that you created.
-
-<Solution>
-
-Take the name of a CoreDNS Pod and try a shell:
-
-```bash
-POD=$(kubectl get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n kube-system $POD -- sh
-```
-
-The error ends with `exec: "sh": executable file not found in $PATH`. So bring your own tools. Without `-it`, `kubectl debug` does not wait, and the output is in the log of the debug container. `-c ports` gives this container a name:
-
-```bash
-kubectl debug -n kube-system $POD --image=busybox:1.36 --target=coredns -c ports -- netstat -tln
-kubectl logs -n kube-system $POD -c ports > /tmp/coredns-ports.txt
-cat /tmp/coredns-ports.txt
-```
-
-```text
-Active Internet connections (only servers)
-Proto Recv-Q Send-Q Local Address           Foreign Address         State
-tcp        0      0 :::8080                 :::*                    LISTEN
-tcp        0      0 :::8181                 :::*                    LISTEN
-tcp        0      0 :::9153                 :::*                    LISTEN
-tcp        0      0 :::53                   :::*                    LISTEN
-```
-
-If `kubectl logs` reports `ContainerCreating`, wait a few seconds and run it again. CoreDNS answers DNS on port 53. The other ports serve metrics (9153) and the probes (8080 and 8181).
-
-On a node, `kubectl debug` creates a Pod and mounts the file system of the node at `/host`. The second command shows the name of this Pod. Replace `kind-worker` when your node has another name, and read the log when the Pod is `Completed`:
-
-```bash
-kubectl debug node/kind-worker --image=busybox:1.36 -- grep staticPodPath /host/var/lib/kubelet/config.yaml
-kubectl get pods
-kubectl logs <node-debugger-pod> > /tmp/static-pod-path.txt
-cat /tmp/static-pod-path.txt
-```
-
-The file contains `staticPodPath: /etc/kubernetes/manifests`.
-
-For task 4, first find the node of the Pod:
-
-```bash
-kubectl get pod -n kube-system $POD -o jsonpath='{.spec.nodeName}{"\n"}'
-```
-
-On a kind cluster, `docker exec` runs `crictl` on this node. On a kubeadm machine, use `ssh NODE sudo crictl ...`. The first command can list two CoreDNS containers. Take the ID from the line with the name of your Pod:
-
-```bash
-docker exec <node> crictl ps --name coredns
-docker exec <node> crictl inspect <container-id> | grep runtimeType
-docker exec <node> crictl logs <container-id> > /tmp/coredns.log 2>&1
-```
-
-```text
-    "runtimeType": "io.containerd.runc.v2",
-```
-
-An ephemeral container stays until its Pod is deleted. Delete both Pods. The Deployment of CoreDNS creates a new Pod:
-
-```bash
-kubectl delete pod <node-debugger-pod>
-kubectl delete pod -n kube-system $POD
-```
-
-</Solution>
-
-</Lab>
-
 ## Summary
 
-- Use the same order every time: `kubectl get`, `kubectl describe` for the events, `kubectl logs` (with `--previous` after a restart), then `kubectl exec` or `kubectl debug`.
-- `Pending` is a scheduling problem. `ImagePullBackOff` and `CreateContainerConfigError` happen before the container starts, so only events help. `CrashLoopBackOff` happens after the start, so logs and the exit code help.
-- Exit code 137 means `SIGKILL`, often `OOMKilled`. Exit code 143 means `SIGTERM`. Codes 126, 127, and 128 point to a wrong command. With 128, the container never started and has no log.
-- `kubectl debug` adds an ephemeral container with `--image` and `--target`, creates a changed copy with `--copy-to`, or opens a Pod on a node with `node/<name>`.
-- Most Pod fields are fixed after creation. Export the Pod, repair the YAML, and recreate it with `kubectl replace --force`.
+- Use one order: `kubectl get pod`, `kubectl describe pod`, `kubectl logs` (with `--previous` after a restart), `kubectl exec`.
+- The status shows the stage. Before the container starts, only the events help. After the start, read the log and the exit code.
+- An empty log is a trace too. Exit code 128 means that the program never started, and 137 means that it was killed, often by the memory limit.
+- When a Deployment has no Pods, read the events of its ReplicaSet.
+- Most fields of a Pod are fixed. Export the Pod, correct the YAML, and create it again with `kubectl replace --force`.

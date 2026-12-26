@@ -1,292 +1,263 @@
 ---
 title: Monitoring with Metrics Server
-description: Install metrics-server, read CPU and memory usage with kubectl top, compare it with requests and limits, and fix a Metrics API that is not available.
+description: Install metrics-server and repair it, find the Pod or node that uses the most CPU or memory with kubectl top, and compare usage with requests.
 ---
 
-A cluster does not show how much CPU and memory its Pods use until you install **metrics-server**. This small addon collects the current usage from every node and serves it through the Kubernetes API. `kubectl top` and the HorizontalPodAutoscaler both read from it.
+How much CPU and memory do your Pods really use? A new cluster cannot answer this question. The addon **metrics-server** gives the answer to `kubectl top` and to the HorizontalPodAutoscaler (HPA). In this lesson you install it, repair the error that it has on most practice clusters, and find the Pod that uses the most CPU.
 
-## The resource metrics pipeline
-
-The numbers travel through four components before clients such as `kubectl top` read them:
+## From a container to kubectl top
 
 <Diagram name="resource-metrics-pipeline" />
 
-1. **cAdvisor** is built into the kubelet. It reads the CPU and memory usage of each container from the cgroups of the node.
-2. The **kubelet** serves these numbers on its HTTPS port (10250) at the path `/metrics/resource`.
-3. **metrics-server** asks every kubelet for the numbers. With the official manifest it does this every 15 seconds. It keeps only the newest values, in memory.
-4. metrics-server registers the **Metrics API** (`metrics.k8s.io`) with an APIService object. The `kube-apiserver` forwards every request for this API group to the metrics-server Pod. This mechanism is the aggregation layer, see [Extension interfaces](/learn/kubernetes/extending-kubernetes/extension-interfaces).
-5. `kubectl top`, the HorizontalPodAutoscaler, and the VerticalPodAutoscaler query the Metrics API like any other Kubernetes API.
+The numbers take four steps:
 
-The API reports two values for each node and each container:
+1. **cAdvisor**, a part of the kubelet, measures the CPU and memory of each container on its node.
+2. The kubelet offers these numbers on its HTTPS port 10250.
+3. metrics-server asks every kubelet every 15 seconds. It keeps only the newest numbers, in memory.
+4. metrics-server adds the **Metrics API** (`metrics.k8s.io`) to the API server. `kubectl top` and the HPA read this API.
 
-- **CPU**: the average use over a short time window, in CPU units. `250m` means a quarter of one core.
-- **Memory**: the working set at the moment of collection, in bytes. The working set is the memory that the kernel cannot free under pressure.
+When `kubectl top` fails, one of these steps is broken. The next section shows this with step 3.
 
-## Install metrics-server
+## Install metrics-server and repair it
 
-kubeadm and kind do not install metrics-server. Some cluster distributions include it. Check first:
-
-```bash
-kubectl get deployment metrics-server -n kube-system
-```
-
-If the Deployment does not exist, install the current release in one of these ways.
-
-<Tabs labels={["Manifest", "Helm", "minikube"]}>
-<Tab>
-
-```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-```
-
-The manifest creates a Deployment and a Service named `metrics-server` in the `kube-system` namespace, the RBAC objects, and the APIService.
-
-</Tab>
-<Tab>
-
-```bash
-helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
-helm upgrade --install metrics-server metrics-server/metrics-server --namespace kube-system
-```
-
-See [Install and Manage Releases with Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) for the Helm commands.
-
-</Tab>
-<Tab>
-
-```bash
-minikube addons enable metrics-server
-```
-
-</Tab>
-</Tabs>
-
-### Kubelet certificates in lab clusters
-
-metrics-server connects to each kubelet over TLS and checks the certificate of the kubelet against the cluster CA. On a kubeadm cluster the kubelet serving certificate is self-signed by default, so this check fails. The metrics-server Pod then stays at `0/1` Ready, and its logs show `x509` errors. kind clusters behave the same way, because kind uses kubeadm.
-
-For a lab cluster, tell metrics-server to skip the check with the flag `--kubelet-insecure-tls`. If you installed metrics-server in the lesson on autoscaling or on Helm, it already has this flag, and you skip the commands below:
-
-```bash
-kubectl patch deployment metrics-server -n kube-system --type=json \
-  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-```
-
-With Helm, pass the flag as a chart value:
-
-```bash
-helm upgrade --install metrics-server metrics-server/metrics-server \
-  --namespace kube-system --set 'args={--kubelet-insecure-tls}'
-```
-
-<Callout type="warning" title="Only for lab clusters">
-`--kubelet-insecure-tls` turns off the check of the kubelet certificate. The metrics-server documentation marks it as for testing purposes only. In production, give the kubelets serving certificates signed by the cluster CA (`serverTLSBootstrap: true` in the kubelet configuration, then approve the certificate requests). See [Cluster certificates](/learn/kubernetes/security/cluster-certificates).
-</Callout>
-
-### Check the installation
-
-metrics-server needs about 30 seconds until it is Ready. Wait for the rollout, then check the Deployment and the APIService:
-
-```bash
-kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
-kubectl get deployment metrics-server -n kube-system
-```
-
-```text
-NAME             READY   UP-TO-DATE   AVAILABLE   AGE
-metrics-server   1/1     1            1           39s
-```
-
-```bash
-kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
-```
-
-```text
-NAME                              SERVICE                      AVAILABLE   AGE
-v1beta1.metrics.k8s.io            kube-system/metrics-server   True        39s
-```
-
-The APIService must show `True` in the `AVAILABLE` column. Right after the rollout it can still show `False (FailedDiscoveryCheck)`. Run the last command again after a few seconds. The first metrics arrive a short time later.
-
-<Callout type="note" title="Version of the Metrics API">
-The manifest of metrics-server v0.9 registers the APIService `v1beta1.metrics.k8s.io`. The Kubernetes documentation for v1.38 describes the Metrics API as stable with the version `metrics.k8s.io/v1`. Do not type the version from memory. List the versions that your cluster serves with `kubectl get --raw /apis/metrics.k8s.io`.
-</Callout>
-
-## Read usage with kubectl top
+kind and kubeadm do not install metrics-server. Ask for the usage of the nodes:
 
 ```bash
 kubectl top nodes
 ```
 
 ```text
-NAME      CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
-cp1       182m         9%       1420Mi          37%
-worker1   95m          4%       870Mi           22%
-worker2   611m         30%      1932Mi          50%
-```
-
-The percent columns compare the usage with the **allocatable** resources of the node. Add `--show-capacity` to compare with the full capacity.
-
-Create two Pods for the next commands and wait about one minute, until they have metrics:
-
-```bash
-kubectl create namespace demo
-kubectl -n demo run web-1 --image=nginx:1.29 --labels=app=web
-kubectl -n demo run web-2 --image=nginx:1.29 --labels=app=web
-```
-
-The commands use the node name `worker1`. Use a node name from `kubectl get nodes`.
-
-```bash
-# Pods in the current namespace, in one namespace, in all namespaces
-kubectl top pods
-kubectl top pods -n demo
-kubectl top pods -A
-
-# Each container of the Pods
-kubectl top pods -n demo --containers
-
-# Highest usage first
-kubectl top pods -n demo --sort-by=cpu
-kubectl top pods -A --sort-by=memory
-
-# Only Pods with a label
-kubectl top pods -n demo -l app=web
-
-# Pods on one node
-kubectl top pods -A --field-selector spec.nodeName=worker1
-
-# Output without the header line, for scripts
-kubectl top pods -n demo --sort-by=cpu --no-headers
-```
-
-```text
-NAME    CPU(cores)   MEMORY(bytes)
-web-1   412m         96Mi
-web-2   38m          91Mi
-```
-
-`--sort-by` accepts `cpu` or `memory` and puts the highest value first. `kubectl top nodes` also accepts `--sort-by` and `-l`. A Pod that started a moment ago has no metrics yet. `kubectl top pods` leaves it out of the list without a message, and `kubectl top pod <name>` returns an error. If no Pod in the list has metrics, you see `error: metrics not available yet`. Wait and run the command again.
-
-<Callout type="exam">
-Tasks such as "find the Pod with the highest CPU usage" need three things: the right namespace (`-n` or `-A`), the label selector from the task (`-l`), and `--sort-by=cpu` or `--sort-by=memory`. Read the task twice to see if it asks for CPU or memory, and write only what it asks for, usually the Pod name. If `kubectl top` returns an error, check the metrics-server Deployment before you spend time on anything else.
-</Callout>
-
-## Compare usage with requests and limits
-
-`kubectl top` shows what a container **uses now**. Requests and limits say what the container **asked for** and what it **may use**. You need both views. [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits) explains the fields.
-
-Print the requests and limits of a Pod next to its usage:
-
-```bash
-kubectl top pod web-1 -n demo --containers
-kubectl get pod web-1 -n demo -o custom-columns='NAME:.metadata.name,CPU_REQ:.spec.containers[*].resources.requests.cpu,CPU_LIM:.spec.containers[*].resources.limits.cpu,MEM_REQ:.spec.containers[*].resources.requests.memory,MEM_LIM:.spec.containers[*].resources.limits.memory'
-```
-
-`<none>` means that the Pod sets no value. The two example Pods have no requests and no limits.
-
-| What you see | What it means |
-| --- | --- |
-| Usage far below the request | The Pod reserves capacity that it does not use. Other Pods may stay `Pending` although the node looks idle. |
-| CPU usage at the limit | The container is throttled and the application gets slow. |
-| Memory usage near the limit | The container is close to being killed with the reason `OOMKilled`. |
-| Usage far above the request | The node can run out of resources, and this Pod is an early candidate for eviction. |
-
-For a node, `kubectl describe node` adds up the requests and limits of all Pods on that node:
-
-```bash
-kubectl describe node worker1
-```
-
-```text
-Allocated resources:
-  (Total limits may be over 100 percent, i.e., overcommitted.)
-  Resource           Requests      Limits
-  --------           --------      ------
-  cpu                1650m (82%)   2 (100%)
-  memory             1090Mi (28%)  2Gi (53%)
-```
-
-This block is not usage. The scheduler looks only at requests. A node at 82% CPU requests is almost full for the scheduler, also when `kubectl top nodes` shows 4% real usage.
-
-Delete the example Pods:
-
-```bash
-kubectl delete namespace demo
-```
-
-## Node conditions and pressure
-
-The kubelet watches the resources of its node and reports the result as conditions. `kubectl describe node` lists them in the `Conditions` block.
-
-| Condition | `True` means |
-| --- | --- |
-| `Ready` | The node is healthy and accepts Pods. `False` or `Unknown` means a problem. |
-| `MemoryPressure` | The node is low on memory. |
-| `DiskPressure` | The node is low on disk space. |
-| `PIDPressure` | Too many processes run on the node. |
-| `NetworkUnavailable` | The network of the node is not configured correctly. |
-
-Show the conditions of all nodes in one table:
-
-```bash
-kubectl get nodes -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEMORY:.status.conditions[?(@.type=="MemoryPressure")].status,DISK:.status.conditions[?(@.type=="DiskPressure")].status,PID:.status.conditions[?(@.type=="PIDPressure")].status'
-```
-
-When a pressure condition is `True`, the kubelet starts to evict Pods to free the resource, and the control plane adds a taint to the node that keeps new Pods away. [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes) covers eviction and the repair of a node.
-
-## What metrics-server is not
-
-metrics-server is built for autoscaling, not for monitoring. It keeps only the newest value, so it has no history, no graphs, and no alerts. It reports only CPU and memory. Its project page says not to use it as a source for a monitoring system. For full monitoring, clusters run a second pipeline, most often Prometheus, which collects many more metrics from the kubelets and the applications and stores them over time.
-
-## Troubleshooting: Metrics API not available
-
-The usual symptom is this error:
-
-```text
 error: Metrics API not available
 ```
 
-Work from the Deployment to the APIService to the logs:
+If you see a table with your nodes, metrics-server still runs from the lesson [Autoscaling](/learn/kubernetes/scheduling/autoscaling) or from the lesson on Helm. Then only read this section, or remove metrics-server first and start again. The first command is for an installation with `kubectl apply`, the second one for an installation with Helm:
+
+- `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`
+- `helm uninstall metrics-server -n kube-system`
 
 <Steps>
 
-### Check the Deployment
+### Install it
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+```
+
+The manifest creates a Deployment in `kube-system`, a Service, the rights that metrics-server needs, and the APIService object that adds the Metrics API to the API server.
+
+Wait a minute, then look at the Deployment:
 
 ```bash
 kubectl get deployment metrics-server -n kube-system
 ```
 
-No Deployment means that metrics-server is not installed. `0/1` in the `READY` column usually means that the Pod runs but does not pass its readiness probe.
+```text
+NAME             READY   UP-TO-DATE   AVAILABLE   AGE
+metrics-server   0/1     1            0           60s
+```
 
-### Check the APIService
+`0/1` means that the Pod runs but is not Ready. `kubectl top nodes` still prints the same error.
+
+### Read the log
+
+A Pod that runs has a log. Take the last error:
 
 ```bash
+kubectl logs -n kube-system deployment/metrics-server | grep "Failed to scrape" | tail -n 1
+```
+
+```text
+E1226 08:15:12.787544       1 scraper.go:149] "Failed to scrape node" err="Get \"https://172.18.0.2:10250/metrics/resource\": tls: failed to verify certificate: x509: cannot validate certificate for 172.18.0.2 because it doesn't contain any IP SANs" node="kind-worker"
+```
+
+"Scrape" means to collect the numbers from one kubelet. metrics-server reaches port 10250, but it does not accept the certificate of the kubelet. On kubeadm and kind clusters, the kubelets make this certificate themselves, so the cluster CA did not sign it.
+
+### Repair it
+
+On a practice cluster, tell metrics-server not to check these certificates. The command adds one argument to the container:
+
+```bash
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+### Check the result
+
+The new Pod needs about 30 seconds until it is Ready:
+
+```bash
+kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
 kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
 ```
 
-The `AVAILABLE` column gives the reason. `False (MissingEndpoints)` means that no metrics-server Pod is Ready. `False (FailedDiscoveryCheck)` means that the API server cannot reach the Pod. `kubectl describe apiservice` with the name from the first column prints the full message.
+```text
+NAME                              SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io            kube-system/metrics-server   True        84s
+```
 
-### Read the logs
+`AVAILABLE` must be `True`. If it is still `False`, repeat the last command after some seconds. Then ask again:
 
 ```bash
-kubectl logs -n kube-system deployment/metrics-server
+kubectl top nodes
+```
+
+```text
+NAME                 CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+kind-control-plane   86m          2%       537Mi           3%
+kind-worker          23m          0%       154Mi           0%
+kind-worker2         27m          0%       125Mi           0%
 ```
 
 </Steps>
 
-| What you find | Cause | Fix |
-| --- | --- | --- |
-| `x509` errors in the logs, Pod `0/1` | The kubelet certificate is not signed by the cluster CA. | Lab: add `--kubelet-insecure-tls`. Production: signed kubelet serving certificates. |
-| `dial tcp <node-ip>:10250: i/o timeout` in the logs | metrics-server cannot reach the kubelet port. | Open port 10250 between the nodes. Check the firewall and the CNI plugin. |
-| APIService `False (FailedDiscoveryCheck)` | The control plane cannot reach the metrics-server Pod. | Check the Pod network between the control plane node and the Pod. |
-| `<unknown>` for one node in `kubectl top nodes` | The kubelet of that node does not answer. | Check the node and its kubelet. |
+<Callout type="warning" title="Only for practice clusters">
+`--kubelet-insecure-tls` turns off a security check. In production, the cluster CA signs the certificates of the kubelets. [Cluster certificates](/learn/kubernetes/security/cluster-certificates) shows how.
+</Callout>
 
-To test the kubelet side without metrics-server, ask the kubelet through the API server:
+<More title="Install with Helm or on minikube">
+
+With Helm, pass the argument as a value of the chart:
 
 ```bash
-kubectl get --raw /api/v1/nodes/worker1/proxy/metrics/resource
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system --set 'args={--kubelet-insecure-tls}'
 ```
+
+On minikube, metrics-server is an addon:
+
+```bash
+minikube addons enable metrics-server
+```
+
+</More>
+
+## Find the Pod that uses the most
+
+Create two Pods. `busy` runs an endless loop and may use at most one fifth of a CPU core. `web` does almost nothing:
+
+```yaml title="usage.yaml" {13-19}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: busy
+  namespace: demo
+  labels:
+    tier: backend
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do :; done"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    tier: frontend
+spec:
+  containers:
+  - name: main
+    image: nginx:1.29
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f usage.yaml
+```
+
+A new Pod has no numbers yet. Wait about one minute, then sort the Pods by CPU:
+
+```bash
+kubectl top pods -n demo --sort-by=cpu
+```
+
+```text
+NAME   CPU(cores)   MEMORY(bytes)
+busy   200m         0Mi
+web    0m           4Mi
+```
+
+The Pod with the highest usage is in the first line. `m` means a thousandth of a CPU core, so `200m` is one fifth of a core.
+
+A Pod without numbers is missing in the list, and `kubectl` does not tell you. If the whole list is empty, you see `error: metrics not available yet`. In both cases, wait and try again.
+
+More questions that `kubectl top` answers:
+
+| Question | Command |
+| --- | --- |
+| Which Pod uses the most memory in the whole cluster? | `kubectl top pods -A --sort-by=memory` |
+| Which of the Pods with one label? | `kubectl top pods -n demo -l tier=backend --sort-by=cpu` |
+| Which container inside the Pods? | `kubectl top pods -n demo --containers` |
+| Which Pod on one node? | `kubectl top pods -A --field-selector spec.nodeName=kind-worker` |
+| Which node uses the most memory? | `kubectl top nodes --sort-by=memory` |
+
+For a script, `--no-headers` leaves out the first line. In `kubectl top nodes`, the percent columns compare with the CPU and memory that the node offers to Pods (allocatable).
+
+<Callout type="exam">
+"Find the Pod with the highest CPU usage" needs three things: the namespace (`-n` or `-A`), the label from the task (`-l`), and `--sort-by=cpu` or `--sort-by=memory`. Read twice if the task asks for CPU or memory. Write only what the task wants, usually the name of the Pod.
+</Callout>
+
+## Usage is not the request
+
+`kubectl top` shows what a container uses now. Its request says how much the scheduler reserves for it, and its limit says how much it may use. `busy` asked for `100m`, and it uses `200m`. Look at the reserved amount on its node:
+
+```bash
+NODE=$(kubectl get pod busy -n demo -o jsonpath='{.spec.nodeName}')
+kubectl describe node $NODE | grep -A 8 "Allocated resources"
+```
+
+```text
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests   Limits
+  --------           --------   ------
+  cpu                200m (5%)  200m (5%)
+  memory             82Mi (0%)  64Mi (0%)
+```
+
+This block adds up the requests and limits of all Pods on the node. The `200m` in the column `Requests` are `100m` of `busy` and `100m` of the network plugin. The block says nothing about the usage. The scheduler looks only at the requests. So a new Pod can stay `Pending` with `Insufficient cpu` while `kubectl top nodes` shows an idle node.
+
+Compare both numbers to find a wrong request or limit:
+
+| What you see | Meaning |
+| --- | --- |
+| The usage is far below the request. | The Pod blocks room that others could use. |
+| The CPU usage stays at the limit. | The container is slowed down (throttled). |
+| The memory usage comes close to the limit. | The container will soon be killed (`OOMKilled`). |
+| The usage is far above the request. | The Pod is one of the first to be evicted when the node runs out of memory. |
+
+[Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits) explains the fields.
+
+Delete the two Pods:
+
+```bash
+kubectl delete namespace demo
+```
+
+## When the numbers are missing
+
+Look at the Deployment first, then at its log, then at the APIService. This table is for lookup:
+
+| What you see | Cause | Repair |
+| --- | --- | --- |
+| No Deployment `metrics-server` | It is not installed. | Install it. |
+| Pod `0/1`, `x509` in the log | The certificates of the kubelets are self-signed. | Add `--kubelet-insecure-tls` on a practice cluster. |
+| Pod `0/1`, `dial tcp <node-ip>:10250: i/o timeout` in the log | metrics-server cannot reach the kubelets. | Open port 10250 in the firewall between the nodes. |
+| APIService `False (MissingEndpoints)` | No Pod of metrics-server is Ready. | Read the log of the Pod. |
+| APIService `False (FailedDiscoveryCheck)` | The API server cannot reach the Pod. | Check the Pod network of the control plane node. |
+| `<unknown>` for one node in `kubectl top nodes` | The kubelet of this node does not answer. | [Troubleshoot the node](/learn/kubernetes/troubleshooting/troubleshoot-nodes). |
+
+metrics-server knows only the newest numbers. It has no history, no graphs, and no alerts, and its authors say that it is not a source for monitoring. For that, clusters run a second system, most often Prometheus.
 
 ## Practice
 
@@ -418,8 +389,8 @@ kubectl delete namespace metrics-lab
 
 ## Summary
 
-- cAdvisor in the kubelet measures the containers, metrics-server collects the numbers from all kubelets, and the `kube-apiserver` serves them as the Metrics API (`metrics.k8s.io`).
-- `kubectl top nodes` and `kubectl top pods` need metrics-server. Useful flags are `--containers`, `-A`, `-l`, `--sort-by=cpu|memory`, and `--no-headers`.
-- `kubectl top` shows usage. `kubectl describe node` shows the sum of requests and limits. The scheduler uses requests, not usage.
-- When the Metrics API is not available, check the metrics-server Deployment, the APIService, and the logs. On kubeadm and kind lab clusters the usual fix is `--kubelet-insecure-tls`.
-- metrics-server has no history. Use a monitoring system such as Prometheus for graphs and alerts.
+- The kubelet measures the containers, metrics-server collects the numbers, and `kubectl top` reads them through the Metrics API.
+- `error: Metrics API not available`: check the Deployment `metrics-server`, then its log. On kind and kubeadm practice clusters, the usual repair is `--kubelet-insecure-tls`.
+- `kubectl top pods` with `-n` or `-A`, `-l`, and `--sort-by=cpu` or `--sort-by=memory` finds the Pod that uses the most.
+- `kubectl top` shows the usage, `kubectl describe node` shows the requests. The scheduler uses only the requests.
+- metrics-server has no history. Use a system such as Prometheus for graphs and alerts.

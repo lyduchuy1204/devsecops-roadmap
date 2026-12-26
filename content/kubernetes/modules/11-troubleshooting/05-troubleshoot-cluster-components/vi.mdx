@@ -1,0 +1,473 @@
+---
+title: Troubleshoot component của cluster
+description: Tìm và sửa lỗi của kube-apiserver, etcd, kube-scheduler hoặc kube-controller-manager trên cluster dựng bằng kubeadm, kể cả khi kubectl không trả lời.
+---
+
+Phải làm gì khi chính `kubectl` cũng không trả lời? Trong bài này, bạn làm hỏng control plane rồi đưa nó hoạt động trở lại, lần đầu theo hướng dẫn, sau đó tự làm. Hãy dùng cluster kubeadm của khóa học, gồm các node `cp1`, `worker1` và `worker2`, không dùng cluster kind. Mọi lệnh đều chạy trên `cp1` bằng quyền root (`ssh cp1`, rồi `sudo -i`).
+
+<Callout type="warning" title="Chỉ dùng cho cluster luyện tập">
+Các ví dụ và bài lab cố ý làm hỏng control plane. Đừng bao giờ chạy chúng trên cluster mà người khác đang dùng.
+</Callout>
+
+## Một đường đi từ triệu chứng tới cách sửa
+
+Trên cluster dựng bằng kubeadm, control plane chạy dưới dạng static Pod. Kubelet đọc manifest của chúng trong `/etc/kubernetes/manifests` rồi start các container. Chỉ cần sai một từ trong manifest là API server ngừng chạy.
+
+Khai báo kubeconfig cho `kubectl` trong root shell, lưu một bản sao của manifest, rồi cố ý gõ sai một flag:
+
+```bash
+export KUBECONFIG=/etc/kubernetes/admin.conf
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+sed -i 's/--secure-port=/--secure-prot=/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Kubelet thấy file thay đổi và tạo lại container. Hãy chờ khoảng một phút.
+
+<Steps>
+
+### kubectl: API server có trả lời không?
+
+```bash
+kubectl get nodes
+```
+
+```text
+The connection to the server k8s-api:6443 was refused - did you specify the right host or port?
+```
+
+Trước dòng này, `kubectl` có thể in thêm vài dòng cùng một lỗi. Hãy đọc dòng cuối.
+
+Dòng này nghĩa là không có gì lắng nghe trên port 6443. Lúc này mọi lệnh `kubectl` đều vô dụng, vì vậy hãy hỏi những chương trình start API server.
+
+### systemctl: kubelet có chạy không?
+
+```bash
+systemctl is-active kubelet
+```
+
+```text
+active
+```
+
+Kubelet đang chạy. Nếu không có nó thì chẳng có gì start API server.
+
+### crictl ps: có container nào không?
+
+```bash
+crictl ps -a --name kube-apiserver
+```
+
+```text
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                  NAMESPACE
+d9ff0734cb8bf       131d89117f3fd       8 seconds ago       Exited              kube-apiserver      2                   708b9d39b315a       kube-apiserver-cp1   kube-system
+```
+
+`-a` liệt kê cả những container đã dừng. Trạng thái là `Exited`, còn `ATTEMPT` đếm số lần restart. Vậy process start rồi dừng, hết lần này tới lần khác.
+
+### crictl logs: vì sao nó dừng?
+
+Lấy ID của container ở cột đầu tiên:
+
+```bash
+crictl logs --tail=1 <container-id>
+```
+
+```text
+Error: unknown flag: --secure-prot
+```
+
+Lý do nằm ở dòng cuối: API server không có flag nào tên `--secure-prot`.
+
+### Sửa manifest
+
+Sửa lại từ bị sai trong file, bằng editor hoặc bằng `sed`:
+
+```bash
+sed -i 's/--secure-prot=/--secure-port=/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Bạn không chạy `kubectl apply`. Cứ 20 giây kubelet đọc thư mục này một lần, và tạo lại Pod khi có file thay đổi.
+
+### Kiểm tra
+
+API server có thể cần một phút hoặc lâu hơn. Hãy lặp lại hai lệnh sau cho tới khi thấy các node:
+
+```bash
+crictl ps --name kube-apiserver
+kubectl get nodes
+```
+
+Nếu gặp `Forbidden` thì đó là dấu hiệu tốt. API server vừa start và còn đang nạp các rule của nó, nên hãy thử lại.
+
+Sau đó so sánh file với bản sao của bạn rồi xóa bản sao. `diff` không in gì nghĩa là hai file giống nhau:
+
+```bash
+diff /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml
+rm /root/kube-apiserver.yaml
+```
+
+</Steps>
+
+Toàn bộ đường đi nằm trong hình sau:
+
+<Diagram name="api-server-down" />
+
+## Trạng thái của container cho biết điều gì
+
+Output của `crictl ps -a` quyết định bạn xem tiếp ở đâu:
+
+| Container của `kube-apiserver` | Ý nghĩa | Bước tiếp theo |
+| --- | --- | --- |
+| `Exited`, và `ATTEMPT` tăng dần | Process start rồi dừng. | Đọc `crictl logs`. |
+| `Running` đã lâu | Process chạy tốt. | Kiểm tra etcd và certificate. |
+| Không có container nào | Kubelet không tạo Pod. | Đọc log của kubelet. |
+
+Đừng chỉ nhìn một lần. Container crash liên tục có thể đang `Running` đúng lúc bạn nhìn. Khi đó `CREATED` mới cách đây vài giây, và `ATTEMPT` khác 0.
+
+Không có container thì cũng không có log của API server. Kubelet biết lý do:
+
+```bash
+journalctl -u kubelet --since "2 minutes ago" --no-pager | grep -i manifest | tail -n 3
+```
+
+Trên cluster khỏe, lệnh này không in gì. Ngay sau khi sửa file bằng `sed`, bạn có thể thấy vài dòng nhắc tới một file như `sedQaDrNF`. Đó chỉ là file tạm của `sed`, hãy bỏ qua. Khi YAML trong `kube-scheduler.yaml` bị sai, dòng đó trông như sau, ở đây đã bỏ phần thời gian ở đầu dòng:
+
+```text
+"Could not process manifest file" err="/etc/kubernetes/manifests/kube-scheduler.yaml: couldn't parse as pod(yaml: line 10: could not find expected ':'), please check config file" path="/etc/kubernetes/manifests/kube-scheduler.yaml"
+```
+
+Nếu container biến mất trước khi bạn kịp đọc log, hãy dùng file log của lần chạy cuối: `tail -n 20 /var/log/containers/kube-apiserver-*.log`.
+
+## Vì sao phải theo thứ tự này: các lớp
+
+<Diagram name="component-layers" />
+
+Mỗi component cần những component nằm bên trái nó. Scheduler dù khỏe cũng không làm việc được khi thiếu API server, và API server không làm việc được khi thiếu etcd. Vì vậy hãy kiểm tra từ trái sang phải, và sửa component hỏng đầu tiên.
+
+Khi control plane ngừng chạy, các container đang chạy vẫn chạy tiếp. Cluster chỉ không thay đổi được gì nữa.
+
+## Khi kubectl vẫn chạy nhưng không có gì xảy ra
+
+Lần này API server trả lời, nhưng một component khác bị hỏng. Triệu chứng cho biết đó là component nào:
+
+| Triệu chứng | Component |
+| --- | --- |
+| Pod mới nằm ở `Pending`, không có node và không có event. | `kube-scheduler` |
+| Deployment không có thêm Pod mới. Pod bị xóa không được tạo lại. | `kube-controller-manager` |
+| Mọi lệnh `kubectl` đều rất chậm, hoặc thỉnh thoảng bị lỗi. | `etcd` |
+| Pod không phân giải được tên Service. | CoreDNS |
+| Service mới không trả lời khi gọi từ một node. | `kube-proxy` |
+| Container của control plane đã dừng mà không được start lại. | `kubelet` trên `cp1` |
+
+Trừ kubelet, các component này là Pod trong `kube-system`, nên bạn debug chúng như mọi Pod khác: status, event, log. Tên của static Pod kết thúc bằng tên node:
+
+```bash
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-scheduler-cp1
+kubectl -n kube-system logs kube-scheduler-cp1 --tail=5
+```
+
+Hãy đọc cả cột `RESTARTS`, đừng chỉ đọc `STATUS`. Khi mọi Pod trông đều ổn, còn hai cách kiểm tra nữa:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+kubectl -n kube-system get lease kube-scheduler -o jsonpath='{.spec.renewTime}{"\n"}'
+```
+
+- Lệnh đầu in ra các health check của API server. Dòng có `[-]`, như `[-]etcd failed`, là check bị lỗi.
+- Lệnh thứ hai in ra lần gần nhất scheduler gia hạn Lease của nó. Nó gia hạn sau mỗi vài giây, nên nếu thời điểm này đã cách đây vài phút thì scheduler không hoạt động. Controller manager cũng có một Lease, tên là `kube-controller-manager`.
+
+## Các lỗi trong manifest
+
+Phần lớn sự cố của control plane đến từ một dòng sai trong `/etc/kubernetes/manifests`. Bảng này dùng để tra cứu:
+
+| Lỗi | Điều bạn thấy | Lý do nằm ở đâu |
+| --- | --- | --- |
+| YAML không hợp lệ. | Không có container | Log của kubelet: `couldn't parse as pod` |
+| CPU hoặc memory request quá lớn so với node. | Không có container | Log của kubelet: `Failed to admit pod` |
+| Image tag sai. | Không có container, status `ImagePullBackOff` | `kubectl describe pod`, hoặc log của kubelet |
+| Gõ sai một flag. | `Exited` | `crictl logs`: `unknown flag` |
+| Sai đường dẫn của certificate hoặc kubeconfig. | `Exited` | `crictl logs`: `no such file or directory` |
+| Volume `hostPath` sai. | `Exited`, hoặc không có container | `crictl logs`, hoặc event `FailedMount` |
+| Địa chỉ trong `--etcd-servers` sai. | Start được, rồi `Exited` sau vài giây | `crictl logs`: `connection refused` kèm địa chỉ này |
+| Port hoặc path của probe sai. | Restart liên tục | `kubectl describe pod`: probe failed |
+
+Khi sửa manifest, hãy theo các quy tắc sau:
+
+1. **Copy file trước, sang một thư mục khác.** Kubelet start mọi file trong `/etc/kubernetes/manifests` có tên không bắt đầu bằng dấu chấm. Bản sao nằm ở đó, kể cả khi có đuôi `.bak`, sẽ là Pod thứ hai trùng tên.
+2. **So sánh với các manifest khác.** Ba component `kube-*` dùng cùng một version image. Đường dẫn trong một flag phải có thật trên node và có trong `volumeMounts`.
+3. **Sửa một lần rồi chờ.** Đừng sửa tiếp khi container đang start.
+4. **Nếu không có gì xảy ra, hãy restart kubelet** bằng `systemctl restart kubelet`. Có một trường hợp kubelet bỏ sót lần sửa file: bạn đã restart nó trong lúc API server không chạy. Khi đó, hãy restart kubelet lại sau mỗi lần sửa.
+
+## Khi lý do nằm ở chỗ khác
+
+Thông báo lỗi của `kubectl` cũng có thể cho biết lỗi không nằm ở API server:
+
+| Thông báo | Ý nghĩa |
+| --- | --- |
+| `The connection to the server localhost:8080 was refused` | Shell này không có kubeconfig. Chạy `export KUBECONFIG=/etc/kubernetes/admin.conf`. |
+| `Unable to connect to the server: ... i/o timeout` | Địa chỉ sai, firewall chặn port, hoặc node đã tắt. |
+| `x509: certificate has expired or is not yet valid` | Một certificate đã hết hạn. |
+
+Certificate do kubeadm tạo có hiệu lực một năm. `kubeadm certs check-expiration` in ra ngày hết hạn, còn bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates) hướng dẫn cách gia hạn.
+
+Khi kubelet vẫn chạy mà không start component nào, hãy xem kubelet đang đọc manifest ở thư mục nào. Giá trị phải là `/etc/kubernetes/manifests`:
+
+```bash
+grep staticPodPath /var/lib/kubelet/config.yaml
+```
+
+Khi log của API server lặp lại lỗi ở port 2379, hãy kiểm tra tình trạng của etcd. Chương trình `etcdctl` có sẵn trong container etcd:
+
+```bash
+crictl exec $(crictl ps --name etcd -q) etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint health
+```
+
+```text
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.6ms
+```
+
+Nếu etcd không chạy, hãy sửa manifest của nó theo cách của ví dụ đầu bài. Nếu dữ liệu của etcd bị hỏng, hãy restore từ một snapshot, xem bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+## Thực hành
+
+<Lab title="Sửa ba component của control plane bị hỏng">
+
+Làm việc bằng quyền root trên `cp1`. Sửa xong một tình huống rồi mới bắt đầu tình huống tiếp theo. Trong một root shell mới, hãy chạy `export KUBECONFIG=/etc/kubernetes/admin.conf` trước.
+
+**Tình huống 1.** Sau lệnh này, `kubectl get nodes` bị lỗi. Hãy làm cho nó hoạt động lại.
+
+```bash
+sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2389#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+**Tình huống 2.** Sau các lệnh này, Pod mới nằm ở `Pending`. Hãy làm cho Pod `test1` đạt trạng thái `Running`.
+
+```bash
+sed -i 's#- --kubeconfig=/etc/kubernetes/scheduler.conf#- --kubeconfig=/etc/kubernetes/scheduler.config#' /etc/kubernetes/manifests/kube-scheduler.yaml
+sleep 60
+kubectl run test1 --image=nginx:1.29
+```
+
+**Tình huống 3.** Sau các lệnh này, Deployment `web` không bao giờ có đủ năm Pod. Hãy làm cho nó đạt 5/5.
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment web
+sed -i 's#\(image: registry.k8s.io/kube-controller-manager\):.*#\1:v1.38.999#' /etc/kubernetes/manifests/kube-controller-manager.yaml
+sleep 60
+kubectl scale deployment web --replicas=5
+```
+
+<Solution>
+
+**Tình huống 1.** `kubectl` báo `connection refused`, vì vậy hãy xem container:
+
+```bash
+crictl ps -a --name kube-apiserver
+crictl logs --tail=20 <container-id>
+```
+
+Container cứ exit rồi start lại, nên `ATTEMPT` tăng dần. Log lặp lại dòng `dial tcp 127.0.0.1:2389: connect: connection refused`. Manifest của `etcd` cho biết port thật dành cho client:
+
+```bash
+grep listen-client-urls /etc/kubernetes/manifests/etcd.yaml
+grep etcd-servers /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Đặt lại `--etcd-servers=https://127.0.0.1:2379` trong `kube-apiserver.yaml`, chờ container chạy rồi chạy `kubectl get nodes`.
+
+**Tình huống 2.** Pod không có node và không có event. Đây là dấu hiệu cho thấy lỗi nằm ở scheduler:
+
+```bash
+kubectl get pod test1 -o wide
+kubectl -n kube-system get pods
+kubectl -n kube-system logs kube-scheduler-cp1
+```
+
+`kube-scheduler-cp1` đang ở `CrashLoopBackOff`, và log của nó cho biết `/etc/kubernetes/scheduler.config` không tồn tại. Nếu `kube-scheduler-cp1` vẫn hiển thị `Pending` và chưa có log, hãy chờ một phút rồi chạy lại các lệnh: sau tình huống 1, kubelet có thể cần thêm thời gian để báo trạng thái mới. Sửa flag trong `kube-scheduler.yaml` về `--kubeconfig=/etc/kubernetes/scheduler.conf`. Khi scheduler chạy lại, `test1` được gán node:
+
+```bash
+kubectl get pod test1 -o wide
+```
+
+**Tình huống 3.** Deployment đứng ở 2/5 và không có Pod mới nào xuất hiện. Đây là dấu hiệu cho thấy lỗi nằm ở controller manager:
+
+```bash
+kubectl get deployment web
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-controller-manager-cp1
+```
+
+Pod đang ở `ImagePullBackOff` vì tag `v1.38.999` không tồn tại. Đọc version đúng từ một component khác:
+
+```bash
+grep image: /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Đặt cùng tag đó trong `kube-controller-manager.yaml`, rồi kiểm tra kết quả:
+
+```bash
+kubectl -n kube-system get pods
+kubectl get deployment web
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete pod test1
+kubectl delete deployment web
+```
+
+</Solution>
+
+</Lab>
+
+Trong các tình huống trên, chính câu lệnh đã cho bạn thấy lỗi. Trong kỳ thi bạn chỉ thấy triệu chứng. Script dưới đây giúp bạn luyện điều đó.
+
+<Lab title="Tìm một lỗi ngẫu nhiên trong control plane">
+
+Script chọn một trong sáu lỗi và không cho biết đó là lỗi nào. Nó chỉ sửa các file trong `/etc/kubernetes/manifests` hoặc `/var/lib/kubelet/config.yaml`, và restart kubelet. Trước đó, nó copy toàn bộ các file này sang `/root/break-cp-backup`. Hãy lưu script trên `cp1`, và đừng đọc các dòng có `sed`:
+
+```bash title="/root/break-cp.sh"
+#!/usr/bin/env bash
+# bash break-cp.sh           làm hỏng ngẫu nhiên một phần của control plane
+# bash break-cp.sh 3         lặp lại lỗi 3
+# bash break-cp.sh restore   đưa mọi file về như cũ
+set -eu
+manifests=/etc/kubernetes/manifests
+kubelet=/var/lib/kubelet/config.yaml
+backup=/root/break-cp-backup
+
+if [ "${1:-}" = restore ]; then
+  cp $backup/manifests/* $manifests/
+  cp $backup/config.yaml $kubelet
+  systemctl restart kubelet
+  rm -r $backup
+  exit
+fi
+
+mkdir $backup # dừng ở đây nếu lượt trước chưa chạy "restore"
+cp -r $manifests $kubelet $backup/
+
+case ${1:-$((RANDOM % 6 + 1))} in
+  1) sed -i 's#--client-ca-file=.*#--client-ca-file=/etc/kubernetes/pki/ca.pem#' $manifests/kube-apiserver.yaml ;;
+  2) sed -i 's#^  containers:#   containers:#' $manifests/kube-apiserver.yaml ;;
+  3) sed -i 's#--cert-file=.*#--cert-file=/etc/kubernetes/pki/etcd/serve.crt#' $manifests/etcd.yaml ;;
+  4) sed -i 's#--leader-elect=.*#--leader-elect=yess#' $manifests/kube-scheduler.yaml ;;
+  5) sed -i 's#--service-account-private-key-file=.*#--service-account-private-key-file=/etc/kubernetes/pki/sa.pem#' $manifests/kube-controller-manager.yaml ;;
+  6) sed -i 's#^staticPodPath:.*#staticPodPath: /etc/kubernetes/manifest#' $kubelet
+     systemctl restart kubelet ;;
+esac
+```
+
+Làm việc bằng quyền root trên `cp1`:
+
+1. Làm hỏng control plane bằng `bash /root/break-cp.sh` rồi chờ một phút.
+2. Tìm lỗi và sửa file. Bạn hoàn thành khi `kubectl get nodes` hoạt động, mọi Pod trong `kube-system` đều `Running`, và một Deployment mới tên `check` với hai replica có đủ hai Pod. Sau khi sửa, việc này có thể mất tới ba phút.
+3. So sánh cách sửa của bạn với bản backup. Không có output nghĩa là các file giống hệt như trước:
+
+   ```bash
+   diff -r /root/break-cp-backup/manifests /etc/kubernetes/manifests
+   diff /root/break-cp-backup/config.yaml /var/lib/kubelet/config.yaml
+   ```
+
+4. Xóa Deployment `check` và kết thúc lượt bằng `bash /root/break-cp.sh restore`. Lệnh này đưa mọi file về như cũ, nên cũng giúp được khi bạn bị kẹt. Sau đó bắt đầu lượt tiếp theo.
+
+<Solution>
+
+Nhìn một lần là chưa đủ: component start rồi dừng liên tục có thể đang `Running` đúng lúc bạn nhìn. Lỗi 3 và 5 trong bảng dưới đây là như vậy. Vì vậy hãy luôn đọc cả `ATTEMPT` hoặc `RESTARTS`.
+
+Thứ tự luôn giống nhau. Thử `kubectl get nodes`. Nếu lệnh chạy được, hãy xem các Pod trong `kube-system`. Nếu không, hãy dùng `crictl ps -a` trên node.
+
+| Lỗi | Triệu chứng | Nguyên nhân | Cách sửa |
+| --- | --- | --- | --- |
+| 1 | `kubectl` lỗi. Container `kube-apiserver` ở trạng thái `Exited`. | `crictl logs`: `open /etc/kubernetes/pki/ca.pem: no such file or directory` | `--client-ca-file=/etc/kubernetes/pki/ca.crt` trong `kube-apiserver.yaml` |
+| 2 | `kubectl` lỗi. Không có container `kube-apiserver`. | Log của kubelet: `couldn't parse as pod` kèm tên file | Hai khoảng trắng trước `containers:` trong `kube-apiserver.yaml` |
+| 3 | `kubectl` bị treo hoặc lỗi. `etcd` và `kube-apiserver` start rồi dừng liên tục. | `crictl logs` của `etcd`: `open /etc/kubernetes/pki/etcd/serve.crt: no such file or directory` | `--cert-file=/etc/kubernetes/pki/etcd/server.crt` trong `etcd.yaml` |
+| 4 | `kubectl` hoạt động. Pod mới nằm ở `Pending`, và `kube-scheduler-cp1` ở `CrashLoopBackOff`. | `kubectl logs`: `invalid argument "yess" for "--leader-elect" flag` | `--leader-elect=true` trong `kube-scheduler.yaml` |
+| 5 | `kubectl` hoạt động. Deployment mới không có Pod nào. `kube-controller-manager-cp1` có thể hiển thị `Running` trong vài giây, nhưng `RESTARTS` tăng dần. | `kubectl logs --previous`: `open /etc/kubernetes/pki/sa.pem: no such file or directory` | `--service-account-private-key-file=/etc/kubernetes/pki/sa.key` trong `kube-controller-manager.yaml` |
+| 6 | `kubectl` lỗi. Không có container nào của control plane chạy, nhưng kubelet vẫn `active`. | Log của kubelet: `path does not exist, ignoring` kèm đường dẫn `/etc/kubernetes/manifest` | `staticPodPath: /etc/kubernetes/manifests` trong `/var/lib/kubelet/config.yaml`, rồi `systemctl restart kubelet` |
+
+Với lỗi 5, dòng cuối của log là `leaderelection lost/stopped`. Đó chỉ là hậu quả. Nguyên nhân nằm phía trên vài dòng, ở dòng đầu tiên bắt đầu bằng `E` và nêu tên một controller.
+
+Kiểm tra kết quả sau mỗi lần sửa:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system get pods
+kubectl create deployment check --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment check --timeout=120s
+kubectl delete deployment check
+```
+
+Để luyện lại một lỗi, hãy đưa số của nó cho script, ví dụ `bash /root/break-cp.sh 3`.
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Mỗi task nêu rõ node cần làm việc. Hãy kết nối bằng `ssh`, chuyển sang root bằng `sudo -i`, và copy manifest sang thư mục khác trước khi sửa. Sau khi sửa, hãy chờ `kube-apiserver` chạy lại rồi kiểm tra bằng `kubectl get nodes` trước khi sang task khác. Đừng sửa file thêm lần nữa trong lúc container còn đang start.
+</Callout>
+
+<Lab title="Sửa một file kubeconfig">
+
+Đôi khi cluster vẫn khỏe và chỉ kubeconfig bị sai. Làm việc bằng quyền root trên `cp1` và tạo một bản sao bị hỏng. Đừng đọc dòng `sed`:
+
+```bash
+cp /etc/kubernetes/admin.conf /root/broken.conf
+sed -i -e 's#:6443#:6444#' -e 's#^    user: .*#    user: kubernetes-adm#' /root/broken.conf
+```
+
+File có hai lỗi. Hãy sửa bằng `kubectl config` để lệnh sau liệt kê được các node. Không copy lại `admin.conf`:
+
+```bash
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+<Solution>
+
+Dấu hiệu đầu tiên không phải là một lỗi mà là một câu hỏi:
+
+```text
+Please enter Username:
+```
+
+Dừng `kubectl` bằng Ctrl+C. Nó hỏi vì không có credential nào: context nêu tên một user không có trong file. Liệt kê các user rồi sửa context. Dòng cuối của lỗi tiếp theo cho biết địa chỉ:
+
+```bash
+kubectl --kubeconfig /root/broken.conf config get-users
+kubectl --kubeconfig /root/broken.conf config set-context --current --user=kubernetes-admin
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+```text
+The connection to the server k8s-api:6444 was refused - did you specify the right host or port?
+```
+
+Không có gì lắng nghe trên port 6444. Manifest của API server cho biết port đúng:
+
+```bash
+grep -- --secure-port /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl --kubeconfig /root/broken.conf config set-cluster kubernetes --server=https://k8s-api:6443
+kubectl --kubeconfig /root/broken.conf get nodes
+rm /root/broken.conf
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- `kubectl` không trả lời: `systemctl status kubelet`, `crictl ps -a`, rồi `crictl logs` nếu container đã dừng, hoặc `journalctl -u kubelet` nếu không có container.
+- `kubectl` trả lời nhưng không có gì xảy ra: Pod nằm ở `Pending` (scheduler), hoặc không có Pod mới nào được tạo (controller manager). Hãy xem các Pod trong `kube-system`.
+- Sửa file trong `/etc/kubernetes/manifests`. Kubelet tự tạo lại Pod. Để bản sao ở thư mục khác.
+- Kiểm tra từ trái sang phải: kubelet và containerd, etcd, API server, rồi tới các component còn lại.
+- Kết thúc bằng `kubectl get nodes` và `kubectl -n kube-system get pods`.

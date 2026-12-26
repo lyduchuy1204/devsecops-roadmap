@@ -1,0 +1,372 @@
+---
+title: Debug container đang chạy
+description: Dùng kubectl debug để xem bên trong container không có shell hoặc crash ngay lập tức, đọc file trên node mà không cần đăng nhập, và thử Pod bằng port-forward.
+---
+
+Với hầu hết Pod, `kubectl exec` là đủ. Lệnh này không dùng được khi image không có tool bạn cần, hoặc khi container dừng quá nhanh. Bài này hướng dẫn cách xử lý cả hai trường hợp bằng `kubectl debug`. Bạn cũng học cách xem bên trong một node khi không đăng nhập được vào node đó.
+
+## Trường hợp nào dùng lệnh nào
+
+<Diagram name="debug-choice" />
+
+`kubectl debug` làm được ba việc: thêm một container có sẵn tool vào Pod đang chạy, tạo một bản sao đã chỉnh sửa của Pod, và chạy một Pod trên node. Mỗi phần dưới đây dùng một lỗi có thật để minh họa một việc.
+
+## Image không có tool
+
+nginx trong ví dụ này có một lỗi trong cấu hình. Tạo ConfigMap và Pod:
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-conf
+data:
+  default.conf: |
+    server {
+      listen 127.0.0.1:80;
+      root /usr/share/nginx/html;
+    }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+  - name: app
+    image: nginx:1.29
+    volumeMounts:
+    - name: conf
+      mountPath: /etc/nginx/conf.d
+  volumes:
+  - name: conf
+    configMap:
+      name: web-conf
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+```
+
+<Steps>
+
+### Nhìn ra triệu chứng
+
+Pod đang `Ready` và log không có lỗi nào. Nhưng một Pod khác lại không kết nối được:
+
+```bash
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://$POD_IP
+```
+
+```text
+wget: can't connect to remote host (10.244.2.2): Connection refused
+```
+
+`Connection refused` nghĩa là không có gì lắng nghe ở địa chỉ và port này. Vậy hãy xem trong container có những port nào đang mở. Tool dùng cho câu hỏi này là `netstat -tln`:
+
+```bash
+kubectl exec web -- netstat -tln
+```
+
+```text
+error: Internal error occurred: ... exec: "netstat": executable file not found in $PATH
+```
+
+Image không có `netstat`. Nhiều image được làm nhỏ gọn có chủ đích, có image còn không có cả shell.
+
+### Thêm một container có sẵn tool
+
+```bash
+kubectl debug web -it --image=busybox:1.36 --target=app -- sh -c 'sleep 2; netstat -tln'
+```
+
+```text
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 127.0.0.1:80            0.0.0.0:*               LISTEN
+```
+
+Lệnh này thêm một **ephemeral container** vào Pod: một container tạm thời, dùng image do bạn chọn. Pod vẫn chạy bình thường. Mọi container trong một Pod dùng chung network, nên `netstat` trong container mới thấy được các port của nginx. `--target=app` cho nó thấy cả các process của container `app`. `sleep` cho `kubectl` đủ thời gian kết nối trước khi output được in ra.
+
+Câu trả lời nằm ở cột `Local Address`. nginx chỉ lắng nghe trên `127.0.0.1`, mà địa chỉ này chỉ gọi được từ bên trong Pod. `0.0.0.0:80` hoặc `:::80` thì mới là mọi địa chỉ.
+
+### Sửa rồi kiểm tra
+
+```bash
+sed -i 's/127.0.0.1:80/80/' web.yaml
+kubectl replace --force -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://$POD_IP
+```
+
+Lần này lệnh in ra trang chào mừng của nginx.
+
+</Steps>
+
+Khi không ghi lệnh ở cuối, bạn có một shell trong container mới. Hãy xem thử, ví dụ bằng `ps`, rồi thoát bằng `exit`:
+
+```bash
+kubectl debug web -it --image=busybox:1.36 --target=app
+```
+
+Ephemeral container có những giới hạn sau:
+
+- Bạn không sửa hay xóa được nó. Nó nằm trong danh sách container của Pod cho tới khi Pod bị xóa.
+- Kubelet không bao giờ restart nó.
+- Nó không có port, không có probe và không có resource request.
+- Static Pod không hỗ trợ nó.
+- Bạn cần quyền trên subresource `pods/ephemeralcontainers`. Các role mặc định `edit` và `admin` không có quyền này.
+
+<More title="Thiết lập bảo mật của debug container">
+
+Flag `--profile` chọn một bộ thiết lập bảo mật. Mặc định là `general`.
+
+| `--profile` | Dùng khi |
+| --- | --- |
+| `general` | Bạn không có yêu cầu gì đặc biệt. |
+| `baseline` | Namespace áp dụng Pod Security Standard `baseline`. |
+| `restricted` | Namespace áp dụng Pod Security Standard `restricted`. |
+| `netadmin` | Bạn cần quyền trên network, ví dụ để bắt packet. |
+| `sysadmin` | Bạn cần toàn quyền root. Container chạy ở chế độ privileged. |
+
+Với `restricted`, container không được chạy bằng root, trong khi image `busybox` lại chạy bằng root. Vì vậy hãy chọn image dùng user khác, hoặc đặt `runAsUser` bằng flag `--custom`. Flag này nhận một file chứa một phần container spec. Xem bài [Pod Security Standards](/learn/kubernetes/security/pod-security-standards).
+
+</More>
+
+## Container crash ngay lập tức
+
+Container dừng sau một thoáng thì bạn không kịp xem bên trong. Pod dưới đây là một trường hợp như vậy:
+
+```yaml title="report.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir /data/out 2>/dev/null || exit 4; sleep 3600"]
+```
+
+<Steps>
+
+### Nhìn ra triệu chứng
+
+Tạo Pod, chờ khoảng 20 giây rồi đọc các dấu vết:
+
+```bash
+kubectl apply -f report.yaml
+```
+
+```bash
+kubectl get pod report
+kubectl logs report
+kubectl get pod report -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+```
+
+```text
+NAME     READY   STATUS   RESTARTS      AGE
+report   0/1     Error    2 (19s ago)   20s
+4
+```
+
+Log trống, còn exit code 4 chỉ là con số do chương trình tự chọn. `kubectl exec` cũng không giúp được, vì không có container nào đang chạy.
+
+### Tạo một bản sao chạy liên tục
+
+```bash
+kubectl debug report --copy-to=report-debug --container=app -- sleep 3600
+kubectl wait --for=condition=Ready pod/report-debug --timeout=60s
+```
+
+Lệnh này tạo Pod thứ hai tên `report-debug`. Nó là bản sao của `report`, nhưng container `app` chạy `sleep 3600` thay cho command của mình. Bây giờ hãy tự tay chạy bước đầu tiên của command gốc:
+
+```bash
+kubectl exec report-debug -- mkdir /data/out
+```
+
+```text
+mkdir: can't create directory '/data/out': No such file or directory
+```
+
+Chương trình muốn ghi vào `/data`, mà image không có thư mục này. Pod cần một volume ở đó.
+
+### Sửa rồi kiểm tra
+
+```yaml title="report.yaml" {11-16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir /data/out 2>/dev/null || exit 4; sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    emptyDir: {}
+```
+
+```bash
+kubectl replace --force -f report.yaml
+kubectl wait --for=condition=Ready pod/report --timeout=60s
+kubectl delete pod report-debug
+```
+
+</Steps>
+
+Bản sao không có label và không có probe. Nhờ vậy không Service nào gửi traffic tới nó, không probe nào restart nó, và Pod gốc vẫn giữ nguyên. Khi xong việc, hãy luôn xóa bản sao.
+
+`--copy-to` còn thay đổi được những thứ khác:
+
+| Flag đứng sau `--copy-to=<name>` | Bản sao |
+| --- | --- |
+| `--container=app -- sleep 3600` | chạy một command khác trong container `app` |
+| `--set-image=app=busybox:1.36` | chạy một image khác trong container `app` |
+| `--image=busybox:1.36 --share-processes -it` | có thêm một container thấy được mọi process của Pod |
+
+## Lỗi nằm trên node
+
+Khi đích là một node, `kubectl debug` tạo một Pod trên node đó. File system của node nằm ở `/host`. Lệnh sau đọc một file của `kind-worker` mà không cần đăng nhập:
+
+```bash
+kubectl debug node/kind-worker -it --image=busybox:1.36 -- sh -c 'sleep 2; grep staticPodPath /host/var/lib/kubelet/config.yaml'
+```
+
+```text
+staticPodPath: /etc/kubernetes/manifests
+```
+
+Container này dùng luôn network và các process của node, nên `netstat` và `ps` cho thấy thông tin của node chứ không phải của một Pod. Nó không chạy ở chế độ privileged. Với những lệnh cần toàn quyền, như `chroot /host`, hãy thêm `--profile=sysadmin`.
+
+Chạy xong lệnh, Pod vẫn còn đó. Tên của nó bắt đầu bằng `node-debugger-`:
+
+```bash
+kubectl get pods
+kubectl delete $(kubectl get pods -o name | grep node-debugger)
+```
+
+## Thử một Pod từ máy của bạn
+
+`kubectl port-forward` nối một port trên máy của bạn với một port của Pod. Traffic đi qua API server, nên không cần Service hay Ingress. Chạy lệnh này ở một terminal:
+
+```bash
+kubectl port-forward pod/web 8080:80
+```
+
+Gửi request từ terminal thứ hai, sau đó dừng lệnh đầu bằng Ctrl+C:
+
+```bash
+curl -I http://localhost:8080/
+```
+
+Nếu request này lỗi, hãy tìm tiếp trong Pod. Nếu nó chạy được thì vẫn chưa chắc các Pod khác gọi được ứng dụng. `port-forward` kết nối từ bên trong Pod, nên nó dùng được cả khi ứng dụng chỉ lắng nghe trên `127.0.0.1`. Vì vậy hãy gọi thêm IP của Pod từ một Pod khác, như ở đầu bài:
+
+- **Pod khác không gọi được.** Ứng dụng chỉ lắng nghe trên `127.0.0.1`, hoặc một NetworkPolicy đang chặn.
+- **Pod khác gọi được, nhưng gọi qua Service thì không.** Ứng dụng vẫn ổn, và lỗi nằm ở Service. Hãy sang bài [Troubleshoot Service và networking](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking).
+
+Xóa các ví dụ:
+
+```bash
+kubectl delete -f web.yaml -f report.yaml
+```
+
+<Callout type="exam">
+Khi thi, hãy thử `kubectl exec` trước. Chỉ dùng `kubectl debug` khi thấy lỗi `executable file not found in $PATH`. Bạn không cần nhớ các flag: `kubectl debug --help` mở đầu bằng ví dụ đầy đủ cho cả ba trường hợp.
+</Callout>
+
+## Thực hành
+
+<Lab title="Xem bên trong một container không có shell và một node">
+
+Image của CoreDNS chỉ chứa chính chương trình đó. Hãy dùng một Pod CoreDNS trong cluster luyện tập:
+
+1. Cho thấy `kubectl exec` không start được shell trong container `coredns`.
+2. Tìm các TCP port mà CoreDNS lắng nghe. Ghi danh sách vào `/tmp/coredns-ports.txt`.
+3. Đọc dòng `staticPodPath` trong file `/var/lib/kubelet/config.yaml` của một worker node. Không đăng nhập vào node. Ghi dòng đó vào `/tmp/static-pod-path.txt`.
+4. Dùng `crictl` trên node của Pod để đọc log của container `coredns`, rồi ghi log vào `/tmp/coredns.log` trên máy của bạn. Sau đó tìm `runtimeType` của container này bằng `crictl inspect`. Giá trị này cho biết containerd dùng runtime nào để chạy container.
+5. Xóa các debug container và Pod mà bạn đã tạo.
+
+<Solution>
+
+Lấy tên của một Pod CoreDNS rồi thử mở shell:
+
+```bash
+POD=$(kubectl get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n kube-system $POD -- sh
+```
+
+Lỗi kết thúc bằng `exec: "sh": executable file not found in $PATH`. Vì vậy bạn phải tự mang tool vào. Khi không có `-it`, `kubectl debug` không chờ, và output nằm trong log của debug container. `-c ports` đặt tên cho container này:
+
+```bash
+kubectl debug -n kube-system $POD --image=busybox:1.36 --target=coredns -c ports -- netstat -tln
+kubectl logs -n kube-system $POD -c ports > /tmp/coredns-ports.txt
+cat /tmp/coredns-ports.txt
+```
+
+```text
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 :::8080                 :::*                    LISTEN
+tcp        0      0 :::8181                 :::*                    LISTEN
+tcp        0      0 :::9153                 :::*                    LISTEN
+tcp        0      0 :::53                   :::*                    LISTEN
+```
+
+Nếu `kubectl logs` báo `ContainerCreating`, hãy chờ vài giây rồi chạy lại. CoreDNS trả lời DNS trên port 53. Các port còn lại phục vụ metric (9153) và probe (8080 và 8181).
+
+Với node, `kubectl debug` tạo một Pod và mount file system của node tại `/host`. Lệnh thứ hai cho biết tên của Pod này. Hãy thay `kind-worker` nếu node của bạn có tên khác, và đọc log khi Pod đã `Completed`:
+
+```bash
+kubectl debug node/kind-worker --image=busybox:1.36 -- grep staticPodPath /host/var/lib/kubelet/config.yaml
+kubectl get pods
+kubectl logs <node-debugger-pod> > /tmp/static-pod-path.txt
+cat /tmp/static-pod-path.txt
+```
+
+File chứa `staticPodPath: /etc/kubernetes/manifests`.
+
+Với task 4, trước tiên hãy tìm node của Pod:
+
+```bash
+kubectl get pod -n kube-system $POD -o jsonpath='{.spec.nodeName}{"\n"}'
+```
+
+Trên cluster kind, `docker exec` chạy `crictl` trên node này. Trên máy kubeadm, hãy dùng `ssh NODE sudo crictl ...`. Lệnh đầu có thể liệt kê hai container CoreDNS. Hãy lấy ID ở dòng có tên Pod của bạn:
+
+```bash
+docker exec <node> crictl ps --name coredns
+docker exec <node> crictl inspect <container-id> | grep runtimeType
+docker exec <node> crictl logs <container-id> > /tmp/coredns.log 2>&1
+```
+
+```text
+    "runtimeType": "io.containerd.runc.v2",
+```
+
+Ephemeral container tồn tại cho tới khi Pod của nó bị xóa. Hãy xóa cả hai Pod. Deployment của CoreDNS sẽ tạo một Pod mới:
+
+```bash
+kubectl delete pod <node-debugger-pod>
+kubectl delete pod -n kube-system $POD
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- `kubectl exec` cần một container đang chạy và một image có sẵn tool.
+- `kubectl debug <pod> -it --image=... --target=<container>` thêm một ephemeral container có tool của bạn. Container này tồn tại cho tới khi Pod bị xóa.
+- `kubectl debug <pod> --copy-to=<name> --container=<container> -- sleep 3600` tạo một bản sao chạy liên tục, để bạn tự tay thử command gốc.
+- `kubectl debug node/<name>` chạy một Pod trên node, với file system của node nằm ở `/host`.
+- `kubectl port-forward` thử một Pod mà không cần Service. Khi xong việc, hãy xóa các bản sao và các Pod trên node.

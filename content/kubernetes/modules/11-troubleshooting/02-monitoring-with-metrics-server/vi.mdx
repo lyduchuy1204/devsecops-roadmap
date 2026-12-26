@@ -1,292 +1,263 @@
 ---
 title: Monitoring với Metrics Server
-description: Cài metrics-server, đọc mức dùng CPU và memory bằng kubectl top, so sánh với requests và limits, và xử lý khi Metrics API không khả dụng.
+description: Cài metrics-server và sửa lỗi của nó, tìm Pod hoặc node dùng nhiều CPU, memory nhất bằng kubectl top, và so sánh mức dùng với request.
 ---
 
-Cluster không cho bạn biết các Pod dùng bao nhiêu CPU và memory cho tới khi bạn cài **metrics-server**. Addon nhỏ này thu thập mức dùng hiện tại từ mọi node rồi cung cấp qua Kubernetes API. Cả `kubectl top` lẫn HorizontalPodAutoscaler đều đọc dữ liệu từ nó.
+Các Pod của bạn thật sự dùng bao nhiêu CPU và memory? Một cluster mới dựng không trả lời được câu này. Addon **metrics-server** cung cấp câu trả lời cho `kubectl top` và HorizontalPodAutoscaler (HPA). Trong bài này, bạn cài metrics-server, sửa lỗi mà nó gặp trên hầu hết cluster luyện tập, rồi tìm Pod dùng nhiều CPU nhất.
 
-## Resource metrics pipeline
-
-Số liệu đi qua bốn component rồi mới tới các client như `kubectl top`:
+## Từ container tới kubectl top
 
 <Diagram name="resource-metrics-pipeline" />
 
-1. **cAdvisor** được tích hợp sẵn trong kubelet. Nó đọc mức dùng CPU và memory của từng container từ cgroups của node.
-2. **Kubelet** cung cấp các số liệu này trên HTTPS port của nó (10250), tại path `/metrics/resource`.
-3. **metrics-server** hỏi từng kubelet để lấy số liệu. Với manifest chính thức, nó làm việc này mỗi 15 giây. Nó chỉ giữ giá trị mới nhất, và giữ trong memory.
-4. metrics-server đăng ký **Metrics API** (`metrics.k8s.io`) bằng một APIService object. `kube-apiserver` chuyển tiếp mọi request tới API group này sang Pod metrics-server. Cơ chế này gọi là aggregation layer, xem bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces).
-5. `kubectl top`, HorizontalPodAutoscaler và VerticalPodAutoscaler truy vấn Metrics API giống như mọi Kubernetes API khác.
+Số liệu đi qua bốn bước:
 
-API trả về hai giá trị cho mỗi node và mỗi container:
+1. **cAdvisor**, một phần của kubelet, đo CPU và memory của từng container trên node.
+2. Kubelet đưa các số liệu này ra ở HTTPS port 10250.
+3. metrics-server hỏi mọi kubelet, cứ 15 giây một lần. Nó chỉ giữ số liệu mới nhất, và giữ trong memory.
+4. metrics-server thêm **Metrics API** (`metrics.k8s.io`) vào API server. `kubectl top` và HPA đọc API này.
 
-- **CPU**: mức dùng trung bình trong một khoảng thời gian ngắn, tính theo đơn vị CPU. `250m` nghĩa là một phần tư core.
-- **Memory**: working set tại thời điểm thu thập, tính bằng byte. Working set là phần memory mà kernel không thể giải phóng khi bị thiếu memory.
+Khi `kubectl top` báo lỗi, một trong các bước trên đang hỏng. Phần tiếp theo cho bạn thấy trường hợp hỏng ở bước 3.
 
-## Cài metrics-server
+## Cài metrics-server và sửa lỗi
 
-kubeadm và kind không cài metrics-server. Một số bản phân phối cluster đã có sẵn addon này. Hãy kiểm tra trước:
-
-```bash
-kubectl get deployment metrics-server -n kube-system
-```
-
-Nếu Deployment chưa tồn tại, hãy cài bản release hiện tại theo một trong các cách sau.
-
-<Tabs labels={["Manifest", "Helm", "minikube"]}>
-<Tab>
-
-```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-```
-
-Manifest này tạo một Deployment và một Service tên `metrics-server` trong namespace `kube-system`, các RBAC object và APIService.
-
-</Tab>
-<Tab>
-
-```bash
-helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
-helm upgrade --install metrics-server metrics-server/metrics-server --namespace kube-system
-```
-
-Xem bài [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) để biết các lệnh Helm.
-
-</Tab>
-<Tab>
-
-```bash
-minikube addons enable metrics-server
-```
-
-</Tab>
-</Tabs>
-
-### Certificate của kubelet trong lab cluster
-
-metrics-server kết nối tới từng kubelet qua TLS và kiểm tra certificate của kubelet bằng cluster CA. Trên cluster dựng bằng kubeadm, serving certificate của kubelet mặc định là self-signed, nên bước kiểm tra này thất bại. Khi đó Pod metrics-server cứ ở mức `0/1` Ready, và log của nó có các lỗi `x509`. Cluster kind cũng gặp tình trạng tương tự, vì kind dùng kubeadm.
-
-Với lab cluster, hãy cho metrics-server bỏ qua bước kiểm tra bằng flag `--kubelet-insecure-tls`. Nếu bạn đã cài metrics-server trong bài Autoscaling hoặc bài về Helm, nó đã có flag này và bạn bỏ qua các lệnh dưới đây:
-
-```bash
-kubectl patch deployment metrics-server -n kube-system --type=json \
-  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-```
-
-Với Helm, truyền flag này dưới dạng một chart value:
-
-```bash
-helm upgrade --install metrics-server metrics-server/metrics-server \
-  --namespace kube-system --set 'args={--kubelet-insecure-tls}'
-```
-
-<Callout type="warning" title="Chỉ dùng cho lab cluster">
-`--kubelet-insecure-tls` tắt bước kiểm tra certificate của kubelet. Tài liệu của metrics-server ghi rõ flag này chỉ dành cho mục đích test. Ở production, hãy cấp cho mỗi kubelet một serving certificate do cluster CA ký (`serverTLSBootstrap: true` trong cấu hình kubelet, sau đó approve các certificate request). Xem bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates).
-</Callout>
-
-### Kiểm tra kết quả cài đặt
-
-metrics-server cần khoảng 30 giây mới Ready. Hãy chờ rollout xong rồi kiểm tra Deployment và APIService:
-
-```bash
-kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
-kubectl get deployment metrics-server -n kube-system
-```
-
-```text
-NAME             READY   UP-TO-DATE   AVAILABLE   AGE
-metrics-server   1/1     1            1           39s
-```
-
-```bash
-kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
-```
-
-```text
-NAME                              SERVICE                      AVAILABLE   AGE
-v1beta1.metrics.k8s.io            kube-system/metrics-server   True        39s
-```
-
-APIService phải hiển thị `True` ở cột `AVAILABLE`. Ngay sau rollout, nó có thể vẫn là `False (FailedDiscoveryCheck)`. Hãy chạy lại lệnh cuối sau vài giây. Các metric đầu tiên xuất hiện sau đó một lúc.
-
-<Callout type="note" title="Version của Metrics API">
-Manifest của metrics-server v0.9 đăng ký APIService `v1beta1.metrics.k8s.io`. Tài liệu Kubernetes cho v1.38 mô tả Metrics API là stable với version `metrics.k8s.io/v1`. Đừng gõ version theo trí nhớ. Hãy liệt kê các version mà cluster của bạn đang phục vụ bằng `kubectl get --raw /apis/metrics.k8s.io`.
-</Callout>
-
-## Đọc mức dùng bằng kubectl top
+kind và kubeadm không cài sẵn metrics-server. Hãy hỏi mức dùng của các node:
 
 ```bash
 kubectl top nodes
 ```
 
 ```text
-NAME      CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
-cp1       182m         9%       1420Mi          37%
-worker1   95m          4%       870Mi           22%
-worker2   611m         30%      1932Mi          50%
-```
-
-Các cột phần trăm so sánh mức dùng với tài nguyên **allocatable** của node. Thêm `--show-capacity` để so sánh với toàn bộ capacity.
-
-Tạo hai Pod cho các lệnh tiếp theo và chờ khoảng một phút, tới khi chúng có metric:
-
-```bash
-kubectl create namespace demo
-kubectl -n demo run web-1 --image=nginx:1.29 --labels=app=web
-kubectl -n demo run web-2 --image=nginx:1.29 --labels=app=web
-```
-
-Các lệnh dùng tên node `worker1`. Hãy dùng tên node lấy từ `kubectl get nodes`.
-
-```bash
-# Pod trong namespace hiện tại, trong một namespace, trong mọi namespace
-kubectl top pods
-kubectl top pods -n demo
-kubectl top pods -A
-
-# Từng container của các Pod
-kubectl top pods -n demo --containers
-
-# Mức dùng cao nhất đứng đầu
-kubectl top pods -n demo --sort-by=cpu
-kubectl top pods -A --sort-by=memory
-
-# Chỉ các Pod có một label
-kubectl top pods -n demo -l app=web
-
-# Các Pod trên một node
-kubectl top pods -A --field-selector spec.nodeName=worker1
-
-# Output không có dòng header, dùng cho script
-kubectl top pods -n demo --sort-by=cpu --no-headers
-```
-
-```text
-NAME    CPU(cores)   MEMORY(bytes)
-web-1   412m         96Mi
-web-2   38m          91Mi
-```
-
-`--sort-by` nhận giá trị `cpu` hoặc `memory` và đặt giá trị cao nhất lên đầu. `kubectl top nodes` cũng nhận `--sort-by` và `-l`. Pod vừa mới start thì chưa có metric. `kubectl top pods` bỏ Pod đó khỏi danh sách mà không báo gì, còn `kubectl top pod <name>` trả về lỗi. Nếu chưa Pod nào có metric, bạn thấy `error: metrics not available yet`. Hãy chờ rồi chạy lại lệnh.
-
-<Callout type="exam">
-Các task kiểu "tìm Pod có mức dùng CPU cao nhất" cần ba thứ: đúng namespace (`-n` hoặc `-A`), label selector mà task nêu (`-l`), và `--sort-by=cpu` hoặc `--sort-by=memory`. Hãy đọc task hai lần để biết task hỏi CPU hay memory, và chỉ ghi đúng thứ được yêu cầu, thường là tên Pod. Nếu `kubectl top` trả về lỗi, hãy kiểm tra Deployment metrics-server trước khi tốn thời gian vào việc khác.
-</Callout>
-
-## So sánh mức dùng với requests và limits
-
-`kubectl top` cho biết container **đang dùng** bao nhiêu. Requests và limits cho biết container **đã xin** bao nhiêu và **được phép dùng** tới đâu. Bạn cần cả hai góc nhìn. Bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giải thích các field này.
-
-In requests và limits của một Pod bên cạnh mức dùng của nó:
-
-```bash
-kubectl top pod web-1 -n demo --containers
-kubectl get pod web-1 -n demo -o custom-columns='NAME:.metadata.name,CPU_REQ:.spec.containers[*].resources.requests.cpu,CPU_LIM:.spec.containers[*].resources.limits.cpu,MEM_REQ:.spec.containers[*].resources.requests.memory,MEM_LIM:.spec.containers[*].resources.limits.memory'
-```
-
-`<none>` nghĩa là Pod không đặt giá trị đó. Hai Pod ví dụ không có requests và cũng không có limits.
-
-| Điều bạn thấy | Ý nghĩa |
-| --- | --- |
-| Mức dùng thấp hơn nhiều so với request | Pod giữ chỗ phần capacity mà nó không dùng. Các Pod khác có thể bị `Pending` dù node trông có vẻ rảnh. |
-| Mức dùng CPU chạm limit | Container bị throttle và ứng dụng chậm đi. |
-| Mức dùng memory gần limit | Container sắp bị kill với reason `OOMKilled`. |
-| Mức dùng cao hơn nhiều so với request | Node có thể cạn tài nguyên, và Pod này nằm trong nhóm bị evict sớm. |
-
-Với một node, `kubectl describe node` cộng requests và limits của mọi Pod trên node đó:
-
-```bash
-kubectl describe node worker1
-```
-
-```text
-Allocated resources:
-  (Total limits may be over 100 percent, i.e., overcommitted.)
-  Resource           Requests      Limits
-  --------           --------      ------
-  cpu                1650m (82%)   2 (100%)
-  memory             1090Mi (28%)  2Gi (53%)
-```
-
-Khối này không phải là mức dùng. Scheduler chỉ nhìn vào requests. Với scheduler, một node có CPU requests ở mức 82% là gần đầy, kể cả khi `kubectl top nodes` cho thấy mức dùng thực tế chỉ là 4%.
-
-Xóa các Pod ví dụ:
-
-```bash
-kubectl delete namespace demo
-```
-
-## Node condition và pressure
-
-Kubelet theo dõi tài nguyên của node và báo kết quả dưới dạng các condition. `kubectl describe node` liệt kê chúng trong khối `Conditions`.
-
-| Condition | `True` nghĩa là |
-| --- | --- |
-| `Ready` | Node healthy và nhận Pod. `False` hoặc `Unknown` nghĩa là có sự cố. |
-| `MemoryPressure` | Node sắp hết memory. |
-| `DiskPressure` | Node sắp hết dung lượng đĩa. |
-| `PIDPressure` | Có quá nhiều process chạy trên node. |
-| `NetworkUnavailable` | Network của node chưa được cấu hình đúng. |
-
-Hiển thị condition của mọi node trong một bảng:
-
-```bash
-kubectl get nodes -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEMORY:.status.conditions[?(@.type=="MemoryPressure")].status,DISK:.status.conditions[?(@.type=="DiskPressure")].status,PID:.status.conditions[?(@.type=="PIDPressure")].status'
-```
-
-Khi một pressure condition có giá trị `True`, kubelet bắt đầu evict Pod để giải phóng tài nguyên, và control plane thêm một taint vào node để Pod mới không được schedule lên đó. Bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes) trình bày về eviction và cách sửa một node.
-
-## Những việc metrics-server không làm
-
-metrics-server được xây dựng cho autoscaling, không phải cho monitoring. Nó chỉ giữ giá trị mới nhất, nên không có lịch sử, không có biểu đồ và không có alert. Nó chỉ báo CPU và memory. Trang của dự án nói rõ không nên dùng metrics-server làm nguồn dữ liệu cho hệ thống monitoring. Để có monitoring đầy đủ, các cluster chạy thêm một pipeline thứ hai, phổ biến nhất là Prometheus. Pipeline này thu thập nhiều metric hơn hẳn từ kubelet và từ ứng dụng, rồi lưu chúng theo thời gian.
-
-## Troubleshooting: Metrics API not available
-
-Triệu chứng thường gặp là lỗi sau:
-
-```text
 error: Metrics API not available
 ```
 
-Hãy kiểm tra lần lượt từ Deployment, tới APIService, rồi tới log:
+Nếu bạn thấy một bảng có các node, metrics-server vẫn đang chạy từ bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling) hoặc từ bài về Helm. Khi đó bạn chỉ cần đọc phần này. Muốn tự làm từ đầu thì gỡ metrics-server trước. Lệnh thứ nhất dành cho bản cài bằng `kubectl apply`, lệnh thứ hai dành cho bản cài bằng Helm:
+
+- `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`
+- `helm uninstall metrics-server -n kube-system`
 
 <Steps>
 
-### Kiểm tra Deployment
+### Cài đặt
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+```
+
+Manifest này tạo một Deployment trong `kube-system`, một Service, các quyền mà metrics-server cần, và một APIService object để thêm Metrics API vào API server.
+
+Chờ một phút rồi xem Deployment:
 
 ```bash
 kubectl get deployment metrics-server -n kube-system
 ```
 
-Không có Deployment nghĩa là metrics-server chưa được cài. `0/1` ở cột `READY` thường có nghĩa là Pod đang chạy nhưng không qua được readiness probe.
-
-### Kiểm tra APIService
-
-```bash
-kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
+```text
+NAME             READY   UP-TO-DATE   AVAILABLE   AGE
+metrics-server   0/1     1            0           60s
 ```
 
-Cột `AVAILABLE` cho biết lý do. `False (MissingEndpoints)` nghĩa là không có Pod metrics-server nào Ready. `False (FailedDiscoveryCheck)` nghĩa là API server không kết nối được tới Pod. Lệnh `kubectl describe apiservice` kèm tên ở cột đầu tiên sẽ in ra message đầy đủ.
+`0/1` nghĩa là Pod đang chạy nhưng chưa Ready. `kubectl top nodes` vẫn in ra lỗi như cũ.
 
 ### Đọc log
 
+Pod đang chạy thì có log. Hãy lấy lỗi gần nhất:
+
 ```bash
-kubectl logs -n kube-system deployment/metrics-server
+kubectl logs -n kube-system deployment/metrics-server | grep "Failed to scrape" | tail -n 1
+```
+
+```text
+E1226 08:15:12.787544       1 scraper.go:149] "Failed to scrape node" err="Get \"https://172.18.0.2:10250/metrics/resource\": tls: failed to verify certificate: x509: cannot validate certificate for 172.18.0.2 because it doesn't contain any IP SANs" node="kind-worker"
+```
+
+"Scrape" là lấy số liệu từ một kubelet. metrics-server tới được port 10250 nhưng không chấp nhận certificate của kubelet. Trên cluster kubeadm và kind, kubelet tự tạo certificate này, nên certificate không do cluster CA ký.
+
+### Sửa lỗi
+
+Trên cluster luyện tập, hãy cho metrics-server bỏ qua bước kiểm tra certificate. Lệnh sau thêm một argument vào container:
+
+```bash
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+### Kiểm tra kết quả
+
+Pod mới cần khoảng 30 giây mới Ready:
+
+```bash
+kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
+kubectl get apiservices | grep -E 'NAME|metrics.k8s.io'
+```
+
+```text
+NAME                              SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io            kube-system/metrics-server   True        84s
+```
+
+Cột `AVAILABLE` phải là `True`. Nếu vẫn là `False`, hãy chạy lại lệnh cuối sau vài giây. Sau đó hỏi lại:
+
+```bash
+kubectl top nodes
+```
+
+```text
+NAME                 CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+kind-control-plane   86m          2%       537Mi           3%
+kind-worker          23m          0%       154Mi           0%
+kind-worker2         27m          0%       125Mi           0%
 ```
 
 </Steps>
 
-| Điều bạn thấy | Nguyên nhân | Cách sửa |
-| --- | --- | --- |
-| Lỗi `x509` trong log, Pod `0/1` | Certificate của kubelet không do cluster CA ký. | Lab: thêm `--kubelet-insecure-tls`. Production: dùng kubelet serving certificate đã được ký. |
-| `dial tcp <node-ip>:10250: i/o timeout` trong log | metrics-server không kết nối được tới port của kubelet. | Mở port 10250 giữa các node. Kiểm tra firewall và CNI plugin. |
-| APIService `False (FailedDiscoveryCheck)` | Control plane không kết nối được tới Pod metrics-server. | Kiểm tra Pod network giữa control plane node và Pod. |
-| `<unknown>` ở một node trong `kubectl top nodes` | Kubelet của node đó không phản hồi. | Kiểm tra node và kubelet của nó. |
+<Callout type="warning" title="Chỉ dùng cho cluster luyện tập">
+`--kubelet-insecure-tls` tắt một bước kiểm tra bảo mật. Ở production, cluster CA ký certificate cho các kubelet. Bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates) hướng dẫn cách làm.
+</Callout>
 
-Để kiểm tra phía kubelet mà không cần metrics-server, hãy hỏi kubelet thông qua API server:
+<More title="Cài bằng Helm hoặc trên minikube">
+
+Với Helm, truyền argument qua một value của chart:
 
 ```bash
-kubectl get --raw /api/v1/nodes/worker1/proxy/metrics/resource
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system --set 'args={--kubelet-insecure-tls}'
 ```
+
+Trên minikube, metrics-server là một addon:
+
+```bash
+minikube addons enable metrics-server
+```
+
+</More>
+
+## Tìm Pod dùng nhiều nhất
+
+Tạo hai Pod. `busy` chạy một vòng lặp vô tận và được dùng tối đa một phần năm CPU core. `web` gần như không làm gì:
+
+```yaml title="usage.yaml" {13-19}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: busy
+  namespace: demo
+  labels:
+    tier: backend
+spec:
+  containers:
+  - name: main
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do :; done"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    tier: frontend
+spec:
+  containers:
+  - name: main
+    image: nginx:1.29
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f usage.yaml
+```
+
+Pod mới chưa có số liệu. Hãy chờ khoảng một phút, rồi sắp xếp các Pod theo CPU:
+
+```bash
+kubectl top pods -n demo --sort-by=cpu
+```
+
+```text
+NAME   CPU(cores)   MEMORY(bytes)
+busy   200m         0Mi
+web    0m           4Mi
+```
+
+Pod dùng nhiều nhất nằm ở dòng đầu tiên. `m` là một phần nghìn CPU core, nên `200m` là một phần năm core.
+
+Pod chưa có số liệu sẽ không có trong danh sách, và `kubectl` không báo gì về Pod đó. Nếu cả danh sách đều trống, bạn thấy `error: metrics not available yet`. Trong cả hai trường hợp, hãy chờ rồi thử lại.
+
+`kubectl top` còn trả lời được những câu hỏi sau:
+
+| Câu hỏi | Lệnh |
+| --- | --- |
+| Pod nào dùng nhiều memory nhất trong cả cluster? | `kubectl top pods -A --sort-by=memory` |
+| Pod nào dùng nhiều nhất trong số các Pod có một label? | `kubectl top pods -n demo -l tier=backend --sort-by=cpu` |
+| Container nào trong các Pod? | `kubectl top pods -n demo --containers` |
+| Pod nào trên một node? | `kubectl top pods -A --field-selector spec.nodeName=kind-worker` |
+| Node nào dùng nhiều memory nhất? | `kubectl top nodes --sort-by=memory` |
+
+Khi viết script, thêm `--no-headers` để bỏ dòng đầu tiên. Trong `kubectl top nodes`, các cột phần trăm so với lượng CPU và memory mà node dành cho Pod (allocatable).
+
+<Callout type="exam">
+Task "tìm Pod dùng nhiều CPU nhất" cần ba thứ: namespace (`-n` hoặc `-A`), label mà task nêu (`-l`), và `--sort-by=cpu` hoặc `--sort-by=memory`. Hãy đọc kỹ xem task hỏi CPU hay memory. Chỉ ghi đúng thứ mà task yêu cầu, thường là tên Pod.
+</Callout>
+
+## Mức dùng khác với request
+
+`kubectl top` cho biết container đang dùng bao nhiêu. Request cho biết scheduler giữ chỗ bao nhiêu cho container, còn limit cho biết container được dùng tối đa bao nhiêu. `busy` xin `100m` nhưng đang dùng `200m`. Hãy xem phần đã được giữ chỗ trên node của nó:
+
+```bash
+NODE=$(kubectl get pod busy -n demo -o jsonpath='{.spec.nodeName}')
+kubectl describe node $NODE | grep -A 8 "Allocated resources"
+```
+
+```text
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests   Limits
+  --------           --------   ------
+  cpu                200m (5%)  200m (5%)
+  memory             82Mi (0%)  64Mi (0%)
+```
+
+Khối này cộng request và limit của mọi Pod trên node. Con số `200m` ở cột `Requests` gồm `100m` của `busy` và `100m` của network plugin. Khối này không nói gì về mức dùng. Scheduler chỉ nhìn vào request. Vì vậy một Pod mới có thể nằm ở `Pending` với lỗi `Insufficient cpu`, trong khi `kubectl top nodes` cho thấy node đang rảnh.
+
+So sánh hai con số để tìm ra request hoặc limit đặt sai:
+
+| Điều bạn thấy | Ý nghĩa |
+| --- | --- |
+| Mức dùng thấp hơn request rất nhiều. | Pod giữ phần tài nguyên mà Pod khác có thể dùng. |
+| Mức dùng CPU nằm sát limit. | Container bị làm chậm lại (throttled). |
+| Mức dùng memory tiến gần limit. | Container sắp bị kill (`OOMKilled`). |
+| Mức dùng cao hơn request rất nhiều. | Khi node cạn memory, Pod này nằm trong nhóm bị evict đầu tiên. |
+
+Bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giải thích các field này.
+
+Xóa hai Pod:
+
+```bash
+kubectl delete namespace demo
+```
+
+## Khi không có số liệu
+
+Hãy xem Deployment trước, rồi tới log, rồi tới APIService. Bảng này dùng để tra cứu:
+
+| Điều bạn thấy | Nguyên nhân | Cách sửa |
+| --- | --- | --- |
+| Không có Deployment `metrics-server` | metrics-server chưa được cài. | Cài nó. |
+| Pod `0/1`, log có `x509` | Certificate của kubelet là self-signed. | Thêm `--kubelet-insecure-tls` trên cluster luyện tập. |
+| Pod `0/1`, log có `dial tcp <node-ip>:10250: i/o timeout` | metrics-server không tới được kubelet. | Mở port 10250 trong firewall giữa các node. |
+| APIService `False (MissingEndpoints)` | Không có Pod metrics-server nào Ready. | Đọc log của Pod. |
+| APIService `False (FailedDiscoveryCheck)` | API server không tới được Pod. | Kiểm tra Pod network của control plane node. |
+| `<unknown>` ở một node trong `kubectl top nodes` | Kubelet của node đó không trả lời. | [Troubleshoot node đó](/learn/kubernetes/troubleshooting/troubleshoot-nodes). |
+
+metrics-server chỉ biết số liệu mới nhất. Nó không có lịch sử, không có biểu đồ, không có alert, và chính dự án này khuyên không dùng nó làm nguồn dữ liệu cho monitoring. Để monitoring, các cluster chạy thêm một hệ thống thứ hai, phổ biến nhất là Prometheus.
 
 ## Thực hành
 
@@ -418,8 +389,8 @@ kubectl delete namespace metrics-lab
 
 ## Tóm tắt
 
-- cAdvisor trong kubelet đo các container, metrics-server thu thập số liệu từ mọi kubelet, còn `kube-apiserver` cung cấp chúng dưới dạng Metrics API (`metrics.k8s.io`).
-- `kubectl top nodes` và `kubectl top pods` cần metrics-server. Các flag hữu ích là `--containers`, `-A`, `-l`, `--sort-by=cpu|memory` và `--no-headers`.
-- `kubectl top` cho biết mức dùng. `kubectl describe node` cho biết tổng requests và limits. Scheduler tính theo requests chứ không theo mức dùng thực tế.
-- Khi Metrics API không khả dụng, hãy kiểm tra Deployment metrics-server, APIService và log. Trên lab cluster dựng bằng kubeadm hoặc kind, cách sửa thường gặp là `--kubelet-insecure-tls`.
-- metrics-server không có lịch sử. Hãy dùng một hệ thống monitoring như Prometheus để có biểu đồ và alert.
+- Kubelet đo các container, metrics-server thu thập số liệu, còn `kubectl top` đọc chúng qua Metrics API.
+- Gặp `error: Metrics API not available`, hãy xem Deployment `metrics-server` rồi đọc log của nó. Trên cluster luyện tập dựng bằng kind hoặc kubeadm, cách sửa thường gặp là `--kubelet-insecure-tls`.
+- `kubectl top pods` với `-n` hoặc `-A`, `-l`, và `--sort-by=cpu` hoặc `--sort-by=memory` tìm ra Pod dùng nhiều nhất.
+- `kubectl top` cho biết mức dùng, `kubectl describe node` cho biết request. Scheduler chỉ dùng request.
+- metrics-server không có lịch sử. Muốn có biểu đồ và alert, hãy dùng một hệ thống như Prometheus.
