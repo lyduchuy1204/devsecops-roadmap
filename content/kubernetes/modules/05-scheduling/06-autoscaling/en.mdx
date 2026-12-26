@@ -1,30 +1,32 @@
 ---
 title: Autoscaling
-description: Scale Pods out with the HorizontalPodAutoscaler, size them with the VerticalPodAutoscaler and in-place resize, and add nodes with a node autoscaler.
+description: Let a HorizontalPodAutoscaler change the number of Pods by CPU usage, control the scaling speed, and know when you need a VerticalPodAutoscaler or a node autoscaler.
 ---
 
-Load changes during the day. A fixed number of replicas is either too small at peak time or wastes resources at night. Kubernetes can adjust the workload for you, in three directions:
+Load changes during the day. With a fixed number of replicas, you have too few Pods at peak time, or you waste resources at night. Kubernetes can adjust by itself in three directions:
 
-| What changes | Tool | Built in |
+| What changes | Tool | Built in? |
 | --- | --- | --- |
 | Number of Pods | HorizontalPodAutoscaler (HPA) | Yes |
-| CPU and memory of each Pod | VerticalPodAutoscaler (VPA), in-place resize | VPA is an add-on, in-place resize is built in |
+| CPU and memory of each Pod | VerticalPodAutoscaler (VPA) | No, an add-on |
 | Number of nodes | Cluster Autoscaler, Karpenter | No, add-ons |
 
-## HorizontalPodAutoscaler
+The HPA is the part that you use most, and the part that the CKA exam likes to ask about. This lesson creates an HPA step by step, and then introduces the two other tools briefly.
 
-An HPA is an object of the API version `autoscaling/v2`. It points at a workload with a `scale` subresource, such as a Deployment or StatefulSet, and changes its replica count. It cannot scale a DaemonSet.
+## How the HPA works
 
-The HPA controller runs in kube-controller-manager. Every 15 seconds it reads the metrics, computes a new replica count, and writes it to the target.
+An HPA is an object that points at a Deployment or a StatefulSet. Every 15 seconds, the HPA controller reads the usage of the Pods, calculates how many replicas are needed, and writes this number into the workload:
 
 <Diagram name="hpa-control-loop" />
 
-### Two requirements
+Read the diagram clockwise, starting at the HPA controller. The loop works only when two things are in place:
 
-1. **metrics-server must run.** CPU and memory metrics come from the Metrics API, which metrics-server serves. Check it with `kubectl top nodes`.
-2. **The containers must have requests.** Utilization is a percentage of the request. If a container has no request for that resource, the HPA cannot compute utilization and does not scale. See [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+1. **metrics-server** runs, because the HPA gets the CPU and memory numbers from it.
+2. **Requests** on all containers, when the target is a percentage. The HPA calculates this percentage from the request.
 
-kubeadm and kind do not install metrics-server. If `kubectl top nodes` prints `error: Metrics API not available`, install it. On minikube, run `minikube addons enable metrics-server`. On a kubeadm or kind practice cluster, run:
+## Step 1: install metrics-server
+
+kind and kubeadm do not install metrics-server. If `kubectl top nodes` prints `error: Metrics API not available`, install it:
 
 ```bash
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
@@ -33,50 +35,82 @@ kubectl patch deployment metrics-server -n kube-system --type=json \
 kubectl rollout status deployment metrics-server -n kube-system
 ```
 
-metrics-server does not trust the self-signed certificates of the kubelets on such a cluster. The flag `--kubelet-insecure-tls` turns off this check, so use it only for practice. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) has the details. Right after the installation, `kubectl top nodes` can print the same error for some seconds. Run it again.
+The `patch` command adds a flag at the end of the `args` list. The `-` at the end of the path means "append". The flag `--kubelet-insecure-tls` skips the check of the kubelet certificate. On a practice cluster, this certificate is self-signed, so metrics-server does not trust it. Use the flag only for practice. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) has the details.
 
-### The algorithm
+This command can still fail for about 30 seconds. Run it again until it prints a table:
 
-The controller uses this formula:
+```bash
+kubectl top nodes
+```
+
+## Step 2: create an HPA
+
+Create a Deployment with one replica and give it a CPU request. Then the command `kubectl autoscale` creates the HPA:
+
+```bash
+kubectl create deployment web --image=nginx:1.29
+kubectl set resources deployment web --requests=cpu=100m,memory=64Mi
+kubectl rollout status deployment web
+kubectl autoscale deployment web --min=2 --max=10 --cpu=50%
+kubectl get hpa web
+```
+
+```text
+NAME   REFERENCE        TARGETS              MINPODS   MAXPODS   REPLICAS   AGE
+web    Deployment/web   cpu: <unknown>/50%   2         10        1          0s
+```
+
+This HPA keeps the average CPU usage at 50% of the request, with 2 to 10 Pods. `<unknown>` is normal in the first minute, because there are no numbers yet. The command `wait` below returns when the HPA can read the metric:
+
+```bash
+kubectl wait --for=condition=ScalingActive hpa/web --timeout=180s
+kubectl get hpa web
+```
+
+```text
+NAME   REFERENCE        TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+web    Deployment/web   cpu: 0%/50%   2         10        2          30s
+```
+
+`web` has no load, so it uses 0% CPU. The number of replicas still went from 1 to 2, because the HPA never goes below `--min`.
+
+- `--cpu=50%` is a percentage of the CPU request, so the container must have a request.
+- `--cpu=500m` is the average usage of each Pod. This form needs no request.
+- `--memory` works the same way. Older texts write `--cpu-percent=50`, and that flag is deprecated.
+
+If `<unknown>` does not go away, check the two conditions above: does `kubectl top pods` work, and do all containers have a request?
+
+## How the HPA calculates the replicas
 
 ```text
 desiredReplicas = ceil( currentReplicas * currentMetricValue / desiredMetricValue )
 ```
 
-Example: 3 replicas use on average 90% CPU, and the target is 50%. The result is ceil(3 x 90 / 50) = ceil(5.4) = 6 replicas.
+Example: 3 replicas use on average 90% CPU, and the target is 50%. The result is ceil(3 x 90 / 50) = ceil(5.4) = 6 replicas. `ceil` means round up.
 
-- If the ratio is close to 1, within a **tolerance** of 0.1 by default, nothing changes.
-- With several metrics, the controller computes a count for each one and uses the **largest**.
-- The result always stays between `minReplicas` and `maxReplicas`.
-- Pods that are not ready yet, or have no metrics, are handled carefully so that a starting Pod does not cause a wrong decision.
+- If the usage is not more than 10% away from the target, the HPA does nothing. This range is called the **tolerance**.
+- With several metrics, the HPA calculates a number for each metric and takes the **largest** one.
+- The result is always between `minReplicas` and `maxReplicas`.
 
-### Create an HPA with one command
+## Control the scaling speed
 
-The Deployment must exist, and its containers need a CPU request:
+The HPA adds Pods very fast but removes them slowly, so that a short quiet time does not cost you Pods:
 
-```bash
-kubectl create deployment web --image=nginx:1.29
-kubectl set resources deployment web --requests=cpu=100m,memory=64Mi
-kubectl autoscale deployment web --min=2 --max=10 --cpu=50%
-kubectl get hpa
-```
+| Direction | Default |
+| --- | --- |
+| Up | No waiting. Every 15 seconds it adds at most 100% of the current Pods or 4 Pods, whichever is more |
+| Down | It waits 300 seconds, and then removes all extra Pods at once |
 
-- `--cpu=50%` keeps the average CPU usage at 50% of the CPU request.
-- `--cpu=500m` keeps the average usage at `500m` for each Pod. This form needs no request.
-- `--memory` works the same way. Older texts use `--cpu-percent=50`. That flag is deprecated.
-
-The HPA gets the name of the Deployment. In the first seconds, `kubectl get hpa` shows `<unknown>` as the current value. Remove the example:
+The waiting time before scaling down is called the **stabilization window**. You change these values in the `behavior` part of the manifest. `kubectl autoscale` has no flag for it, so generate the manifest and edit it:
 
 ```bash
 kubectl delete hpa web
-kubectl delete deployment web
+kubectl autoscale deployment web --min=2 --max=10 --cpu=50% --dry-run=client -o yaml > web-hpa.yaml
 ```
 
-### The manifest
+The generated manifest has another order of the fields, and it has a `status` part, which you delete. Then add the highlighted lines. This HPA waits 120 seconds before it scales down, and then removes at most 1 Pod every 60 seconds:
 
-A manifest gives you more control, for example several metrics and a custom behavior:
-
-```yaml title="web-hpa.yaml" {12-31}
+```yaml title="web-hpa.yaml" {19-25}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -95,12 +129,6 @@ spec:
         target:
           type: Utilization
           averageUtilization: 50
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: AverageValue
-          averageValue: 300Mi
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 120
@@ -110,38 +138,74 @@ spec:
           periodSeconds: 60
 ```
 
-`Utilization` is a percentage of the request. `AverageValue` is an absolute amount per Pod. Besides `Resource`, the HPA supports `ContainerResource`, `Pods`, `Object`, and `External` metrics. The last three need an adapter for custom or external metrics.
+- `stabilizationWindowSeconds` is the waiting time.
+- Each policy limits the speed: at most `value` in each `periodSeconds`. The `type` is `Pods` (a number of Pods) or `Percent` (a percentage of the current Pods).
+- The part `scaleUp` has the same fields for the other direction.
 
-### Scaling behavior
+```bash
+kubectl apply -f web-hpa.yaml
+kubectl describe hpa web
+```
 
-Without a `behavior` section the HPA uses these defaults:
+In the output, the part `Behavior` shows both directions: `Scale Down` has your values, and `Scale Up` keeps the defaults.
 
-- **Scale up** has no stabilization window. Every 15 seconds it can add 100% of the current Pods or 4 Pods, whichever is more.
-- **Scale down** uses a stabilization window of 300 seconds. The controller uses the highest recommendation of the last 5 minutes, so short dips in load do not remove Pods. After that it can remove all extra Pods at once.
+<More title="Several metrics, selectPolicy, and scale to zero">
 
-You change the two directions with `behavior.scaleUp` and `behavior.scaleDown`. The manifest above waits 120 seconds before it scales down, and then removes at most 1 Pod every 60 seconds:
+- **Several metrics.** `metrics` is a list. This entry keeps the average memory usage at 300Mi for each Pod:
 
-- `stabilizationWindowSeconds` is the time that the HPA waits.
-- `policies` limits the speed: at most `value` in each period of `periodSeconds`. The `type` is `Pods` (a number of Pods) or `Percent` (a percentage of the current Pods).
-- With several policies, `selectPolicy` decides which one applies. `Max` (the default) takes the largest change, `Min` takes the smallest, and `Disabled` switches the direction off.
-- Each direction also has its own `tolerance` field.
+```yaml
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: AverageValue
+          averageValue: 300Mi
+```
 
-### Remove replicas from the manifest
+- **Other metric types.** Besides `Resource` there are `ContainerResource`, `Pods`, `Object`, and `External`. The last three need an adapter for custom or external metrics.
+- **Several policies.** `selectPolicy` picks the policy to use: `Max` (the default) for the largest change, `Min` for the smallest, and `Disabled` to switch the direction off. Each direction also has its own `tolerance` field.
+- **Scale to zero.** `minReplicas: 0` is allowed only with at least one `Object` or `External` metric, because without Pods there is no CPU usage to measure. This feature is on by default since Kubernetes v1.37.
 
-When an HPA manages a Deployment, remove `spec.replicas` from the Deployment manifest. Otherwise every `kubectl apply -f deployment.yaml` sets the count back to the value in the file, and the HPA has to fight it. The default for a missing `spec.replicas` is 1, so the first apply after the removal can scale down to 1 Pod before the HPA scales up again. To avoid this:
+</More>
 
-1. Run `kubectl apply edit-last-applied deployment/web`, delete the `replicas` line in the editor, and save. The number of Pods does not change.
+## Remove replicas from the Deployment manifest
+
+Let us say that your file `web.yaml` has `replicas: 3`, and the HPA has just scaled to 8. The next `kubectl apply -f web.yaml` sets the number of Pods back to 3, in the middle of the load. So when an HPA manages a Deployment, remove `spec.replicas` from the file.
+
+If you only delete the line, the first apply sets the number of Pods to the default value 1. The reason is that kubectl compares the file with its record of the last apply and removes a field that is no longer in the file. Do it in this order:
+
+1. Run `kubectl apply edit-last-applied deployment/web`. It opens the record of the last apply, which is in an annotation of the Deployment. Delete the `replicas` line in the editor and save. The number of Pods does not change, because you only edit this record.
 2. Remove `spec.replicas` from the file. From now on, `kubectl apply` leaves the number of Pods to the HPA.
 
-<Callout type="note" title="Scale to zero">
-`minReplicas: 0` is allowed only when the HPA has at least one `Object` or `External` metric. CPU and memory can only be measured on running Pods, so a resource metric alone cannot scale back up from zero. Scale to zero is on by default since Kubernetes v1.37. Older versions need the feature gate `HPAScaleToZero`.
-</Callout>
+Delete the example:
+
+```bash
+kubectl delete hpa web
+kubectl delete deployment web
+```
 
 ## VerticalPodAutoscaler
 
-The VPA changes the requests and limits of Pods instead of their number. It is not part of Kubernetes: you install it from the SIG Autoscaling project. It adds the CRD `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`) and three components. A CRD (CustomResourceDefinition) is an object that adds a new kind to the Kubernetes API. The **recommender** watches usage and computes good values, the **updater** applies them to running Pods, and the **admission controller** sets them on new Pods.
+The HPA adds Pods. The VPA changes the requests and limits of each Pod. It helps when you do not know which request to set. You install the VPA from the project of SIG Autoscaling. It adds the kind `VerticalPodAutoscaler` to the API, watches the usage, and calculates good requests.
 
-This VPA only makes recommendations for the Deployment `web`:
+The field `updateMode` decides what the VPA does with the result:
+
+| Mode | Effect |
+| --- | --- |
+| `Off` | It only recommends. Read it with `kubectl describe vpa` |
+| `Initial` | It sets the requests when a Pod is created |
+| `Recreate` | It evicts Pods so that they start again with the new requests |
+| `InPlaceOrRecreate` | It changes running Pods in place, and evicts them only when that is not possible |
+
+The last mode uses in-place resize, which you tried in [Resource Requests and Limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+
+<Callout type="warning" title="Do not let HPA and VPA fight">
+Do not use a VPA and an HPA on the same CPU or memory metric for one workload. When the VPA raises the requests, the percentage drops, and the HPA removes Pods. Use the VPA in `Off` mode for recommendations, or let the HPA scale on another metric.
+</Callout>
+
+<More title="The manifest of a VPA">
+
+You can apply this manifest only after you installed the VPA. It makes recommendations for the Deployment `web` and changes no Pod:
 
 ```yaml title="web-vpa.yaml"
 apiVersion: autoscaling.k8s.io/v1
@@ -157,73 +221,26 @@ spec:
     updateMode: "Off"
 ```
 
-`spec.updatePolicy.updateMode` decides how far the VPA goes:
+</More>
 
-| Mode | What it does |
-| --- | --- |
-| `Off` | Only computes recommendations. Read them with `kubectl describe vpa`. |
-| `Initial` | Sets resources only when a Pod is created. |
-| `Recreate` | Evicts Pods and lets them start again with the new values. |
-| `InPlaceOrRecreate` | Resizes running Pods in place and evicts them only when that fails. |
+## Node autoscalers
 
-`Auto` is a deprecated alias for `Recreate`. Newer VPA releases also add an `InPlace` mode that never evicts.
+The HPA can create Pods that do not fit on any node, and they stay `Pending`. A **node autoscaler** watches for such Pods and adds nodes. When a node has little work, it moves the Pods away and removes the node.
 
-<Callout type="warning" title="Do not let HPA and VPA fight">
-Do not use a VPA and an HPA on the same CPU or memory metric for the same workload. When the VPA raises the requests, utilization drops, and the HPA removes Pods. Use the VPA in `Off` mode for recommendations, or let the HPA scale on a custom metric.
-</Callout>
+- **Cluster Autoscaler** changes the size of node groups that you define in advance, for example autoscaling groups in a cloud.
+- **Karpenter** picks a machine size that fits the `Pending` Pods and creates the nodes directly.
 
-### In-place resize
-
-Since Kubernetes v1.35, **in-place Pod resize** is stable. You can change the CPU and memory of a running container without recreating the Pod. With kubectl v1.32 or later, you patch the `resize` subresource. Try it with this Pod:
-
-```yaml title="app.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: app
-spec:
-  containers:
-    - name: app
-      image: nginx:1.29
-      resources:
-        requests:
-          cpu: 500m
-        limits:
-          cpu: 500m
-```
-
-```bash
-kubectl apply -f app.yaml
-kubectl wait --for=condition=Ready pod/app --timeout=120s
-kubectl patch pod app --subresource resize --patch \
-  '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"800m"},"limits":{"cpu":"800m"}}}]}}'
-kubectl get pod app -o jsonpath='{.spec.containers[0].resources}{"\n"}'
-kubectl get pod app
-kubectl delete pod app
-```
-
-The Pod keeps running, and `RESTARTS` stays 0. A resize cannot change the QoS class of the Pod. If you try this on a Pod without requests and limits, you get the error `Pod QOS Class may not change as a result of resizing`.
-
-The container field `resizePolicy` decides if a change restarts the container. The default is `NotRequired`. This feature is what the VPA uses in its in-place modes.
-
-## Node autoscaling
-
-The HPA can create Pods that do not fit on any node. They stay Pending. A **node autoscaler** watches for such Pods, looks at their requests, and adds nodes from your cloud or infrastructure. When nodes are underused, it moves the Pods away and removes the nodes. Both main projects are sponsored by SIG Autoscaling:
-
-- **Cluster Autoscaler** resizes node groups that you define in advance, for example cloud autoscaling groups.
-- **Karpenter** creates nodes directly from NodePools, and can pick a machine size that fits the Pending Pods.
-
-Both decide on requests, not on real usage, so realistic requests matter here too. To scale on events, such as the length of a message queue, the CNCF project **KEDA** feeds external metrics to the HPA and can scale a workload to zero.
+Both decide on requests, so realistic requests matter here too. To scale on events, such as the length of a message queue, use the project **KEDA**. It feeds external metrics to the HPA.
 
 <Callout type="exam">
-Expect a task like "scale Deployment X between 2 and 8 replicas at 60% CPU". Use `kubectl autoscale deployment X --min=2 --max=8 --cpu=60%`. If `kubectl get hpa` shows `<unknown>` in the targets column, check that metrics-server works and that every container has a CPU request.
+For a task like "scale Deployment X between 2 and 8 replicas at 60% CPU", use `kubectl autoscale deployment X --min=2 --max=8 --cpu=60%`. When the task names a waiting time or a speed for scaling down, add `--dry-run=client -o yaml` and write the `behavior` part. `kubectl explain hpa.spec.behavior.scaleDown` shows the field names.
 </Callout>
 
 ## Practice
 
 <Lab title="Autoscale a Deployment under load">
 
-This lab needs metrics-server. If `kubectl top nodes` does not work, install it with the commands from the section "Two requirements".
+This lab needs metrics-server. If `kubectl top nodes` does not work, install it as in "Step 1".
 
 1. Create a Deployment named `php-apache` with the image `registry.k8s.io/hpa-example`, a CPU request of `200m`, and a CPU limit of `500m`. Expose it with a Service named `php-apache` on port 80.
 2. Create an HPA named `php-apache` that keeps the average CPU utilization at 50%, with 1 to 5 replicas. The HPA waits 60 seconds before it scales down, and then removes at most 2 Pods every 30 seconds.
@@ -239,14 +256,15 @@ kubectl create deployment php-apache --image=registry.k8s.io/hpa-example --port=
 kubectl set resources deployment php-apache --requests=cpu=200m --limits=cpu=500m
 kubectl expose deployment php-apache --port=80
 kubectl rollout status deployment php-apache
-kubectl top pods
 ```
 
-If `kubectl top` prints `metrics not available yet`, wait about a minute and run it again.
+Generate the manifest of the HPA and add the `behavior` part:
 
-`kubectl autoscale` cannot set a behavior, so write the HPA as a manifest:
+```bash
+kubectl autoscale deployment php-apache --min=1 --max=5 --cpu=50% --dry-run=client -o yaml > php-apache-hpa.yaml
+```
 
-```yaml title="php-apache-hpa.yaml"
+```yaml title="php-apache-hpa.yaml" {19-25}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -276,17 +294,18 @@ spec:
 
 ```bash
 kubectl apply -f php-apache-hpa.yaml
+kubectl wait --for=condition=ScalingActive hpa/php-apache --timeout=180s
 kubectl get hpa php-apache
 ```
 
-At first the targets column can show `<unknown>`. After the next checks it shows a low CPU value against 50%. In a second terminal, start a load generator:
+In a second terminal, start a Pod that generates load. It calls the Service again and again:
 
 ```bash
 kubectl run -i --tty load-generator --rm --image=busybox:1.36 --restart=Never \
   -- /bin/sh -c "while sleep 0.01; do wget -q -O- http://php-apache; done"
 ```
 
-Watch the HPA in the first terminal:
+Watch the HPA in the first terminal. Stop `--watch` with Ctrl+C:
 
 ```bash
 kubectl get hpa php-apache --watch
@@ -295,7 +314,7 @@ kubectl get deployment php-apache
 
 Within a minute or two the CPU value goes far above 50% and the replicas grow up to 5. Press Ctrl+C in the load generator. About one minute after the usage drops, the HPA goes from 5 to 3 replicas, and about 30 seconds later to 1. `kubectl describe hpa php-apache` shows each decision in the events.
 
-Clean up:
+Clean up. You can keep metrics-server for later lessons:
 
 ```bash
 kubectl delete hpa php-apache
@@ -309,10 +328,8 @@ kubectl delete deployment php-apache
 
 ## Summary
 
-- The HPA (`autoscaling/v2`) reads the metrics every 15 seconds and changes the replica count of a Deployment or StatefulSet.
-- It needs metrics-server for CPU and memory, and requests on the containers for utilization targets.
-- The formula is `ceil(currentReplicas * current / target)`. With several metrics the largest result wins, always between `minReplicas` and `maxReplicas`.
-- Scale down waits 300 seconds by default. Change it in `behavior`.
-- Remove `spec.replicas` from manifests of workloads that an HPA manages.
-- The VPA is an add-on that sets requests. In-place resize is stable since v1.35 and lets it resize without a restart.
-- Cluster Autoscaler and Karpenter add nodes for Pending Pods. KEDA scales on events.
+- The HPA reads the metrics every 15 seconds and changes the number of replicas of a Deployment or StatefulSet. It needs metrics-server, and requests on all containers.
+- The formula is `ceil(current replicas x usage / target)`, always between `minReplicas` and `maxReplicas`.
+- Create an HPA with `kubectl autoscale`. The waiting time and the speed for scaling down are in `behavior.scaleDown` of the manifest. By default the HPA waits 300 seconds before it scales down.
+- Remove `spec.replicas` from the manifest of a Deployment that an HPA manages.
+- The VPA is an add-on that changes the requests of Pods. Cluster Autoscaler and Karpenter add nodes for `Pending` Pods.
