@@ -1,196 +1,89 @@
 ---
 title: Container Images
-description: Build, tag, push, and export container images with Docker or Podman, and control how the kubelet pulls them, also from private registries.
+description: Read image names, control when a node pulls an image, use a private registry, and build, tag, and save your own image with Docker or Podman.
 ---
 
-Every container in a Pod starts from an **image**. An image is a read-only package with the files of an application, its libraries, and the settings that say how to start it. A **container** is a running instance of an image. This lesson shows how to build an image, where Kubernetes gets it from, and how the kubelet decides when to pull it.
+Every container starts from an **image**, a read-only package with the files of an application and the command that starts it. Your node must get this image from somewhere.
 
-## From source code to a running container
+The first half of this lesson shows how a Pod names an image, when the node pulls it, and how it logs in to a private registry. You need this for the CKA and the CKAD. The second half builds an image, and only the CKAD asks for that.
+
+## The way of an image
 
 <Diagram name="image-path" />
 
-1. You describe the image in a **Dockerfile** and build it with `docker` or `podman`.
-2. You push the image to a **registry**, for example Docker Hub, a cloud registry, or a registry in your company.
-3. The kubelet on the node reads the `image` field of the Pod and asks the container runtime (containerd or CRI-O) to pull the image. Then the runtime starts the container.
+1. You build the image on your computer from a **Dockerfile**.
+2. You push it to a **registry**, a server that stores images. Docker Hub is one, and many companies have their own.
+3. The kubelet on the node reads the field `image` of the Pod. It asks the container runtime to pull this image and to start the container.
 
-The node does not use the images of your laptop. It pulls the image from a registry, or it uses an image that is already in the image store of its own container runtime.
+The node never looks at the images on your computer. It uses the registry, or an image that is already on the node.
 
-## Image names
-
-A full image reference has these parts:
+## Read an image name
 
 ```text
-registry.example.com:5000/team/web:1.4.2@sha256:1ff6c18fbef2045af6b9c16bf034cc421a29027b800e4f9b68ae9b1cb3e9ae07
+registry.example.com/team/web:1.4.2
 ```
 
-| Part | Required | Default when you leave it out |
+| Part | Here | When you leave it out |
 | --- | --- | --- |
-| Registry host (and port) | No | Docker Hub (`docker.io`). Official images there live under `library/`. |
-| Repository | Yes | none |
-| Tag | No | `latest` |
-| Digest | No | none |
+| Registry | `registry.example.com` | Docker Hub |
+| Repository | `team/web` | not possible |
+| Tag | `1.4.2` | `latest` |
 
-Some examples:
+So `nginx` means `docker.io/library/nginx:latest`. On Docker Hub, the official images are under `library/`.
 
-| You write | Kubernetes uses |
-| --- | --- |
-| `nginx` | `docker.io/library/nginx:latest` |
-| `nginx:1.30` | `docker.io/library/nginx:1.30` |
-| `registry.k8s.io/pause:3.5` | The `pause` image from the Kubernetes registry, tag `3.5` |
-| `nginx@sha256:...` | Exactly the image with this content hash |
+A tag is only a label. The owner of the repository can put the tag `1.4.2` on another image tomorrow.
 
-A **tag** is a name that points to an image. The owner of the repository can move it to another image at any time. A **digest** is the hash of the image content and never changes. When a reference has a tag and a digest, only the digest is used for the pull. Pin images by digest when you must be sure that every node runs the same bytes.
+A **digest** is the fingerprint of the content and never changes: `nginx@sha256:1ff6c1...`. Use a digest when all nodes must run exactly the same content.
 
-## Dockerfile instructions
+Do not use `latest` for real applications. You do not know which version runs, and you cannot roll back to "the latest before this one".
 
-| Instruction | What it does |
-| --- | --- |
-| `FROM` | Sets the base image. It starts a new build stage. |
-| `RUN` | Runs a command at build time and stores the result as a new layer. |
-| `COPY` | Copies files from the build context (or from another stage with `--from`) into the image. |
-| `WORKDIR` | Sets the working directory for the next instructions and for the container. |
-| `ENV` | Sets an environment variable in the image. The container sees it at run time. |
-| `ARG` | Defines a variable for build time only, set with `--build-arg`. It is not kept in the final container. |
-| `EXPOSE` | Documents the port that the application listens on. It does not publish or open the port. |
-| `USER` | Sets the user (name or UID) for the next instructions and for the container process. |
-| `ENTRYPOINT` | The executable that always runs when the container starts. |
-| `CMD` | Default arguments for `ENTRYPOINT`, or the default command when there is no `ENTRYPOINT`. |
+## When the node pulls the image
 
-Use the exec form with a JSON list, such as `ENTRYPOINT ["/app"]`. The shell form `ENTRYPOINT /app` starts the program through `/bin/sh -c`, so the program does not receive signals such as SIGTERM directly. In a Pod, `command` replaces `ENTRYPOINT` and `args` replaces `CMD`. The lesson [Commands, args, and env](/learn/kubernetes/configuration/commands-args-and-env) has the full table.
-
-## A multi-stage build
-
-A build needs compilers and tools that the running application does not need. A **multi-stage build** compiles in one stage and copies only the result into a small final image.
-
-This small Go web server reads its port and version from environment variables:
-
-```go title="main.go"
-package main
-
-import (
-	"fmt"
-	"net/http"
-	"os"
-)
-
-func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	version := os.Getenv("APP_VERSION")
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "hello from version %s\n", version)
-	})
-	http.ListenAndServe(":"+port, nil)
-}
-```
-
-```text title="go.mod"
-module hello
-
-go 1.27
-```
-
-```dockerfile title="Dockerfile" {1,7,13}
-FROM golang:1.27 AS build
-WORKDIR /src
-COPY go.mod main.go ./
-# Build a static binary that runs without the Go toolchain
-RUN CGO_ENABLED=0 go build -o /out/hello .
-
-FROM alpine:3.23
-ARG VERSION=dev
-ENV APP_VERSION=${VERSION} PORT=8080
-RUN adduser -D -u 10001 app
-COPY --from=build /out/hello /usr/local/bin/hello
-EXPOSE 8080
-USER 10001
-ENTRYPOINT ["/usr/local/bin/hello"]
-```
-
-The first stage (`build`) has the full Go toolchain, which is several hundred megabytes. The final stage starts again from `alpine:3.23` and gets only the binary. The final image is a small fraction of the size of the build stage, and it has fewer packages that can contain vulnerabilities. `USER 10001` makes the process run without root.
-
-Add a `.dockerignore` file next to the Dockerfile to keep files such as `.git` or local secrets out of the build context.
-
-## Build, tag, push, and save
-
-The CKAD exam environment can provide Docker or Podman. The commands are almost the same, so learn both.
-
-<Tabs labels={["Docker", "Podman"]}>
-<Tab>
+Start a Pod and read its pull policy:
 
 ```bash
-docker build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 .
-docker images
-docker tag registry.example.com/demo/hello:1.0 registry.example.com/demo/hello:latest
-docker login registry.example.com
-docker push registry.example.com/demo/hello:1.0
-docker save -o hello-1.0.tar registry.example.com/demo/hello:1.0
-docker load -i hello-1.0.tar
-docker run --rm -p 8080:8080 registry.example.com/demo/hello:1.0
+kubectl run web --image=nginx:1.30
+kubectl get pod web -o jsonpath='{.spec.containers[0].imagePullPolicy}{"\n"}'
+kubectl delete pod web --now
 ```
 
-</Tab>
-<Tab>
-
-```bash
-podman build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 .
-podman images
-podman tag registry.example.com/demo/hello:1.0 registry.example.com/demo/hello:latest
-podman login registry.example.com
-podman push registry.example.com/demo/hello:1.0
-podman save -o hello-1.0.tar registry.example.com/demo/hello:1.0
-podman load -i hello-1.0.tar
-podman run --rm -p 8080:8080 registry.example.com/demo/hello:1.0
+```text
+IfNotPresent
 ```
 
-</Tab>
-</Tabs>
+You did not write this field. The API server filled it in when the Pod was created. There are three values:
 
-- `build -t` names the image. The last argument (`.`) is the build context, the directory that `COPY` reads from. Use `-f` when the Dockerfile has another name or place.
-- `registry.example.com` is an example name. `login` and `push` need a registry that you can use. Replace the name, or skip these two commands.
-- `tag` adds a second name to the same image. It does not copy data.
-- `save -o` writes the image with all layers and tags to a tar file. `load -i` imports it again. By default, `podman save` writes the same `docker-archive` format that `docker load` reads. It does not overwrite an existing file, so delete `hello-1.0.tar` first if you ran the Docker commands before.
-- `run` keeps the terminal. Open `http://localhost:8080` in a browser, then stop the container with Ctrl+C.
-- Podman gives an image without a registry host the prefix `localhost/`, for example `localhost/hello:1.0`. A full name with a registry host, as above, avoids this difference.
-
-<Callout type="exam">
-A CKAD task can ask you to build an image from a given Dockerfile and to save it as a tar file at a given path. Read the task for the exact image name, tag, and file path, then check your result with `docker images` or `podman images` and `ls -l` on the tar file. Use whichever of `docker` or `podman` is installed on the task host.
-</Callout>
-
-## Image pull policy
-
-The field `imagePullPolicy` of a container decides when the kubelet pulls. `kubectl run` sets it with the flag `--image-pull-policy`:
-
-| Value | Behavior |
+| `imagePullPolicy` | What the node does |
 | --- | --- |
-| `IfNotPresent` | Pull only when the image is not on the node yet. |
-| `Always` | Ask the runtime to resolve the image in the registry every time a container starts. Layers that are already on the node are not downloaded again. |
-| `Never` | Never pull. The container starts only if the image is already on the node. |
+| `IfNotPresent` | It pulls only when the image is not on the node. |
+| `Always` | It asks the registry before every start of the container. It downloads only what is missing. |
+| `Never` | It never pulls. The image must already be on the node. |
 
-When you leave out the field, the API server sets it when the object is created:
+The default depends on the tag. With `latest`, or without a tag, it is `Always`. In all other cases it is `IfNotPresent`.
 
-| Image reference | Default policy |
+The default is set only once. When you change a Deployment from `web:1.0` to `web:latest` later, the policy stays `IfNotPresent`. The nodes may then keep an old `latest`.
+
+In this case, set `imagePullPolicy: Always` yourself. With `kubectl run`, use the flag `--image-pull-policy`.
+
+### When the pull fails
+
+The Pod shows `ErrImagePull` and then `ImagePullBackOff`. The kubelet tries again and waits longer each time, up to 5 minutes. `kubectl describe pod` shows the message of the registry in the events:
+
+| Part of the message | Cause |
 | --- | --- |
-| Tag `:latest` | `Always` |
-| No tag (so `latest` is used) | `Always` |
-| Any other tag, for example `:1.30` | `IfNotPresent` |
-| A digest | `IfNotPresent` |
+| `not found` | The repository exists, but this tag does not. |
+| `no such host` | The name of the registry is wrong, or the node cannot resolve it. |
+| `pull access denied`, `failed to authorize` | The repository does not exist, or you must log in. |
 
-The value is set only once, at creation. If you later change the image of a Deployment from `:1.30` to `:latest`, the policy stays `IfNotPresent`. Set the policy yourself when it matters.
+## Pull from a private registry
 
-When a pull fails, the container waits in `ErrImagePull` and then `ImagePullBackOff`. The kubelet tries again with a growing delay, up to 300 seconds. `kubectl describe pod` shows the reason in the events: a wrong name or tag, a registry that the node cannot reach, or missing credentials.
+A private registry asks for a user and a password. The kubelet gets them from a **Secret**, an object for sensitive data. The lesson [Secrets](/learn/kubernetes/configuration/secrets) explains it in detail. Here you need the kind that `kubectl` calls `docker-registry`.
 
-## Private registries
-
-A registry that needs a login also needs credentials on the node side. The recommended way is a **Secret**, an object for sensitive data, of the type `kubernetes.io/dockerconfigjson`. The Pod refers to this Secret. Read the password into a variable, so that it does not end up in your shell history. Type it after this command and press Enter. The terminal does not show it:
+Read the password into a variable first, so that it does not stay in the history of your shell. Type any text after this command and press Enter. The terminal does not show it:
 
 ```bash
 read -rs REGISTRY_PASSWORD
 ```
-
-Create the Secret:
 
 ```bash
 kubectl create secret docker-registry regcred \
@@ -199,7 +92,7 @@ kubectl create secret docker-registry regcred \
   --docker-password="$REGISTRY_PASSWORD"
 ```
 
-If you already ran `docker login`, you can create the Secret from the credentials file instead: `kubectl create secret docker-registry regcred --from-file=$HOME/.docker/config.json`. This works only when the file holds the credentials. Docker Desktop keeps them in a credential store. The file then has only the entry `credsStore`, and the kubelet cannot log in with the Secret.
+The Pod names this Secret in `imagePullSecrets`:
 
 ```yaml title="private-pod.yaml" {9-10}
 apiVersion: v1
@@ -214,88 +107,246 @@ spec:
   - name: regcred
 ```
 
-Rules to remember:
+`imagePullSecrets` is on the same level as `containers`. In a Deployment, both are under `spec.template.spec`.
 
-- The Secret must be in the same namespace as the Pod. Create it once in each namespace that needs it.
-- To avoid adding `imagePullSecrets` to every Pod, add the Secret to the ServiceAccount of the Pods. A ServiceAccount is the identity of a Pod in the cluster. Every Pod that uses it then gets the reference automatically. See [Service accounts](/learn/kubernetes/security/service-accounts).
-- Since v1.35 (beta, enabled by default), the kubelet also checks the credentials when a private image is already on the node, so a Pod without valid credentials cannot reuse an image that another Pod pulled.
-
-The lesson [Secrets](/learn/kubernetes/configuration/secrets) explains how to decode and check such a Secret.
-
-## Good practices
-
-<Callout type="tip">
-Small, pinned, and non-root images are faster to pull, easier to roll back, and safer to run.
-</Callout>
-
-- **Pin versions.** Use a specific tag such as `1.4.2`, or a digest. Avoid `latest` in production: you cannot see which version runs, and a rollback to `latest` does nothing.
-- **Use small base images.** Start from a minimal base such as Alpine or a distroless image, and use multi-stage builds so that compilers stay out of the final image.
-- **Run as a non-root user.** Set `USER` with a numeric UID in the Dockerfile. Kubernetes can enforce this with `runAsNonRoot: true`, see [Security contexts](/learn/kubernetes/security/security-contexts).
-- **Keep secrets out of images.** Values from `ARG` and `ENV` are visible in the image history. Give secrets to the container at run time with a Secret.
-- **One main process for each container.** Logs go to standard output, and the process must stop cleanly on SIGTERM.
-
-## Practice
-
-<Lab title="Build an image, export it to a tar file, and run it in a Pod">
-
-Use a kind or minikube cluster and Docker or Podman on the same machine.
-
-1. Create a directory `web` with an `index.html` that contains `Hello from my image` and a Dockerfile based on `nginx:1.30` that copies this file to `/usr/share/nginx/html/index.html`.
-2. Build the image as `registry.example.com/demo/web:1.0`.
-3. Save the image to the file `web-1.0.tar`.
-4. Load the tar file into the cluster nodes, without a registry.
-5. Run a Pod `web` with this image that never tries to pull it, and check that it serves the page.
-
-<Solution>
-
-Create the files:
+`registry.example.com` is only an example name, so this Pod cannot start. Create it anyway:
 
 ```bash
-mkdir web && cd web
-echo "Hello from my image" > index.html
-cat > Dockerfile <<'EOF'
-FROM nginx:1.30
-COPY index.html /usr/share/nginx/html/index.html
-EOF
+kubectl apply -f private-pod.yaml
 ```
 
-Build and save the image with the tool that you have:
+After a few seconds, the events show a message from the table above:
 
 ```bash
-docker build -t registry.example.com/demo/web:1.0 .
+kubectl events --for pod/hello --types=Warning
+kubectl delete pod hello --now
+```
+
+```text
+LAST SEEN          TYPE      REASON   OBJECT      MESSAGE
+12s                Warning   Failed   Pod/hello   Error: ImagePullBackOff
+0s (x2 over 13s)   Warning   Failed   Pod/hello   Failed to pull image "registry.example.com/demo/hello:1.0": ... no such host
+0s (x2 over 13s)   Warning   Failed   Pod/hello   Error: ErrImagePull
+```
+
+Two rules to remember:
+
+- The Secret must be in the **same namespace** as the Pod. For each namespace, create it again.
+- To avoid `imagePullSecrets` in every Pod, add the Secret to the ServiceAccount, the identity of the Pods in the cluster. See [ServiceAccounts](/learn/kubernetes/security/service-accounts).
+
+<More title="Use the login of Docker for the Secret">
+
+After `docker login`, you can create the Secret from the file that Docker wrote:
+
+```text
+kubectl create secret docker-registry regcred --from-file=$HOME/.docker/config.json
+```
+
+This works only when the password is in the file. Docker Desktop keeps it in the password store of your computer. The file then has only the entry `credsStore`, and the kubelet cannot log in with it.
+
+Since v1.35, the kubelet also checks the credentials when a private image is already on the node. A Pod without the right Secret cannot use an image that another Pod has pulled.
+
+</More>
+
+## Build your own image
+
+From here on you need Docker or Podman. You have one of them, because kind runs the nodes with it. The commands of both tools are the same: with Podman, write `podman` instead of `docker`.
+
+Make a folder with one web page:
+
+```bash
+mkdir web
+echo "Hello from my image" > web/index.html
+```
+
+The Dockerfile says how to build the image. This one takes the nginx image and adds the page:
+
+```dockerfile title="web/Dockerfile"
+FROM nginx:1.30
+COPY index.html /usr/share/nginx/html/index.html
+```
+
+```bash
+docker build -t registry.example.com/demo/web:1.0 web
+```
+
+`-t` gives the name. The last word `web` is the **build context**, the folder from which `COPY` takes its files. In many examples you see a dot there, which means the current folder. When the Dockerfile has another name, add `-f FILE`.
+
+Test the image without Kubernetes:
+
+```bash
+docker run --rm -d --name web -p 8080:80 registry.example.com/demo/web:1.0
+curl -s --retry 5 --retry-all-errors http://localhost:8080
+docker stop web
+```
+
+```text
+Hello from my image
+```
+
+### Tag, push, save, load
+
+| Command | What it does |
+| --- | --- |
+| `docker images` | Lists the images on your computer. |
+| `docker tag SOURCE TARGET` | Gives an image a second name. It copies nothing. |
+| `docker login REGISTRY` | Logs in to a registry. |
+| `docker push IMAGE` | Uploads the image to the registry in its name. |
+| `docker save -o FILE IMAGE` | Writes the image to a tar file. |
+| `docker load -i FILE` | Reads the image back from a tar file. |
+
+Save your image to a file:
+
+```bash
 docker save -o web-1.0.tar registry.example.com/demo/web:1.0
 ls -l web-1.0.tar
 ```
 
-With Podman, replace `docker` with `podman` in the two commands.
+### Run it in the cluster without a registry
 
-Load the archive into the nodes. Use the command of your local cluster:
-
-```bash
-# kind: add --name CLUSTER when the cluster is not named "kind"
-kind load image-archive web-1.0.tar
-
-# minikube
-minikube image load web-1.0.tar
-```
-
-Run the Pod with `imagePullPolicy: Never`. The kubelet uses the image from the node and does not contact `registry.example.com`:
+kind can load the tar file into its nodes. With `--image-pull-policy=Never`, the node uses this image and does not ask `registry.example.com`:
 
 ```bash
+kind load image-archive web-1.0.tar     # minikube: minikube image load web-1.0.tar
 kubectl run web --image=registry.example.com/demo/web:1.0 --image-pull-policy=Never
 kubectl wait --for=condition=Ready pod/web --timeout=60s
-kubectl get pod web -o wide
-POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://$POD_IP
+kubectl exec web -- curl -s http://localhost
 ```
 
-The last command prints `Hello from my image`, together with messages of kubectl about the terminal session. If the Pod shows `ErrImageNeverPull`, the image is not on the node where the Pod runs: load the archive again and check the image name.
+```text
+Hello from my image
+```
 
-Clean up. The second command deletes the example Secret of this lesson:
+When the Pod shows `ErrImageNeverPull`, its node does not have the image. Check the name, and load the file again.
+
+Delete the examples:
 
 ```bash
 kubectl delete pod web
-kubectl delete secret regcred --ignore-not-found
+kubectl delete secret regcred
+```
+
+## Instructions in a Dockerfile
+
+| Instruction | What it does |
+| --- | --- |
+| `FROM` | The image to start from. |
+| `RUN` | Runs a command during the build, for example to install a package. |
+| `COPY` | Copies files from the build context into the image. |
+| `WORKDIR` | Sets the working directory. |
+| `ENV` | Sets an environment variable for the container. |
+| `ARG` | A variable only for the build. You set it with `--build-arg NAME=value`. |
+| `EXPOSE` | Documents the port of the application. It does not open the port. |
+| `USER` | The user of the process. Use a number, not root. |
+| `ENTRYPOINT` | The program that starts. |
+| `CMD` | The arguments of this program, or the whole command when there is no `ENTRYPOINT`. |
+
+Write `ENTRYPOINT` and `CMD` as a list: `ENTRYPOINT ["/app"]`. Then the program starts directly and gets the signal `SIGTERM` when the Pod stops. Without the list, a shell starts the program, and the signal does not reach it.
+
+[Commands, args, and env](/learn/kubernetes/configuration/commands-args-and-env) shows how a Pod replaces both.
+
+Never put a password into `ENV` or `ARG`. Everyone who has the image can read it.
+
+## Small images with a multi-stage build
+
+To compile a program you need a compiler, but to run it you do not. A **multi-stage build** uses two images in one Dockerfile: the first compiles, and the second takes only the result. This example is a small web server in Go:
+
+```go title="hello/main.go"
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello from version %s\n", os.Getenv("APP_VERSION"))
+	})
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+```text title="hello/go.mod"
+module hello
+
+go 1.27
+```
+
+```dockerfile title="hello/Dockerfile" {1,6,9}
+FROM golang:1.27 AS build
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 go build -o /out/hello .
+
+FROM alpine:3.23
+ARG VERSION=dev
+ENV APP_VERSION=${VERSION}
+COPY --from=build /out/hello /usr/local/bin/hello
+EXPOSE 8080
+USER 10001
+ENTRYPOINT ["/usr/local/bin/hello"]
+```
+
+- The first `FROM` starts the stage with the name `build`. It has the Go compiler and is several hundred megabytes big.
+- The second `FROM` starts again from the small image `alpine`. Only this last stage becomes your image.
+- `CGO_ENABLED=0` makes a program that needs no C library. So it runs on `alpine`, which has a different C library than the `golang` image.
+- `COPY --from=build` takes the finished program from the first stage.
+- `ARG VERSION` gets the version during the build, and `ENV` keeps it for the running container.
+
+A small image is pulled faster. It also has fewer programs that can have a security problem.
+
+<Callout type="exam">
+A CKAD task can give you a Dockerfile and ask for an image with a certain name and tag, saved to a certain file. Use the tool that the task names, or the one that is installed. Podman puts `localhost/` in front of a name without a registry, for example `localhost/web:1.0`. The short name `web:1.0` still works in its commands.
+</Callout>
+
+## Practice
+
+<Lab title="Build an image, save it to a file, and run it in a Pod">
+
+Use your kind cluster and the three files in the folder `hello` from this lesson.
+
+1. Build the image `registry.example.com/demo/hello:1.0`. The build argument `VERSION` has the value `1.0`.
+2. Save the image to the file `hello-1.0.tar`.
+3. Load the file into the nodes of the cluster.
+4. Run a Pod `hello` with this image. The Pod must never try to pull the image.
+5. Check from a temporary Pod that `hello` answers on port 8080 with `hello from version 1.0`.
+
+<Solution>
+
+Build and save the image. With Podman, write `podman` instead of `docker`:
+
+```bash
+docker build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 hello
+docker save -o hello-1.0.tar registry.example.com/demo/hello:1.0
+ls -l hello-1.0.tar
+```
+
+Load the file and start the Pod. For minikube, use `minikube image load hello-1.0.tar`:
+
+```bash
+kind load image-archive hello-1.0.tar
+kubectl run hello --image=registry.example.com/demo/hello:1.0 --image-pull-policy=Never
+kubectl wait --for=condition=Ready pod/hello --timeout=60s
+```
+
+Call it from a temporary Pod:
+
+```bash
+POD_IP=$(kubectl get pod hello -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP:8080
+```
+
+```text
+hello from version 1.0
+```
+
+Clean up:
+
+```bash
+kubectl delete pod hello
+docker rmi registry.example.com/demo/hello:1.0 registry.example.com/demo/web:1.0
 ```
 
 </Solution>
@@ -304,8 +355,8 @@ kubectl delete secret regcred --ignore-not-found
 
 ## Summary
 
-- An image reference is `registry/repository:tag@digest`. Without a registry, Kubernetes uses Docker Hub, and without a tag it uses `latest`.
-- A multi-stage Dockerfile builds in one stage and copies only the result into a small final image. `USER` makes it run without root.
-- `docker` and `podman` share the same commands: `build -t`, `tag`, `push`, `save -o`, and `load -i`.
-- `imagePullPolicy` defaults to `Always` for `latest` or no tag and to `IfNotPresent` otherwise. It is set only when the object is created.
-- Private registries need a `docker-registry` Secret in the namespace of the Pod, referenced in `imagePullSecrets` or in the ServiceAccount.
+- An image name is `registry/repository:tag`. Without a registry it means Docker Hub, and without a tag it means `latest`.
+- `imagePullPolicy` is `Always` for `latest` and `IfNotPresent` for other tags. It is set once, when the object is created.
+- For a private registry, create a Secret with `kubectl create secret docker-registry` in the namespace of the Pod, and name it in `imagePullSecrets`.
+- `docker build -t NAME FOLDER` builds an image, and `docker save -o FILE NAME` writes it to a file. Podman has the same commands.
+- A multi-stage build keeps the compiler out of the final image.

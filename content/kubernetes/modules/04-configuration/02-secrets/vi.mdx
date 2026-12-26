@@ -1,151 +1,85 @@
 ---
 title: Secret
-description: Lưu password, token và TLS key trong Secret, đưa chúng vào Pod dưới dạng variable hoặc file, và hiểu Secret bảo vệ được gì, không bảo vệ được gì.
+description: Lưu password, TLS key và thông tin đăng nhập registry trong Secret, dùng chúng trong Pod dưới dạng variable hoặc file, và biết ai đọc được chúng.
 ---
 
-**Secret** là API object dành cho một lượng nhỏ dữ liệu nhạy cảm: password, token, key. Nó hoạt động gần giống [ConfigMap](/learn/kubernetes/configuration/configmaps), nhưng được Kubernetes xử lý cẩn thận hơn. Bài này hướng dẫn cách tạo và dùng Secret, đồng thời chỉ ra giới hạn bảo vệ của Secret.
+Password không nên nằm trong image hay trong manifest của Pod, nơi ai cũng đọc được. **Secret** là object dành cho loại dữ liệu này. Nó hoạt động giống [ConfigMap](/learn/kubernetes/configuration/configmaps), và Kubernetes xử lý nó cẩn thận hơn.
 
-## Secret bảo vệ được gì
+Trong bài này, bạn tạo Secret, đọc Secret và dùng nó trong Pod. Cuối bài, bạn thấy Secret bảo vệ được gì và không bảo vệ được gì.
 
-Các value trong Secret **chỉ được encode base64 chứ không mã hóa**. Ai cũng decode được base64. Mặc định, API server lưu Secret trong etcd mà không mã hóa.
+## Tạo và đọc Secret
 
-Những gì Kubernetes làm cho Secret:
-
-- Dữ liệu nằm trong một object riêng, không nằm trong Pod spec hay trong image. Bạn có thể dùng RBAC để giới hạn ai được đọc dữ liệu đó.
-- Theo mặc định, `kubectl get` và `kubectl describe` không in ra các value. `kubectl get -o yaml` thì có, ở dạng base64.
-- Secret chỉ được gửi tới một node khi có Pod trên node đó cần nó.
-- Kubelet giữ dữ liệu của Secret đã mount trong `tmpfs` (trong memory), không ghi xuống đĩa của node. Khi Pod bị xóa, kubelet xóa luôn bản copy của mình.
-
-Giới hạn của lớp bảo vệ:
-
-- Ai đọc được etcd hoặc bản backup của etcd thì đọc được mọi Secret, trừ khi bạn bật encryption at rest.
-- User có quyền `get`, `list` hoặc `watch` Secret trong một namespace sẽ đọc được mọi value trong namespace đó.
-- User có quyền tạo Pod trong một namespace có thể mount bất kỳ Secret nào của namespace đó rồi đọc nó. Quyền tạo Deployment cũng cho phép làm như vậy.
-- Một Secret manifest nằm trong Git repository sẽ để lộ dữ liệu cho mọi người đọc được repository.
-
-Vì vậy, Secret an toàn đến đâu là tùy vào các quy tắc truy cập áp dụng cho nó. Hãy cấp quyền tối thiểu bằng [RBAC](/learn/kubernetes/security/rbac) và mã hóa Secret at rest (xem cuối bài).
-
-<Diagram name="secret-to-container" />
-
-Chỉ kubelet của node đang chạy Pod mới yêu cầu Secret. Container nhìn thấy giá trị gốc, vì kubelet decode base64 trước khi ghi file hoặc đặt variable.
-
-## Các type của Secret
-
-Field `type` cho Kubernetes và các tool khác biết Secret chứa gì. Với các type có sẵn, API server kiểm tra xem những key bắt buộc đã có hay chưa.
-
-| Type | Dùng cho | Key bắt buộc |
-| --- | --- | --- |
-| `Opaque` | Dữ liệu bất kỳ. Đây là type mặc định. | Không có |
-| `kubernetes.io/tls` | TLS certificate và private key | `tls.crt`, `tls.key` |
-| `kubernetes.io/dockerconfigjson` | Credential cho image registry | `.dockerconfigjson` |
-| `kubernetes.io/service-account-token` | ServiceAccount token dài hạn (cách cũ) | Annotation `kubernetes.io/service-account.name` |
-| `kubernetes.io/basic-auth` | User name và password | `username` hoặc `password` |
-| `kubernetes.io/ssh-auth` | SSH private key | `ssh-privatekey` |
-
-Credential của registry được dùng cùng `imagePullSecrets`, xem bài [Container Image](/learn/kubernetes/workloads/container-images). Ngày nay Pod nhận ServiceAccount token ngắn hạn theo một cách khác, xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts).
-
-## Tạo Secret
-
-### Bằng kubectl
-
-`kubectl create secret` có ba lệnh con: `generic` cho Secret loại `Opaque`, `tls` và `docker-registry`. Các ví dụ đọc một số file. Hãy tạo chúng trước:
+Một ứng dụng cần user và password cho database. Hãy đặt cả hai vào một Secret:
 
 ```bash
-printf '%s' 'app' > username.txt
-printf '%s' 'demo-password' > password.txt
-openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
-```
-
-Gõ một password cho ví dụ về registry sau lệnh này rồi nhấn Enter. Terminal không hiện nó ra, và ở đây bạn gõ gì cũng được:
-
-```bash
-read -rs REGISTRY_PASSWORD
-```
-
-Bây giờ tạo các Secret:
-
-```bash
-# Secret loại Opaque từ các giá trị literal
 kubectl create secret generic db-cred --from-literal=username=app --from-literal=password='demo-password'
-
-# Secret loại Opaque từ file: key là tên file, hoặc tên do bạn đặt
-kubectl create secret generic db-files --from-file=./username.txt --from-file=password=./password.txt
-
-# TLS Secret từ một certificate dạng PEM và private key của nó
-kubectl create secret tls web-tls --cert=tls.crt --key=tls.key
-
-# Credential của registry (type kubernetes.io/dockerconfigjson)
-kubectl create secret docker-registry regcred --docker-server=registry.example.com --docker-username=demo --docker-password="$REGISTRY_PASSWORD"
-```
-
-- Hãy đặt giá trị literal trong dấu nháy đơn khi nó chứa các ký tự như `$`, `!`, `*` hay `\`. Nếu thiếu dấu nháy, shell sẽ làm thay đổi giá trị.
-- Giá trị gõ trên dòng lệnh nằm lại trong shell history. Dùng `echo` để ghi giá trị vào file cũng vậy. Với password thật, hãy chạy `read -rs PW` rồi nhập giá trị, ghi ra file bằng `printf '%s' "$PW" > password.txt`, tạo Secret với `--from-file`, rồi xóa file. `printf '%s'` không thêm ký tự xuống dòng. Ký tự xuống dòng ở cuối file sẽ trở thành một phần của value.
-- `generic` còn nhận `--from-env-file` và `--type`, ví dụ `--type=kubernetes.io/ssh-auth`.
-
-### Bằng manifest
-
-Secret manifest có hai field chứa dữ liệu:
-
-- `data`: mọi value phải được encode base64.
-- `stringData`: plain text. API server encode các value rồi gộp chúng vào `data`.
-
-```yaml title="db-cred.yaml"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-cred
-type: Opaque
-stringData:
-  username: app
-  password: demo-password
-```
-
-Cũng Secret đó, viết bằng `data`:
-
-```yaml title="db-cred-data.yaml"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-cred
-type: Opaque
-data:
-  username: YXBw
-  password: ZGVtby1wYXNzd29yZA==
-```
-
-Encode một giá trị bằng `echo -n 'app' | base64`. Đừng quên `-n`: nếu thiếu, value sẽ kết thúc bằng một ký tự xuống dòng và việc đăng nhập sẽ thất bại mà không rõ lý do. Với value dài như certificate, hãy dùng `base64 -w0 tls.crt`. Lệnh này in cả value trên một dòng. Mặc định, `base64` trên Linux xuống dòng sau mỗi 76 ký tự.
-
-`stringData` là field chỉ ghi. Khi đọc Secret từ API, bạn chỉ thấy `data`. Nếu một key có ở cả hai field, giá trị trong `stringData` thắng.
-
-## Đọc Secret
-
-```bash
-kubectl get secret db-cred
 kubectl describe secret db-cred
 ```
 
 ```text
-NAME      TYPE     DATA   AGE
-db-cred   Opaque   2      10s
+Name:         db-cred
+Namespace:    default
+Labels:       <none>
+Annotations:  <none>
+
+Type:  Opaque
+
+Data
+====
+password:  13 bytes
+username:  3 bytes
 ```
 
-`describe` hiện các key và kích thước của từng value, không hiện nội dung. Để đọc một value, hãy lấy đúng field đó rồi decode:
+`generic` nghĩa là bạn tự chọn key và value tùy ý. Dấu nháy đơn quanh password giữ cho shell không đụng tới các ký tự như `$` và `!`.
+
+`describe` chỉ hiện kích thước của từng value. Các value nằm trong output dạng YAML:
+
+```bash
+kubectl get secret db-cred -o yaml
+```
+
+```text
+apiVersion: v1
+data:
+  password: ZGVtby1wYXNzd29yZA==
+  username: YXBw
+kind: Secret
+...
+type: Opaque
+```
+
+Trông các value có vẻ bí mật, nhưng không phải vậy. Đây là **base64**, một cách viết mọi loại dữ liệu thành text thường. Ai cũng chuyển ngược lại được mà không cần key:
 
 ```bash
 kubectl get secret db-cred -o jsonpath='{.data.password}' | base64 -d
 ```
 
-Dấu chấm trong tên key phải được escape bằng dấu gạch chéo ngược:
+```text
+demo-password
+```
+
+Hãy nhớ lệnh này. Đề thi hay yêu cầu ghi một value như vậy vào file, bằng cách thêm `> /path/to/file` ở cuối.
+
+### Tạo từ file
+
+`--from-file` hoạt động như với ConfigMap: key là tên file, hoặc là tên do bạn đặt.
 
 ```bash
-kubectl get secret web-tls -o jsonpath='{.data.tls\.crt}' | base64 -d
+printf '%s' 'demo-password' > password.txt
+kubectl create secret generic db-file --from-file=password=password.txt
 ```
+
+Hãy ghi file bằng `printf '%s'`, đừng dùng `echo`. `echo` thêm một ký tự xuống dòng ở cuối, và ký tự đó trở thành một phần của password. Khi đó đăng nhập sẽ thất bại mà rất khó thấy lý do.
+
+<Callout type="tip" title="Với password thật">
+Mọi thứ bạn gõ trên dòng lệnh đều nằm lại trong history của shell. Với password thật, hãy chạy `read -rs PW`, gõ password, rồi ghi vào file bằng `printf '%s' "$PW" > password.txt`. Tạo Secret bằng `--from-file`, rồi xóa file.
+</Callout>
 
 ## Dùng Secret trong Pod
 
-Pod dùng Secret theo đúng hai cách như với ConfigMap. Secret phải nằm trong namespace của Pod.
+Pod sau nhận user name dưới dạng environment variable, và nhận mọi key dưới dạng file:
 
-```yaml title="db-client.yaml"
+```yaml title="db-client.yaml" {10-15,17-19,21-24}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -172,43 +106,146 @@ spec:
       defaultMode: 0400
 ```
 
-### Dưới dạng environment variable
-
-- `env[].valueFrom.secretKeyRef` đọc một key.
-- `envFrom[].secretRef` đọc tất cả các key, có thể kèm `prefix`.
-
-### Dưới dạng file
-
-- Loại volume là `secret`, và field chứa tên Secret là `secretName`. Volume `configMap` thì dùng `name`. Nhầm lẫn hai field này là lỗi hay gặp.
-- Mỗi key trở thành một file: `/etc/db/username` và `/etc/db/password`. Dùng `items` để chọn key và đặt đường dẫn file.
-- File có mode `0644`. `defaultMode: 0400` chỉ cho owner đọc. Bạn cũng có thể đặt `mode` trên từng item. Trong YAML, bạn viết được mode ở dạng octal. Trong JSON, bạn phải viết giá trị thập phân (`256` cho `0400`).
-- File thuộc về root. Với mode chặt như `0400`, container chạy bằng user khác không đọc được. Field `fsGroup` trong `securityContext` của Pod giải quyết việc này: nó gán các file cho một group của container. Xem bài [Security Context](/learn/kubernetes/security/security-contexts).
+- `secretKeyRef` đọc một key vào variable `DB_USER`.
+- Volume loại `secret` tạo một file cho mỗi key. Field của nó là `secretName`, còn volume `configMap` thì dùng `name`.
+- `defaultMode: 0400` đặt mode cho các file. Chỉ owner, ở đây là root, đọc được chúng.
 
 ```bash
 kubectl apply -f db-client.yaml
 kubectl wait --for=condition=Ready pod/db-client --timeout=120s
 kubectl exec db-client -- printenv DB_USER
+kubectl exec db-client -- ls -lL /etc/db
 kubectl exec db-client -- cat /etc/db/password
-kubectl exec db-client -- df /etc/db
 ```
 
-Lệnh cuối cho thấy file system của `/etc/db` là `tmpfs`.
+```text
+app
+total 8
+-r--------    1 root     root            13 Dec 26 08:24 password
+-r--------    1 root     root             3 Dec 26 08:24 username
+demo-password
+```
 
-Khi Secret thay đổi, mọi thứ diễn ra giống như với ConfigMap. File trong Secret volume đổi theo Secret sau một khoảng trễ. Environment variable và mount bằng `subPath` giữ giá trị cũ cho tới khi container start lại.
+Container thấy giá trị gốc, vì kubelet đã decode đoạn text base64.
 
-Nếu Secret hoặc key không tồn tại, các container không start, và Pod có một event nêu tên Secret. Kubelet thử lại liên tục. Thêm `optional: true` vào reference để Pod start được khi thiếu Secret.
+Có ba cách dùng Secret, giống như với ConfigMap:
 
-<Callout type="tip" title="File hay variable?">
-Hãy ưu tiên file cho các giá trị nhạy cảm. File trong volume `tmpfs` có thể có mode chặt chẽ và đổi theo Secret. Environment variable được truyền cho mọi process con trong container, giữ giá trị cũ sau khi Secret đổi, và rất dễ bị in nhầm ra log. Chỉ đưa Secret cho container cần nó, đừng đưa cho mọi container của Pod.
-</Callout>
+| Bạn muốn | Field trong Pod |
+| --- | --- |
+| Một key thành variable | `env[].valueFrom.secretKeyRef` |
+| Mọi key thành variable | `envFrom[].secretRef` |
+| Các key thành file | `volumes[].secret.secretName` |
 
-## Secret immutable
+Trong volume, `items` chọn từng key, giống volume `configMap`.
 
-Giống ConfigMap, Secret có thể có `immutable: true` ở cấp cao nhất. Từ lúc đó bạn không sửa được `data` và không gỡ được field này. Muốn đổi giá trị, hãy xóa Secret rồi tạo lại, sau đó tạo lại các Pod dùng nó. Secret immutable an toàn trước các thay đổi vô ý và giảm tải cho `kube-apiserver`, vì kubelet không watch Secret đó.
+Với password, dùng file thì tốt hơn. Một chương trình có thể vô tình in các variable của nó ra log, và nó truyền chúng cho mọi chương trình mà nó start.
 
-## Encryption at rest
+Các quy tắc sau cũng giống ConfigMap:
 
-Phần này dành cho cluster administrator. Curriculum CKA không nêu encryption at rest, nhưng đây là bài tập tốt cho một kỹ năng cần khi thi: sửa static Pod manifest của API server. Mặc định, Secret nằm trong etcd ở dạng text base64 không mã hóa. Để mã hóa, hãy đưa cho `kube-apiserver` một file `EncryptionConfiguration`:
+- Secret phải nằm trong namespace của Pod. Nếu thiếu Secret, container không start, và có một event nêu tên Secret đó.
+- Khi Secret thay đổi, các file đổi theo sau khoảng một phút. Variable giữ giá trị cũ cho tới khi container start lại.
+- Với `immutable: true`, không ai sửa được Secret nữa.
+
+Container không chạy bằng root thì không đọc được file có mode `0400`. Field `fsGroup` giải quyết việc này. Xem bài [Security Context](/learn/kubernetes/security/security-contexts).
+
+## Certificate và thông tin đăng nhập registry
+
+Mỗi Secret có một **type**. Nó cho Kubernetes biết trong đó phải có những key nào. `kubectl create secret` có ba loại:
+
+| Lệnh | Type | Dùng cho |
+| --- | --- | --- |
+| `generic` | `Opaque` | Các key do bạn tự đặt |
+| `tls` | `kubernetes.io/tls` | Certificate và private key của nó |
+| `docker-registry` | `kubernetes.io/dockerconfigjson` | Đăng nhập vào registry, xem bài [Container Image](/learn/kubernetes/workloads/container-images) |
+
+Tạo một certificate để thử, rồi tạo Secret từ hai file. `openssl` in ra các dấu chấm và dấu cộng trong lúc chạy:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
+kubectl create secret tls web-tls --cert=tls.crt --key=tls.key
+kubectl get secrets
+```
+
+```text
+NAME      TYPE                DATA   AGE
+db-cred   Opaque              2      2s
+db-file   Opaque              1      2s
+web-tls   kubernetes.io/tls   2      0s
+```
+
+Key trong TLS Secret luôn có tên `tls.crt` và `tls.key`. Trong `jsonpath`, dấu chấm ngăn cách hai field. Vì vậy, hãy đặt dấu gạch chéo ngược trước dấu chấm thuộc về tên key:
+
+```bash
+kubectl get secret web-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject
+```
+
+```text
+subject=CN = web.example.com
+```
+
+## Viết Secret dưới dạng manifest
+
+Cách dễ nhất là thêm `--dry-run=client -o yaml` vào sau một trong các lệnh trên. Khi viết bằng tay, hãy dùng `stringData` cho text thường:
+
+```yaml title="api-cred.yaml"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-cred
+type: Opaque
+stringData:
+  username: api
+  password: demo-password
+```
+
+```bash
+kubectl apply -f api-cred.yaml
+kubectl get secret api-cred -o jsonpath='{.data}{"\n"}'
+```
+
+```text
+{"password":"ZGVtby1wYXNzd29yZA==","username":"YXBp"}
+```
+
+API server chuyển các value vào `data` và encode chúng. Nếu viết thẳng trong `data`, bạn phải tự ghi base64. Tạo nó bằng `echo -n 'api' | base64`. Option `-n` bỏ ký tự xuống dòng.
+
+Đừng lưu manifest như vậy trong Git. Ai đọc được repository thì đọc được password.
+
+## Ai đọc được Secret
+
+<Diagram name="secret-to-container" />
+
+Kubernetes chỉ gửi Secret tới node có Pod cần nó. Node giữ các file này trong memory, không ghi xuống đĩa. Nhưng những người sau vẫn đọc được các value:
+
+- Ai có quyền `get` hoặc `list` Secret trong namespace.
+- Ai có quyền tạo Pod hoặc Deployment trong namespace. Người đó mount Secret vào một Pod rồi đọc file.
+- Ai đọc được dữ liệu của etcd, hoặc một bản backup của nó.
+
+Hai trường hợp đầu là chuyện phân quyền. Hãy chỉ cấp các quyền này cho ít người, bằng [RBAC](/learn/kubernetes/security/rbac). Với trường hợp thứ ba, có encryption at rest.
+
+### Encryption at rest
+
+API server lưu mọi object trong etcd, và nó không mã hóa Secret. Bạn có thể tận mắt thấy điều này. Trên cluster kind, lệnh sau hỏi thẳng etcd về Secret `db-cred` rồi tìm password trong câu trả lời:
+
+```bash
+kubectl exec -n kube-system etcd-kind-control-plane -- etcdctl \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  get /registry/secrets/default/db-cred | grep -a -o demo-password
+```
+
+```text
+demo-password
+```
+
+Password nằm đó ở dạng text thường. Vì vậy, mất một ổ đĩa hay một bản backup etcd là lộ mọi password của cluster. Với **encryption at rest**, API server mã hóa Secret trước khi ghi vào etcd, và key không nằm trong bản backup.
+
+Administrator bật tính năng này bằng một file và một flag của `kube-apiserver`. Curriculum CKA không nêu phần này, nên bạn có thể để các bước dưới đây lại đọc sau.
+
+<More title="Bật encryption at rest trong cluster kubeadm">
+
+Tạo file `/etc/kubernetes/enc/enc.yaml` trên mọi control plane node. Lấy key bằng `head -c 32 /dev/urandom | base64`:
 
 ```yaml title="/etc/kubernetes/enc/enc.yaml"
 apiVersion: apiserver.config.k8s.io/v1
@@ -224,11 +261,9 @@ resources:
       - identity: {}
 ```
 
-- Tạo key bằng `head -c 32 /dev/urandom | base64`.
-- Provider **đầu tiên** trong list dùng để mã hóa dữ liệu ghi mới. Khi đọc, API server thử lần lượt mọi provider trong list.
-- `identity` nghĩa là không mã hóa. Ở đây nó đứng cuối list, nhờ vậy API server vẫn đọc được các Secret chưa được mã hóa.
+Provider đầu tiên trong danh sách mã hóa dữ liệu mới. `identity` nghĩa là "không mã hóa". Nó có mặt để API server vẫn đọc được các Secret cũ.
 
-API server phải tìm thấy file này. Trên cluster dựng bằng kubeadm, hãy lưu một bản sao của `/etc/kubernetes/manifests/kube-apiserver.yaml` ở ngoài thư mục đó. Sau đó thêm ba phần vào manifest: flag, mount và một volume `hostPath` cho thư mục chứa file:
+Lưu một bản sao của `/etc/kubernetes/manifests/kube-apiserver.yaml` ở thư mục khác. Sau đó thêm ba phần vào manifest: flag, mount, và một volume chứa thư mục của file.
 
 ```yaml title="kube-apiserver.yaml (phần cần thêm)"
 spec:
@@ -247,17 +282,22 @@ spec:
       type: DirectoryOrCreate
 ```
 
-Kubelet thấy thay đổi và restart API server. Trong tối đa khoảng một phút, `kubectl` không nhận được trả lời. Chỉ dữ liệu ghi từ lúc này trở đi mới được mã hóa, vì vậy hãy ghi lại các Secret đang có: `kubectl get secrets --all-namespaces -o json | kubectl replace -f -`.
+Kubelet restart API server, và `kubectl` không nhận được trả lời trong tối đa khoảng một phút. Sau đó, chỉ các Secret mới được mã hóa. Hãy ghi lại các Secret cũ bằng `kubectl get secrets -A -o json | kubectl replace -f -`. Trong etcd, value đã mã hóa bắt đầu bằng `k8s:enc:`.
 
-- Value đã mã hóa trong etcd bắt đầu bằng `k8s:enc:`.
-- Key nằm trên đĩa của control plane node, vì vậy hãy bảo vệ file này. Mọi control plane node cần cùng một file.
-- Nếu mất key, không ai đọc lại được các Secret đã mã hóa. Hãy giữ một bản sao ở nơi an toàn, nhưng không để cạnh bản backup etcd.
-- Provider `kms` giữ key trong một key management service bên ngoài.
+Mất key thì không ai đọc được các Secret nữa. Hãy giữ một bản sao ở nơi an toàn, nhưng không để cạnh bản backup etcd. Mọi chi tiết nằm trong trang [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
 
-Các bước đầy đủ có trong trang [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
+</More>
+
+Xóa các ví dụ của bài này:
+
+```bash
+kubectl delete pod db-client --now
+kubectl delete secret db-cred db-file api-cred web-tls
+rm password.txt tls.crt tls.key
+```
 
 <Callout type="exam">
-Task thường yêu cầu đọc một value của Secret rồi lưu vào file: `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d > /path/file`. Hãy tạo Secret bằng `kubectl create secret generic|tls|docker-registry`, và thêm `--dry-run=client -o yaml` khi bạn cần manifest. Trong Pod, hãy nhớ `secretKeyRef` cho một variable, `secretRef` dưới `envFrom` và `secretName` trong volume.
+Hãy tạo Secret bằng `kubectl create secret generic`, `tls` hoặc `docker-registry`, đừng viết tay. Nhớ ba tên field cho Pod: `secretKeyRef` cho một variable, `secretRef` dưới `envFrom` cho mọi key, và `secretName` trong volume. Kiểm tra kết quả bằng `kubectl exec POD -- printenv` hoặc `cat`.
 </Callout>
 
 ## Thực hành
@@ -269,42 +309,33 @@ Tạo trạng thái ban đầu:
 ```bash
 kubectl create namespace demo
 kubectl -n demo create deployment reader --image=busybox:1.36 -- sleep 3600
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
 ```
 
 Các yêu cầu trong namespace `demo`:
 
 1. Tạo Secret `api-cred` có các key `username=api` và `password=demo-password`.
-2. Tạo một self-signed certificate bằng lệnh sau, rồi lưu certificate và key vào TLS Secret `web-tls`:
-
-   ```bash
-   openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
-   ```
-
+2. Tạo TLS Secret `web-tls` từ hai file `tls.crt` và `tls.key`.
 3. Sửa Deployment `reader` có sẵn. Environment variable `API_USER` lấy giá trị từ key `username` của `api-cred`. Secret `web-tls` được mount read-only tại `/etc/tls`, và chỉ owner đọc được các file.
-4. Đọc password từ Secret object rồi ghi giá trị đã decode vào `/tmp/password.txt`.
+4. Đọc password từ Secret object, rồi ghi giá trị đã decode vào `/tmp/password.txt`.
 
 <Solution>
 
-Tạo Secret generic:
+Tạo hai Secret:
 
 ```bash
 kubectl -n demo create secret generic api-cred --from-literal=username=api --from-literal=password='demo-password'
-```
-
-Chạy lệnh `openssl` trong đề bài, rồi tạo TLS Secret từ hai file:
-
-```bash
 kubectl -n demo create secret tls web-tls --cert=tls.crt --key=tls.key
 kubectl -n demo get secrets
 ```
 
 ```text
 NAME       TYPE                DATA   AGE
-api-cred   Opaque              2      40s
-web-tls    kubernetes.io/tls   2      5s
+api-cred   Opaque              2      0s
+web-tls    kubernetes.io/tls   2      0s
 ```
 
-Thêm `env`, `volumeMounts` và `volumes` bằng `kubectl -n demo edit deployment reader`, hoặc lưu các dòng sau vào một file:
+Thêm `env`, `volumeMounts` và `volumes` bằng `kubectl -n demo edit deployment reader`. Hoặc lưu các dòng sau vào một file:
 
 ```yaml title="reader-secrets.yaml"
 spec:
@@ -341,11 +372,11 @@ kubectl -n demo exec deployment/reader -- ls -lL /etc/tls
 ```text
 api
 total 8
--r--------    1 root     root          1123 Dec 25 09:00 tls.crt
--r--------    1 root     root          1704 Dec 25 09:00 tls.key
+-r--------    1 root     root          1131 Dec 26 08:25 tls.crt
+-r--------    1 root     root          1704 Dec 26 08:25 tls.key
 ```
 
-Kích thước và ngày giờ trên cluster của bạn sẽ khác. `ls -L` đi theo các symbolic link mà kubelet dùng trong volume, nhờ vậy bạn thấy mode của file thật.
+Nếu `printenv` không hiện gì, `kubectl` đã hỏi Pod cũ vẫn đang dừng. Hãy chờ 30 giây rồi chạy lại.
 
 Ghi password đã decode vào file:
 
@@ -354,14 +385,11 @@ kubectl -n demo get secret api-cred -o jsonpath='{.data.password}' | base64 -d >
 cat /tmp/password.txt
 ```
 
-Dọn dẹp. Ba lệnh cuối xóa các ví dụ của bài này trong namespace `default` và các file của chúng:
+Dọn dẹp:
 
 ```bash
 kubectl delete namespace demo
 rm tls.key tls.crt /tmp/password.txt
-kubectl delete pod db-client --ignore-not-found
-kubectl delete secret db-cred db-files web-tls regcred --ignore-not-found
-rm -f username.txt password.txt
 ```
 
 </Solution>
@@ -370,8 +398,7 @@ rm -f username.txt password.txt
 
 ## Tóm tắt
 
-- Secret giữ dữ liệu nhạy cảm ở dạng text base64. Base64 là cách encode chứ không phải mã hóa, và mặc định etcd lưu Secret không mã hóa.
-- Những thứ thật sự bảo vệ Secret là RBAC, encryption at rest bằng `EncryptionConfiguration` và việc giới hạn quyền tạo Pod.
-- Tạo Secret bằng `kubectl create secret generic`, `tls` hoặc `docker-registry`, hoặc bằng manifest dùng `data` (base64) hay `stringData` (plain text).
-- Pod đọc Secret bằng `secretKeyRef`, `envFrom.secretRef` hoặc volume `secret`. Kubelet giữ volume trong `tmpfs`, còn `defaultMode` đặt file mode.
-- Decode một value bằng `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d`.
+- Secret lưu dữ liệu nhạy cảm có dung lượng nhỏ. Bạn tạo nó bằng `kubectl create secret generic`, `tls` hoặc `docker-registry`.
+- Các value là text base64. Đây không phải mã hóa. Đọc một value bằng `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d`.
+- Pod nhận value qua `secretKeyRef`, `envFrom[].secretRef`, hoặc một volume có `secretName`. `defaultMode: 0400` chỉ cho owner đọc các file.
+- Ai được đọc Secret, được tạo Pod trong namespace, hoặc đọc được etcd thì thấy được các value. RBAC giới hạn hai trường hợp đầu, còn encryption at rest bảo vệ etcd.

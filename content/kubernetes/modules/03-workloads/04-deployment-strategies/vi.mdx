@@ -1,22 +1,22 @@
 ---
 title: Deployment Strategy
-description: Phát hành phiên bản mới bằng rolling update, recreate, blue/green hoặc canary, và dựng blue/green, canary bằng Deployment, label và một Service.
+description: Phát hành phiên bản mới bằng blue/green hoặc canary, dựng từ hai Deployment và một Service, và chọn strategy phù hợp cho mỗi lần phát hành.
 ---
 
-Deployment strategy là cách bạn thay phiên bản cũ của ứng dụng bằng phiên bản mới. Deployment có sẵn hai strategy: rolling update và recreate. Blue/green và canary là các pattern bạn tự dựng bằng hai Deployment và một Service. Bài này hướng dẫn cách dựng và khi nào nên chọn cách nào.
+Deployment có sẵn hai cách phát hành phiên bản mới. `RollingUpdate` thay Pod từng bước, còn `Recreate` dừng mọi Pod cũ trước. Với cả hai cách, người dùng nhận phiên bản mới trước khi bạn kịp kiểm tra nó trong cluster.
 
-## Hai strategy có sẵn
+**Blue/green** và **canary** giải quyết việc này. Bạn tự dựng chúng bằng hai Deployment và một Service, và trong bài này bạn làm cả hai.
 
-- **RollingUpdate** thay Pod từng bước. Pod cũ và Pod mới cùng phục vụ traffic trong lúc cập nhật. Không có downtime khi Pod có readiness probe và Pod cũ xử lý xong các request đang mở trước khi dừng.
-- **Recreate** dừng mọi Pod cũ trước rồi mới start Pod mới. Ứng dụng ngừng hoạt động trong một thời gian ngắn, nhưng hai phiên bản không bao giờ chạy cùng lúc.
+## Ý tưởng chung
 
-Cả hai đều là một thiết lập trong `.spec.strategy` của một Deployment. Bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets) giải thích các field và các lệnh rollback.
+Service là một địa chỉ cố định đứng trước một nhóm Pod. Nó có một label selector, và gửi traffic tới mọi Pod đã ready có label khớp. Nó không quan tâm Deployment nào đã tạo ra Pod. Vì vậy, bạn điều khiển traffic bằng label:
 
-Cả hai strategy đều không cho bạn kiểm tra phiên bản mới trước khi nó nhận traffic của người dùng. Với blue/green, bạn kiểm tra riêng phiên bản mới rồi mới chuyển traffic sang. Với canary, chỉ một phần nhỏ traffic thật đi vào phiên bản mới. Blue/green và canary dựa vào cùng một đặc điểm của Service: Service gửi traffic tới mọi Pod đã ready khớp với label selector của nó, bất kể Deployment nào tạo ra Pod đó. Xem bài [Service](/learn/kubernetes/services-networking/services).
+- **Blue/green**: selector chỉ khớp với Pod của một phiên bản. Bạn đổi selector, và toàn bộ traffic chuyển sang.
+- **Canary**: selector khớp với Pod của cả hai phiên bản. Phiên bản mới chỉ có vài Pod, nên nó chỉ nhận một ít traffic.
 
 ## Blue/green
 
-Bạn chạy hai bản đầy đủ của ứng dụng. **Blue** là phiên bản đang phục vụ người dùng. **Green** là phiên bản mới. Service trỏ tới blue. Khi green đã sẵn sàng và đã được kiểm tra, bạn đổi selector của Service, và toàn bộ traffic chuyển sang green cùng lúc.
+**Blue** là phiên bản đang phục vụ người dùng. **Green** là phiên bản mới. Cả hai cùng chạy đầy đủ, nhưng chỉ blue nhận traffic. Khi đã kiểm tra green xong, bạn đổi selector của Service.
 
 <Diagram name="blue-green-switch" />
 
@@ -24,9 +24,9 @@ Bạn chạy hai bản đầy đủ của ứng dụng. **Blue** là phiên bả
 
 ### Chạy blue và Service
 
-Các Pod có hai label. `app` là tên ứng dụng, còn `version` cho biết Pod thuộc bản nào. Service chọn theo cả hai label.
+Các Pod có hai label: `app` là tên ứng dụng, còn `version` là màu.
 
-```yaml title="web-blue.yaml" {10,15,28-30}
+```yaml title="web-blue.yaml" {9-10,14-15}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,50 +48,59 @@ spec:
           image: nginx:1.29
           ports:
             - containerPort: 80
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: web
-spec:
-  selector:
-    app: web
-    version: blue
-  ports:
-    - port: 80
-      targetPort: 80
 ```
+
+`kubectl expose` tạo một Service có selector giống Deployment:
 
 ```bash
 kubectl apply -f web-blue.yaml
+kubectl rollout status deployment/web-blue
+kubectl expose deployment web-blue --name=web --port=80
+kubectl get service web -o jsonpath='{.spec.selector}{"\n"}'
 ```
 
-### Deploy green bên cạnh blue
+```text
+{"app":"web","version":"blue"}
+```
 
-Green là một Deployment thứ hai, có tên riêng, label `version: green` và image mới.
+Start một Pod `client` để kiểm tra. nginx ghi phiên bản của nó vào header `Server` của mỗi câu trả lời. Flag `-S` của `wget` in các header ra, còn `-O /dev/null` bỏ nội dung trang:
 
-```yaml title="web-green.yaml"
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web-green
-spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: web
-      version: green
-  template:
-    metadata:
-      labels:
-        app: web
-        version: green
-    spec:
-      containers:
-        - name: nginx
-          image: nginx:1.30
-          ports:
-            - containerPort: 80
+```bash
+kubectl run client --image=busybox:1.37 -- sleep 3600
+kubectl wait --for=condition=Ready pod/client --timeout=120s
+kubectl exec client -- wget -qSO /dev/null http://web 2>&1 | grep Server
+```
+
+```text
+  Server: nginx/1.29.8
+```
+
+### Start green bên cạnh blue
+
+Green là chính Deployment đó với màu khác và image mới. `sed` tạo bản sao, còn `diff` cho thấy chỗ khác nhau:
+
+```bash
+sed -e 's/blue/green/' -e 's/nginx:1.29/nginx:1.30/' web-blue.yaml > web-green.yaml
+diff web-blue.yaml web-green.yaml
+```
+
+```text
+4c4
+<   name: web-blue
+---
+>   name: web-green
+10c10
+<       version: blue
+---
+>       version: green
+15c15
+<         version: blue
+---
+>         version: green
+19c19
+<           image: nginx:1.29
+---
+>           image: nginx:1.30
 ```
 
 ```bash
@@ -100,59 +109,54 @@ kubectl rollout status deployment/web-green
 kubectl get pods -l app=web -L version
 ```
 
-`-L version` thêm một cột hiện giá trị của label `version`. Green đã chạy, nhưng chưa nhận traffic từ Service `web`.
+`-L version` thêm một cột hiện giá trị của label này. Bạn thấy ba Pod blue và ba Pod green. Service vẫn gửi toàn bộ traffic tới blue.
 
-### Kiểm tra green trước khi chuyển
+### Kiểm tra green
 
-Tạo cho green một Service riêng để kiểm tra. `kubectl expose` chép selector của Deployment.
+Cho green một Service riêng để kiểm tra, rồi gọi nó:
 
 ```bash
 kubectl expose deployment web-green --name=web-green-test --port=80
-kubectl get endpointslices -l kubernetes.io/service-name=web-green-test
-```
-
-Sau đó gửi một request từ một [Pod tạm](/learn/kubernetes/workloads/pods). Option `-T 5` dừng `wget` sau 5 giây không có phản hồi:
-
-```bash
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'wget -T 5 -qSO /dev/null http://web-green-test 2>&1 | grep -o "nginx/1\.[0-9]*"'
+kubectl exec client -- wget -qSO /dev/null http://web-green-test 2>&1 | grep Server
 ```
 
 ```text
-nginx/1.30
+  Server: nginx/1.30.9
 ```
 
-`wget -S` in các header của response ra standard error, và `2>&1` chuyển chúng vào pipe. `grep -o` chỉ giữ lại phiên bản nginx trong header `Server`. Nếu lệnh không in phiên bản nào, `kube-proxy` trên node chưa biết Service mới. Hãy chạy lại lệnh.
+Nếu lệnh không in ra gì, các node chưa biết Service mới. Hãy chạy lại lệnh.
 
-### Chuyển Service
+### Chuyển traffic
 
-Đổi selector của Service `web` từ blue sang green. Dùng một trong hai lệnh sau:
+Đổi label `version` trong selector của Service `web`:
 
 ```bash
 kubectl patch service web -p '{"spec":{"selector":{"version":"green"}}}'
-kubectl set selector service web 'app=web,version=green'
 ```
 
-`kubectl patch` chỉ đổi key bạn chỉ định. `kubectl set selector` thay cả selector, nên bạn phải ghi đủ mọi label.
-
-### Kiểm tra kết quả
+Mọi node nhận được thay đổi này trong một hai giây. Sau đó gọi lại Service:
 
 ```bash
-kubectl describe service web
-kubectl get endpointslices -l kubernetes.io/service-name=web
-kubectl get pods -l app=web -L version -o wide
+kubectl exec client -- wget -qSO /dev/null http://web 2>&1 | grep Server
 ```
 
-Dòng `Selector` hiện `app=web,version=green`, và các địa chỉ endpoint là IP address của các Pod green.
+```text
+  Server: nginx/1.30.9
+```
 
-### Rollback hoặc dọn dẹp
+Bây giờ người dùng nhận phiên bản mới. Địa chỉ của Service vẫn như cũ.
 
-Để rollback, trỏ selector về blue. Blue vẫn đang chạy, nên thay đổi có hiệu lực ngay.
+`kubectl set selector service web 'app=web,version=green'` cho cùng kết quả. Lệnh này thay **cả** selector, nên bạn phải ghi đủ mọi label. `kubectl patch` chỉ đổi label mà bạn nêu ra.
+
+### Quay lại, hoặc xóa blue
+
+Blue vẫn đang chạy. Để quay lại, trỏ selector về `blue`. Sau một hai giây, traffic đã trở về bản cũ:
 
 ```bash
 kubectl patch service web -p '{"spec":{"selector":{"version":"blue"}}}'
 ```
 
-Nếu không có vấn đề gì, hãy giữ green. Trỏ Service về green lần nữa, và khi green đã chạy ổn một thời gian, xóa blue cùng Service dùng để kiểm tra:
+Khi green chạy tốt, hãy chuyển sang green lần nữa. Giữ blue thêm một thời gian, vì các kết nối đang mở tới Pod blue còn tiếp tục cho tới khi đóng. Sau đó xóa blue và Service dùng để kiểm tra:
 
 ```bash
 kubectl patch service web -p '{"spec":{"selector":{"version":"green"}}}'
@@ -162,27 +166,19 @@ kubectl delete service web-green-test
 
 </Steps>
 
-Những điểm cần biết về blue/green:
-
-- Bạn cần đủ tài nguyên cho hai bản đầy đủ trong lúc phát hành.
-- Việc chuyển áp dụng cho kết nối mới. Các kết nối đang mở tới Pod blue có thể tiếp tục cho tới khi đóng, nên hãy giữ blue chạy thêm một lúc.
-- Hai phiên bản phải làm việc được với cùng database và cùng dữ liệu, nếu không thì không rollback được.
-
-<Callout type="note" title="Vì sao không đổi label của Deployment cũ">
-Selector của Deployment không đổi được sau khi tạo. Với mỗi màu mới, bạn luôn tạo một Deployment mới. Lần sau, hai màu đổi vai trò cho nhau: green phục vụ người dùng, còn phiên bản mới trở thành blue.
-</Callout>
+Blue/green có cái giá của nó: trong một thời gian, bạn cần CPU và memory cho hai bản đầy đủ. Hai phiên bản cũng phải làm việc được với cùng một database. Nếu không, bạn không quay lại được.
 
 ## Canary
 
-Canary release gửi một phần nhỏ traffic tới phiên bản mới. Phần lớn người dùng vẫn ở phiên bản ổn định. Nếu canary chạy tốt, bạn tăng dần traffic cho nó. Nếu canary lỗi, chỉ một ít request bị ảnh hưởng.
+Canary release gửi một phần nhỏ traffic thật tới phiên bản mới. Khi phiên bản mới có lỗi, chỉ một ít request bị ảnh hưởng. Ngày xưa, thợ mỏ mang chim hoàng yến (canary) xuống hầm cũng vì lý do này: con chim nhận ra khí độc trước tiên.
 
-Với các object Kubernetes thông thường, bạn dựng như sau: hai Deployment dùng chung một label, và Service chỉ chọn theo label đó. Khi đó Service phân bổ kết nối cho mọi Pod của cả hai Deployment. Tỷ lệ traffic của canary bằng tỷ lệ Pod của nó trong tổng số Pod.
+Hai Deployment dùng chung label `app: shop`, và Service chỉ chọn theo label này. Label thứ hai, `track`, giúp phân biệt hai Deployment.
 
 <Diagram name="canary-share" />
 
-Deployment ổn định và Service:
+### Chạy phiên bản ổn định
 
-```yaml title="shop-stable.yaml" {10,15,28-29}
+```yaml title="shop-stable.yaml" {9-10,14-15}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -204,139 +200,106 @@ spec:
           image: nginx:1.29
           ports:
             - containerPort: 80
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: shop
-spec:
-  selector:
-    app: shop
-  ports:
-    - port: 80
-      targetPort: 80
 ```
 
-Deployment canary có tên khác, label `track: canary`, một replica và image mới:
-
-```yaml title="shop-canary.yaml"
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: shop-canary
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: shop
-      track: canary
-  template:
-    metadata:
-      labels:
-        app: shop
-        track: canary
-    spec:
-      containers:
-        - name: nginx
-          image: nginx:1.30
-          ports:
-            - containerPort: 80
-```
+Lần này, Service chỉ được chọn theo `app=shop`, không có `track`:
 
 ```bash
 kubectl apply -f shop-stable.yaml
+kubectl expose deployment shop-stable --name=shop --port=80 --selector=app=shop
+```
+
+### Thêm canary
+
+Canary có tên khác, `track: canary`, một replica và image mới:
+
+```bash
+sed -e 's/stable/canary/' -e 's/replicas: 3/replicas: 1/' -e 's/nginx:1.29/nginx:1.30/' shop-stable.yaml > shop-canary.yaml
 kubectl apply -f shop-canary.yaml
 kubectl rollout status deployment/shop-stable
 kubectl rollout status deployment/shop-canary
 kubectl get pods -l app=shop -L track
 ```
 
-Mỗi Deployment phải có label `track` trong selector của chính nó. Nếu không, hai selector chồng lấn nhau và hai Deployment có thể xung đột.
-
-Gửi 20 request và đếm số lần mỗi phiên bản trả lời. Vòng `for` gửi các request, còn `sort | uniq -c` đếm các dòng giống nhau:
-
-```bash
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+```text
+NAME                           READY   STATUS    RESTARTS   AGE   TRACK
+shop-canary-5fbbb4dbc6-zmgjh   1/1     Running   0          2s    canary
+shop-stable-6f96d8467f-gdqdl   1/1     Running   0          2s    stable
+shop-stable-6f96d8467f-n98s2   1/1     Running   0          2s    stable
+shop-stable-6f96d8467f-qzp8f   1/1     Running   0          2s    stable
 ```
 
-Output tương tự như sau. Các con số thay đổi giữa các lần chạy, vì Pod cho mỗi kết nối mới thường được chọn ngẫu nhiên:
+Service có bốn Pod, trong đó một Pod là canary. Vậy canary nhận khoảng 1/4 = 25% traffic. Chờ vài giây, sau đó gửi 20 request và đếm số câu trả lời của mỗi phiên bản:
+
+```bash
+kubectl exec client -- sh -c 'for i in $(seq 20); do wget -qSO /dev/null http://shop 2>&1 | grep Server; done' | sort | uniq -c
+```
 
 ```text
-     15 nginx/1.29
-      5 nginx/1.30
+     17   Server: nginx/1.29.8
+      3   Server: nginx/1.30.9
 ```
 
-Từ đây bạn có ba hướng đi. Tăng traffic cho canary, ở đây là 2 trên 4 Pod = 50%:
+Mỗi lần chạy, bạn nhận được con số khác và ít khi đúng 25%, vì Pod cho mỗi kết nối được chọn ngẫu nhiên. Càng nhiều request, tỷ lệ càng gần 25%.
+
+### Quyết định
+
+Theo dõi canary một thời gian, ví dụ log và số lần restart của nó:
 
 ```bash
-kubectl scale deployment shop-canary --replicas=2
-kubectl scale deployment shop-stable --replicas=2
+kubectl logs -l track=canary --prefix --tail=2
+kubectl get pods -l track=canary
 ```
 
-Promote phiên bản mới: cập nhật stable, rồi xóa canary:
+Sau đó bạn có ba cách đi tiếp:
+
+- **Tăng traffic**: đổi số replica. Với 2 Pod stable và 2 Pod canary, canary nhận 50%.
+- **Dừng lại**: xóa canary. Phiên bản ổn định nhận lại toàn bộ traffic.
+- **Hoàn tất**: đưa image mới vào Deployment stable, rồi xóa canary:
 
 ```bash
 kubectl set image deployment/shop-stable nginx=nginx:1.30
-kubectl scale deployment shop-stable --replicas=3
 kubectl rollout status deployment/shop-stable
 kubectl delete deployment shop-canary
 ```
 
-Hoặc hủy: không promote, và xóa canary bằng `kubectl delete deployment shop-canary`. Stable nhận lại toàn bộ traffic.
+### Giới hạn của cách này
 
-Trong lúc canary chạy, hãy theo dõi nó: `kubectl logs -l app=shop,track=canary --prefix` (`--prefix` ghi tên Pod trước mỗi dòng log), số lần restart của các Pod canary và tỷ lệ lỗi trong hệ thống monitoring của bạn.
+Tỷ lệ do số Pod quyết định, và nó không chính xác. Muốn có 1%, bạn cần 99 Pod stable và 1 Pod canary. Bạn cũng không chọn được **ai** nhận canary, ví dụ chỉ các tester của bạn.
 
-## Giới hạn của canary dựa trên số replica
+Muốn chia chính xác, phải có một thành phần xét từng HTTP request. Gateway API làm được việc này: `HTTPRoute` có `weight` cho từng phiên bản, ví dụ 95 và 5, và số Pod không còn quan trọng. Bạn sẽ học nó trong bài [Gateway API](/learn/kubernetes/services-networking/gateway-api).
 
-Cách dựa trên số replica đơn giản, nhưng không chính xác:
+Xóa các ví dụ:
 
-- **Tỷ lệ phụ thuộc số Pod.** Muốn 1%, bạn cần 99 Pod stable và 1 Pod canary.
-- **Service cân bằng kết nối, không cân bằng request.** Một client giữ nguyên một kết nối đang mở sẽ luôn được cùng một Pod phục vụ.
-- **Bạn không chọn được ai nhận canary.** Không có cách nào để canary chỉ nhận traffic của tester hoặc chỉ nhận các request có một header nhất định.
-- **Autoscaling làm đổi tỷ lệ.** Nếu HorizontalPodAutoscaler scale một trong hai Deployment, tỷ lệ sẽ lệch đi.
-
-Để chia chính xác, bạn cần một component định tuyến HTTP request. Gateway API làm được việc này bằng weight trong `HTTPRoute`. Mỗi phiên bản có Service riêng, và route đặt tỷ lệ cho từng Service:
-
-```yaml title="shop-httproute.yaml" {12,15}
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: shop
-spec:
-  parentRefs:
-    - name: main-gateway
-  rules:
-    - backendRefs:
-        - name: shop-stable
-          port: 80
-          weight: 95
-        - name: shop-canary
-          port: 80
-          weight: 5
+```bash
+kubectl delete deployment web-green shop-stable
+kubectl delete service web shop
+kubectl delete pod client --now
 ```
 
-Ở đây 5% request đi tới Service `shop-canary`, bất kể mỗi bên có bao nhiêu Pod. Manifest này cần các resource của Gateway API, một Gateway tên `main-gateway` và một controller trong cluster. Bài [Gateway API](/learn/kubernetes/services-networking/gateway-api) giải thích các thành phần này.
+## Nên chọn strategy nào
 
-## So sánh các strategy
-
-| Strategy | Downtime | Tài nguyên thêm | Rollback | Rủi ro cho người dùng |
-| --- | --- | --- | --- | --- |
-| Recreate | Có, cho tới khi Pod mới ready | Không cần | Chậm. Thêm một rollout có downtime | Cao. Mọi người dùng nhận phiên bản mới cùng lúc, sau một lần gián đoạn |
-| Rolling update | Không, khi có readiness probe | Ít, do `maxSurge` quyết định | `kubectl rollout undo`, chậm như một rollout | Trung bình. Sau mỗi bước, phiên bản mới đến với nhiều người dùng hơn |
-| Blue/green | Không | Thêm một bản đầy đủ | Rất nhanh. Đổi selector về như cũ | Trung bình. Mọi người dùng chuyển cùng lúc, nhưng bạn đã kiểm tra green trước |
-| Canary | Không | Ít, chỉ các Pod canary | Nhanh. Xóa canary | Thấp. Chỉ một phần traffic đi vào phiên bản mới |
-
-Rolling update là lựa chọn mặc định phù hợp với phần lớn ứng dụng. Chọn recreate khi hai phiên bản không chạy cùng nhau được. Chọn blue/green khi bạn cần quay về phiên bản cũ thật nhanh và chấp nhận chi phí cho lượng tài nguyên gấp đôi. Chọn canary khi bạn muốn thử trước một thay đổi rủi ro với traffic thật.
+| Strategy | Chọn khi | Cái giá |
+| --- | --- | --- |
+| `RollingUpdate` | Pod cũ và Pod mới chạy cùng nhau được. Phần lớn ứng dụng thuộc loại này. | Trong một lúc, người dùng thấy cả hai phiên bản. |
+| `Recreate` | Hai phiên bản không bao giờ được chạy cùng lúc. | Ứng dụng ngừng hoạt động trong lúc cập nhật. |
+| Blue/green | Bạn cần kiểm tra trước và quay lại được ngay. | Hai bản đầy đủ cùng chạy. |
+| Canary | Bạn muốn thử một thay đổi rủi ro với traffic thật. | Bạn phải tự theo dõi và quyết định. |
 
 <Callout type="exam">
-Trong CKAD, task blue/green và canary là task về label. Trước tiên, đọc selector của Service bằng `kubectl describe service NAME` và label của các Pod bằng `kubectl get pods --show-labels`. Blue/green: tạo Deployment mới, chờ nó ready, rồi đổi selector của Service. Canary: gắn cho Pod canary label mà Service đang chọn, và đặt số replica sao cho số Pod canary chia cho tổng số Pod bằng tỷ lệ trong task. Sau mỗi thay đổi, kiểm tra `kubectl get endpointslices -l kubernetes.io/service-name=NAME`.
+Blue/green và canary thuộc CKAD, và task loại này xoay quanh label. Trước tiên, đọc selector bằng `kubectl describe service NAME` và label bằng `kubectl get pods --show-labels`.
+
+- Blue/green: chờ Deployment mới ready rồi mới đổi selector.
+- Canary: gắn cho Pod mới label mà Service đang chọn. Tỷ lệ traffic là số Pod canary chia cho tổng số Pod.
+
+Cuối cùng, so các Pod IP với `kubectl get endpointslices -l kubernetes.io/service-name=NAME`.
 </Callout>
 
 ## Thực hành
 
 <Lab title="Task 1: chuyển Service từ blue sang green">
 
-Chuẩn bị trạng thái ban đầu trong namespace `demo`:
+Tạo trạng thái ban đầu trong namespace `demo`:
 
 ```bash
 kubectl create namespace demo
@@ -369,7 +332,7 @@ kubectl create deployment api-green -n demo --image=nginx:1.30 --replicas=3 --po
 kubectl rollout status deployment/api-green -n demo
 ```
 
-Chuyển Service và kiểm tra endpoint:
+Chuyển Service rồi so các địa chỉ của nó với Pod IP:
 
 ```bash
 kubectl set selector service api app=api-green -n demo
@@ -377,66 +340,61 @@ kubectl get endpointslices -n demo -l kubernetes.io/service-name=api
 kubectl get pods -n demo -l app=api-green -o wide
 ```
 
-Các địa chỉ trong EndpointSlice là IP address của ba Pod `api-green`. Sau đó scale blue xuống:
+EndpointSlice là danh sách địa chỉ Pod thuộc về một Service. Nó phải hiện IP của ba Pod green. Sau đó scale blue xuống và dọn dẹp:
 
 ```bash
 kubectl scale deployment api-blue -n demo --replicas=0
+kubectl delete namespace demo
 ```
-
-Để rollback, scale `api-blue` lên 3, chờ các Pod của nó ready, rồi chạy `kubectl set selector service api app=api-blue -n demo`.
 
 </Solution>
 
 </Lab>
 
-<Lab title="Task 2: thêm canary 20%">
+<Lab title="Task 2: thêm canary nhận 20% traffic">
 
-Chuẩn bị trạng thái ban đầu bằng file `shop-stable.yaml` trong bài này:
+Tạo trạng thái ban đầu bằng file `shop-stable.yaml` trong bài này:
 
 ```bash
+kubectl create namespace demo
 kubectl apply -n demo -f shop-stable.yaml
 kubectl scale deployment shop-stable -n demo --replicas=5
+kubectl expose deployment shop-stable -n demo --name=shop --port=80 --selector=app=shop
 ```
 
 Yêu cầu:
 
-1. Thêm Deployment `shop-canary` trong `demo` chạy `nginx:1.30`. Khoảng 20% request tới Service `shop` phải đến được canary.
-2. Tổng số Pod đứng sau Service `shop` vẫn phải là 5.
+1. Thêm Deployment `shop-canary` trong `demo` chạy `nginx:1.30`. Khoảng 20% request tới Service `shop` phải đến được nó.
+2. Tổng số Pod đứng sau Service `shop` vẫn là 5.
 3. Không đổi Service.
 
 <Solution>
 
 Service chọn `app=shop`. Với tổng 5 Pod, 20% là 1 Pod. Vậy canary có 1 replica và stable giảm xuống 4.
 
-Xuất Deployment stable ra file để làm điểm bắt đầu cho manifest canary:
+Trong kỳ thi, có thể bạn không có sẵn manifest của Deployment stable. Khi đó hãy xuất nó ra bằng `kubectl get deployment shop-stable -n demo -o yaml > shop-canary.yaml`. Sửa tên, `track` trong selector và trong template, `replicas` và image. Xóa `status` và những field mà cluster đã thêm vào `metadata`, như `uid` và `resourceVersion`.
 
-```bash
-kubectl get deployment shop-stable -n demo -o yaml > shop-canary.yaml
-```
-
-Sửa file: đặt tên là `shop-canary`, label `track` thành `canary` ở cả selector và Pod template, `replicas` thành 1 và image thành `nginx:1.30`. Xóa `status`, các annotation và những field được sinh tự động trong `metadata`, như `uid`, `resourceVersion`, `generation` và `creationTimestamp`. Kết quả là file `shop-canary.yaml` trong bài này.
+Ở đây, file `shop-canary.yaml` trong bài này đã có đúng nội dung cần dùng:
 
 ```bash
 kubectl apply -n demo -f shop-canary.yaml
 kubectl scale deployment shop-stable -n demo --replicas=4
 kubectl rollout status deployment/shop-canary -n demo
+kubectl get pods -n demo -l app=shop -L track
 ```
 
-Kiểm tra traffic và các Pod đứng sau Service:
+Bạn thấy 4 Pod có `track=stable` và 1 Pod có `track=canary`. Có thể còn một Pod stable thứ năm đang dừng. Kiểm tra traffic:
 
 ```bash
-kubectl get pods -n demo -l app=shop -L track
-kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 20); do wget -T 5 -qSO /dev/null http://shop 2>&1 | grep -o "nginx/1\.[0-9]*"; done | sort | uniq -c'
+kubectl run client -n demo --image=busybox:1.37 -- sleep 3600
+kubectl wait -n demo --for=condition=Ready pod/client --timeout=120s
+kubectl exec -n demo client -- sh -c 'for i in $(seq 20); do wget -qSO /dev/null http://shop 2>&1 | grep Server; done' | sort | uniq -c
 ```
 
-Bạn thấy 4 Pod có `track=stable` và 1 Pod có `track=canary`. Có thể còn một Pod stable thứ năm đang dừng. Khoảng 4 trên 20 request được `nginx/1.30` trả lời.
-
-Dọn dẹp. Hai lệnh cuối xóa các ví dụ của bài này trong namespace `default`. Các bài sau dùng lại tên `web`:
+Khoảng 4 trên 20 câu trả lời đến từ `nginx/1.30`. Dọn dẹp. Lệnh này mất 30 giây, vì `sleep` không phản ứng với `SIGTERM`:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete deployment web-blue web-green shop-stable shop-canary --ignore-not-found
-kubectl delete service web web-green-test shop --ignore-not-found
 ```
 
 </Solution>
@@ -445,8 +403,8 @@ kubectl delete service web web-green-test shop --ignore-not-found
 
 ## Tóm tắt
 
-- Rolling update và recreate có sẵn trong Deployment. Blue/green và canary là pattern dùng hai Deployment và một Service.
-- Blue/green: hai bản đầy đủ, và selector của Service quyết định bản nào nhận toàn bộ traffic. Rollback chỉ là một lần đổi selector.
-- Canary: hai Deployment dùng chung label mà Service chọn. Tỷ lệ traffic của canary bằng tỷ lệ Pod của nó trong tổng số Pod.
-- Canary dựa trên số replica không chính xác. `HTTPRoute` có weight chia request theo phần trăm.
-- Chọn strategy theo downtime, tài nguyên thêm, tốc độ rollback và rủi ro.
+- Service gửi traffic tới mọi Pod đã ready khớp với selector, bất kể Pod đến từ Deployment nào. Blue/green và canary chỉ dựa vào điều này.
+- Blue/green: hai bản đầy đủ cùng chạy, và selector của Service chọn một bản. Đổi selector là chuyển toàn bộ traffic, kể cả khi quay lại.
+- Canary: hai Deployment dùng chung label mà Service chọn. Canary nhận phần traffic theo số Pod của nó, ví dụ 1 trên 5 Pod là 20%.
+- Mỗi Deployment cần một label riêng trong selector, như `version` hay `track`. Nếu không, hai Deployment có thể xung đột và chạy sai.
+- `HTTPRoute` với `weight` chia request chính xác, không cần tính số replica.

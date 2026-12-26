@@ -1,41 +1,72 @@
 ---
 title: Deployments and ReplicaSets
-description: Run a stateless application with a Deployment, scale it, update it with a rolling update, and roll back to an earlier revision.
+description: Run a stateless application with a Deployment, scale it, update it with a rolling update, and go back to an old revision.
 ---
 
-A Deployment keeps a set of identical Pods running and replaces them in a controlled way when you change the application. It is the standard resource for stateless workloads. A Deployment does not manage Pods directly: it manages ReplicaSets, and each ReplicaSet manages Pods.
+A Pod that you create yourself is gone when its node fails, and nobody replaces it. A **Deployment** solves this. It keeps a number of identical Pods running, replaces them step by step when you change the image, and can go back to an old version.
 
-## Deployment, ReplicaSet, Pod
+In this lesson you create a Deployment, scale it, update it, roll it back, and look at an update that gets stuck.
 
-A **ReplicaSet** has three parts: a number of `replicas`, a label `selector`, and a Pod `template`. Its controller counts the Pods that match the selector. If there are too few, it creates Pods from the template. If there are too many, it deletes some. This is why a deleted Pod comes back.
+## Create a Deployment
 
-A ReplicaSet cannot change the Pods that already run. A **Deployment** adds this ability. For each version of the Pod template, the Deployment creates one ReplicaSet. During an update it scales the new ReplicaSet up and the old one down.
+One command creates a Deployment with four Pods:
 
-<Diagram name="deployment-ownership" />
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=4 --port=80
+kubectl rollout status deployment/web
+kubectl get deployments,replicasets,pods -l app=web
+```
 
-Read the names from top to bottom. The ReplicaSet name is the Deployment name plus a hash of the Pod template. The Pod name adds a random suffix. The same hash is in the label `pod-template-hash` on the ReplicaSet and its Pods, so two ReplicaSets of one Deployment never select the same Pods.
+```text
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   4/4     4            4           4s
 
-The old ReplicaSet stays with 0 replicas. It is the stored history that makes a rollback possible. Do not edit or scale a ReplicaSet that a Deployment owns. Change the Deployment.
+NAME                            DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-c5748c689   4         4         4       4s
 
-## Deployment manifest
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-c5748c689-28cxs   1/1     Running   0          4s
+pod/web-c5748c689-2tzjb   1/1     Running   0          4s
+pod/web-c5748c689-n9z4l   1/1     Running   0          4s
+pod/web-c5748c689-rsxxm   1/1     Running   0          4s
+```
 
-```yaml title="deployment.yaml"
+You see three kinds of objects, and each one creates the next:
+
+- The **Deployment** `web` describes the application. This is the only object that you change.
+- The **ReplicaSet** `web-c5748c689` counts the Pods. It creates a new one when one is missing, and deletes some when there are too many.
+- The **Pods** have the name of the ReplicaSet plus a random ending.
+
+`READY` shows how many of the wanted Pods are ready. `UP-TO-DATE` counts the Pods that have the newest settings. `AVAILABLE` counts the Pods that have been ready long enough to count as able to serve requests. With the default settings, a Pod is available as soon as it is ready, so the two numbers are the same.
+
+Test the ReplicaSet. Delete all four Pods, and look again:
+
+```bash
+kubectl delete pods -l app=web
+kubectl get pods -l app=web
+```
+
+Four new Pods with new names are there.
+
+## The manifest
+
+`kubectl create deployment` can write the manifest for you:
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=4 --port=80 --dry-run=client -o yaml > web.yaml
+```
+
+Without the empty fields, the file looks like this:
+
+```yaml title="web.yaml" {8-12}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web
   labels:
     app: web
+  name: web
 spec:
-  replicas: 3
-  revisionHistoryLimit: 10
-  minReadySeconds: 5
-  progressDeadlineSeconds: 600
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 25%
-      maxUnavailable: 25%
+  replicas: 4
   selector:
     matchLabels:
       app: web
@@ -51,79 +82,49 @@ spec:
             - containerPort: 80
 ```
 
-| Field | Meaning | Default |
-| --- | --- | --- |
-| `replicas` | Number of Pods that you want. | 1 |
-| `selector` | Labels of the Pods that belong to this Deployment. It must match `template.metadata.labels`, and you cannot change it after creation. | Required |
-| `template` | The Pod template. It has the same fields as a Pod, without `apiVersion` and `kind`. `restartPolicy` must be `Always`. | Required |
-| `strategy.type` | `RollingUpdate` or `Recreate`. | `RollingUpdate` |
-| `revisionHistoryLimit` | Number of old ReplicaSets to keep for rollbacks. | 10 |
-| `minReadySeconds` | Time that a new Pod must stay ready before it counts as available. | 0 |
-| `progressDeadlineSeconds` | Time without progress after which the rollout is reported as failed. | 600 |
+- `replicas` is the number of Pods.
+- `template` is the **Pod template**, the pattern for every new Pod. It has the fields of a Pod without `apiVersion` and `kind`.
+- `selector` tells which Pods belong to this Deployment. It must match the labels in the template, and you cannot change it later.
 
-Only `selector` and `template` are required. The other fields in this manifest show their place. Except for `replicas` and `minReadySeconds`, they have their default value.
+Give every Deployment its own labels. Kubernetes does not stop two Deployments from having the same selector, but they can conflict and behave in a wrong way.
 
-## Create and scale
+## Scale
 
 ```bash
-kubectl create deployment web --image=nginx:1.29 --replicas=3 --port=80
-kubectl get deployments,replicasets,pods -l app=web
+kubectl scale deployment web --replicas=6
+kubectl scale deployment web --replicas=4
 ```
 
-`kubectl create deployment` sets the label `app=web` on the Deployment and its Pods, and names the container after the image: `nginx`. Add `--dry-run=client -o yaml` to get a manifest instead of an object. When the Pods are ready, the output is similar to this:
+The first command adds two Pods, and the second one deletes two. The other Pods run on without a restart. When you apply `web.yaml` later, the number in the file counts again.
 
-```text
-NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/web   3/3     3            3           13s
+An object of the kind HorizontalPodAutoscaler can also change this number, depending on the load. Then leave `replicas` out of the manifest. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
 
-NAME                            DESIRED   CURRENT   READY   AGE
-replicaset.apps/web-c5748c689   3         3         3       13s
-
-NAME                      READY   STATUS    RESTARTS   AGE
-pod/web-c5748c689-2b4p6   1/1     Running   0          12s
-pod/web-c5748c689-ckvlt   1/1     Running   0          12s
-pod/web-c5748c689-cs5q8   1/1     Running   0          13s
-```
-
-- `READY`: ready Pods and wanted Pods.
-- `UP-TO-DATE`: Pods that already use the current Pod template.
-- `AVAILABLE`: Pods that are ready for at least `minReadySeconds`.
-
-After the first update, the same command shows two ReplicaSets. The old one has `DESIRED` 0.
-
-Change the number of replicas:
+## Update the image
 
 ```bash
-kubectl scale deployment web --replicas=5
-```
-
-Scaling changes only the size of the current ReplicaSet. It does not start a rollout and does not create a revision. If you later run `kubectl apply` with a manifest that says `replicas: 3`, the Deployment goes back to 3.
-
-A HorizontalPodAutoscaler is an object that changes `replicas` with the load. When one controls the Deployment, leave `replicas` out of the manifest. See [Autoscaling](/learn/kubernetes/scheduling/autoscaling).
-
-## Rolling update
-
-A rollout starts **only when the Pod template changes**: `.spec.template`. A new image, a new environment variable, or a new label in the template starts a rollout. A change of `replicas` or of the strategy does not.
-
-The fastest way to change the image is `kubectl set image`:
-
-```bash
-kubectl set image deployment/web nginx=nginx:1.30   # CONTAINER=IMAGE
-```
-
-There are two other common ways. `kubectl edit deployment web` opens the live object in an editor. Or you change your manifest and run `kubectl apply -f deployment.yaml`. The first `apply` on an object from `kubectl create` prints a warning about a missing annotation. kubectl adds the annotation, so you can ignore this warning.
-
-Then watch the rollout:
-
-```bash
+kubectl set image deployment/web nginx=nginx:1.30
 kubectl rollout status deployment/web
+kubectl get replicasets -l app=web
 ```
 
 ```text
-Waiting for deployment "web" rollout to finish: 3 out of 5 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
 Waiting for deployment "web" rollout to finish: 1 old replicas are pending termination...
 deployment "web" successfully rolled out
+NAME             DESIRED   CURRENT   READY   AGE
+web-5f6bdcdb7f   4         4         4       5s
+web-c5748c689    0         0         0       13s
 ```
+
+`nginx=nginx:1.30` means: the container `nginx` gets the image `nginx:1.30`. `kubectl rollout status` waits until the update is finished.
+
+The Deployment did not change the old Pods. It created a second ReplicaSet with the new image, and moved the four Pods from the old ReplicaSet to the new one, step by step. This is a **rolling update**, or rollout.
+
+The old ReplicaSet stays with 0 Pods. You need it to go back. The two names are different, because the part `5f6bdcdb7f` is calculated from the Pod template. You also find it in the label `pod-template-hash` of the Pods.
+
+<Diagram name="deployment-ownership" />
+
+The two pictures show the Pods on their nodes. During the update, one Pod already runs the new version and three Pods still run the old one:
 
 <Figure
   src="/images/kubernetes/official/basics-rolling-update-2.svg"
@@ -133,6 +134,8 @@ deployment "web" successfully rolled out
   sourceUrl="https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/"
 />
 
+At the end, all Pods are new. They have new names and new IP addresses. The Service in front of them keeps its address, so clients do not see the change:
+
 <Figure
   src="/images/kubernetes/official/basics-rolling-update-4.svg"
   alt="The same cluster after the update. All four Pods run the updated app and have new IP addresses. Service A still has the same IP address and sends traffic to the four new Pods."
@@ -141,32 +144,14 @@ deployment "web" successfully rolled out
   sourceUrl="https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/"
 />
 
-In the first figure, the Deployment has created one Pod with the new version and removes one old Pod. The new Pod has a new name and a new IP address. In the second figure, all Pods are new. The Service in front of them keeps its address and sends traffic to the Pods that are ready, so clients do not see the change. See [Services](/learn/kubernetes/services-networking/services).
+A rollout starts **only when the Pod template changes**, for example the image, an environment variable, or a label in the template. `kubectl scale` does not start one. Instead of `kubectl set image`, you can also change the template with `kubectl edit deployment web`, or in the file with `kubectl apply -f web.yaml`.
 
-Two fields set the speed and the safety of the update:
+## Roll back
 
-| Field | Meaning | Default | Percent is rounded |
-| --- | --- | --- | --- |
-| `maxSurge` | How many Pods may exist above `replicas` during the update. | 25% | Up |
-| `maxUnavailable` | How many Pods may be unavailable during the update. | 25% | Down |
-
-Both accept a number or a percent of `replicas`. They cannot both be 0.
-
-- With 4 replicas and the defaults, both values are 1. The update keeps at least 3 Pods available and runs at most 5 Pods.
-- With 3 replicas and the defaults, 25% of 3 is 0.75. `maxSurge` is rounded up to 1, and `maxUnavailable` is rounded down to 0. The update keeps 3 Pods available and runs at most 4.
-- `maxSurge: 1` with `maxUnavailable: 0` never reduces capacity. It needs room for one extra Pod.
-
-Pods that are shutting down are not part of these numbers. Until they have stopped, you can see more Pods than `replicas` plus `maxSurge`.
-
-The Deployment removes old Pods only as fast as `maxUnavailable` allows, and a new Pod counts as available only when it is ready. Without a readiness probe, a Pod is ready as soon as its containers run, even when the application cannot serve yet. Add a readiness probe to make rolling updates safe. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks).
-
-## History and rollback
-
-Each change of the Pod template creates a **revision**. The revision is stored as a ReplicaSet.
+Every version of the Pod template has a number, the **revision**. Look at the history:
 
 ```bash
 kubectl rollout history deployment/web
-kubectl rollout history deployment/web --revision=2
 ```
 
 ```text
@@ -176,109 +161,188 @@ REVISION  CHANGE-CAUSE
 2         <none>
 ```
 
-The second command prints the Pod template of one revision. Use it to find the revision with the image that you want.
-
-The `CHANGE-CAUSE` column comes from the annotation `kubernetes.io/change-cause` on the Deployment. Set it after each change:
+Revision 1 has `nginx:1.29`, and revision 2 has `nginx:1.30`. Go back to the previous one, and look at the history again:
 
 ```bash
-kubectl annotate deployment/web kubernetes.io/change-cause="update to nginx 1.30"
-```
-
-The annotation stays on the Deployment, so the next revision copies the same text until you change it. The old `--record` flag is deprecated. Do not use it.
-
-Roll back to the previous revision, or to a revision that you choose:
-
-```bash
-# To the previous revision, here revision 1
 kubectl rollout undo deployment/web
-
-# To a given revision
-kubectl rollout undo deployment/web --to-revision=2
+kubectl rollout status deployment/web
+kubectl rollout history deployment/web
 ```
 
-A rollback is a new rollout with an old Pod template. It follows the same strategy as an update. The revision that you roll back to gets a new number. The first command turns revision 1 into revision 3, and the history shows revisions 2 and 3. After the second command, it shows revisions 3 and 4. A rollback changes only the Pod template. It does not change `replicas`.
+```text
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+2         <none>
+3         <none>
+```
 
-<Callout type="warning" title="Rollback and kubectl apply">
-When you manage the Deployment with `kubectl apply`, `rollout undo` prints a warning (since kubectl v1.36): `resource deployments/web was previously managed with 'kubectl apply'`. The rollback still works, but it changes only the object in the cluster. Your file and the annotation `kubectl.kubernetes.io/last-applied-configuration` keep the newer version. The next `kubectl apply` of that file brings the newer version back. So put the old image into the file too, or roll back with `kubectl apply` and the older file in place of `undo`.
+The Pods run `nginx:1.29` again. The rollback was a normal rollout, only with the old template. The newest rollout always gets the next number, so revision 1 is now called revision 3.
+
+The numbers move with every rollback. This is what happens in the examples of this lesson:
+
+| Command | Running image | History afterwards |
+| --- | --- | --- |
+| `kubectl create deployment` | `nginx:1.29` | 1 |
+| `kubectl set image` | `nginx:1.30` | 1, 2 |
+| `kubectl rollout undo` | `nginx:1.29` | 2, 3 |
+| `kubectl rollout undo --to-revision=2` | `nginx:1.30` | 3, 4 |
+
+The last row goes to a revision that you choose. Before that, look at the template of this revision to be sure:
+
+```bash
+kubectl rollout history deployment/web --revision=2
+kubectl rollout undo deployment/web --to-revision=2
+kubectl rollout status deployment/web
+```
+
+### Write down the reason
+
+The column `CHANGE-CAUSE` is empty until you set an annotation on the Deployment. Set it directly after a change:
+
+```bash
+kubectl annotate deployment/web kubernetes.io/change-cause="back to nginx 1.30"
+kubectl rollout history deployment/web
+```
+
+```text
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+3         <none>
+4         back to nginx 1.30
+```
+
+The next revision copies this text, so change it after every update.
+
+<Callout type="warning" title="undo does not change your file">
+`kubectl rollout undo` changes the Deployment in the cluster. Your manifest still has the newer image, and the next `kubectl apply` brings that image back. So write the old image into the file too. kubectl reminds you with the warning `resource deployments/web was previously managed with 'kubectl apply'`.
 </Callout>
 
-`revisionHistoryLimit` sets how many old ReplicaSets the Deployment keeps. With the value 0, the Deployment keeps no history and you cannot roll back.
+## How many Pods are replaced at a time
 
-## Pause, resume, and restart
+Two fields control this:
+
+- `maxSurge`: how many Pods may exist **above** `replicas` during the update.
+- `maxUnavailable`: how many Pods may be **missing** during the update.
+
+Both have the default 25%. For 4 replicas, 25% is 1 Pod:
+
+| `maxSurge` | `maxUnavailable` | Available Pods | Pods at most |
+| --- | --- | --- | --- |
+| 25% (default) | 25% (default) | at least 3 | 5 |
+| `1` | `0` | always 4 | 5 |
+| `0` | `1` | at least 3 | 4 |
+
+The second row is the safe one: a new Pod must be ready before an old one is stopped. Set it on the existing Deployment:
 
 ```bash
+kubectl patch deployment web -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+```
+
+In a manifest, the fields are here:
+
+```yaml
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+```
+
+When a percentage does not give a whole number, `maxSurge` is rounded up and `maxUnavailable` is rounded down. For 3 replicas, 25% is 0.75, so you get 1 and 0. The two fields cannot both be 0, because then no Pod could be replaced.
+
+A Pod counts as ready as soon as its container runs. If your application needs time to start, tell Kubernetes how to check it with a readiness probe. See [Probes and health checks](/learn/kubernetes/configuration/probes-and-health-checks).
+
+## When an update gets stuck
+
+Update to an image that does not exist, and give the command a time limit:
+
+```bash
+kubectl set image deployment/web nginx=nginx:1.300
+kubectl rollout status deployment/web --timeout=20s
+kubectl get pods -l app=web
+```
+
+```text
+Waiting for deployment "web" rollout to finish: 1 out of 4 new replicas have been updated...
+error: timed out waiting for the condition
+NAME                   READY   STATUS             RESTARTS   AGE
+web-5f6bdcdb7f-85x87   1/1     Running            0          21s
+web-5f6bdcdb7f-bfj9f   1/1     Running            0          21s
+web-5f6bdcdb7f-fv5qk   1/1     Running            0          22s
+web-5f6bdcdb7f-rzfbt   1/1     Running            0          22s
+web-65744d4f9-6866x    0/1     ImagePullBackOff   0          20s
+```
+
+The new Pod never gets ready, so the Deployment does not touch the old Pods. The application still works with 4 Pods.
+
+Kubernetes does **not** go back by itself. After 10 minutes without progress (`progressDeadlineSeconds: 600`), the Deployment only reports it: the condition `Progressing` is `False` with the reason `ProgressDeadlineExceeded`. You repair the template, or you roll back:
+
+```bash
+kubectl rollout undo deployment/web
+kubectl rollout status deployment/web
+```
+
+To find the reason of a stuck update, look at the new Pod with `kubectl describe pod`. Typical reasons are a wrong image, a readiness probe that fails, and no free CPU or memory on the nodes.
+
+## Restart all Pods
+
+Sometimes Pods must start again without a new image, for example to read a changed ConfigMap. This command replaces them with a normal rolling update:
+
+```bash
+kubectl rollout restart deployment/web
+kubectl rollout status deployment/web
+```
+
+<More title="Several changes in one rollout: pause and resume">
+
+Each change of the template starts a rollout. To collect several changes, pause the Deployment first. After `resume`, all changes go out in one rollout with one revision:
+
+```text
 kubectl rollout pause deployment/web
 kubectl set image deployment/web nginx=nginx:1.31
 kubectl set resources deployment/web -c nginx --requests=cpu=100m,memory=64Mi
 kubectl rollout resume deployment/web
 ```
 
-While a Deployment is paused, changes to the Pod template do not start a rollout. After `resume`, all changes go out in one rollout and one revision. You cannot roll back a paused Deployment.
+You cannot roll back a Deployment that is paused.
 
-```bash
-kubectl rollout restart deployment/web
-```
+</More>
 
-`restart` replaces all Pods with new ones, with the same rolling update rules, without a change of the image. It works by adding a timestamp annotation to the Pod template. Use it when Pods must read a changed ConfigMap or Secret again.
+<More title="Fields that you rarely need">
 
-## When a rollout does not finish
+| Field in `spec` | Default | Meaning |
+| --- | --- | --- |
+| `revisionHistoryLimit` | 10 | How many old ReplicaSets stay for a rollback. With 0, you cannot roll back. |
+| `minReadySeconds` | 0 | How long a new Pod must be ready before it counts as available. |
+| `progressDeadlineSeconds` | 600 | After how many seconds without progress the Deployment reports a problem. |
 
-A rollout stops when the new Pods do not become ready, for example because of a wrong image tag, a failing readiness probe, or a ResourceQuota. The old Pods keep running within the limit of `maxUnavailable`, so the application often stays up.
+</More>
 
-After `progressDeadlineSeconds` without progress, the Deployment gets the condition `Progressing` with the status `False` and the reason `ProgressDeadlineExceeded`. `kubectl rollout status` then ends with an error. If you do not want to wait so long, add `--timeout=30s` to this command. Kubernetes does **not** roll back on its own. You decide: fix the template, or run `kubectl rollout undo`.
+## Recreate: stop first, then start
 
-```bash
-kubectl describe deployment web
-kubectl get pods -l app=web
-```
+Sometimes two versions must never run at the same time, for example because both write to the same data. The strategy `Recreate` stops all old Pods first and then creates the new ones. In between, the application is down.
 
-Look at the `Conditions` and `Events` of the Deployment, then at the new Pods that are not ready.
-
-## Recreate strategy
-
-```yaml title="deployment-recreate.yaml" {7-8}
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: worker
-spec:
-  replicas: 2
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels:
-      app: worker
-  template:
-    metadata:
-      labels:
-        app: worker
-    spec:
-      containers:
-        - name: worker
-          image: busybox:1.37
-          command: ["sh", "-c", "while true; do date; sleep 10; done"]
-```
-
-With `Recreate`, the Deployment first stops all old Pods and then creates the new ones. The application is down between these two steps. Use it when two versions must never run at the same time, for example when both would write to the same data in a way that does not fit together. The lesson [Deployment strategies](/learn/kubernetes/workloads/deployment-strategies) compares it with rolling update, blue/green, and canary.
-
-An existing Deployment with the default strategy has the block `rollingUpdate`, because the API server fills in the default values. When you change only `type`, the API server rejects the change:
+An existing Deployment has the block `rollingUpdate`, and this block is not allowed with `Recreate`. If you change only `type`, you get this error:
 
 ```text
 The Deployment "web" is invalid: spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate'
 ```
 
-In `kubectl edit`, set `type` to `Recreate` and delete the whole block `rollingUpdate`. This command does both. In a patch, the value `null` deletes a field:
+So change `type` and delete the block together. In `kubectl edit`, delete its lines. In a patch, the value `null` deletes a field:
 
 ```bash
 kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
 ```
 
-<Callout type="exam">
-Rollout tasks are fast when you know five commands: `kubectl set image`, `kubectl rollout status`, `kubectl rollout history`, `kubectl rollout undo --to-revision=N`, and `kubectl scale`. For `set image` you need the container name. Get it with `kubectl get deployment web -o jsonpath='{.spec.template.spec.containers[*].name}'`. After a rollback, check the image in the Deployment before you move on.
-</Callout>
+The lesson [Deployment strategies](/learn/kubernetes/workloads/deployment-strategies) compares `Recreate` with other ways to release a new version. Delete the example:
 
-<Callout type="warning" title="The selector cannot change">
-`.spec.selector` is fixed after you create the Deployment. Do not create other Pods or controllers with labels that match the selector of a Deployment. Kubernetes does not stop you, but controllers with overlapping selectors can conflict and behave in unexpected ways. A ReplicaSet can also adopt a bare Pod with matching labels, and then delete Pods to get back to `replicas`.
+```bash
+kubectl delete deployment web
+```
+
+<Callout type="exam">
+Know these commands by heart: `kubectl set image`, `kubectl scale`, and `kubectl rollout status`, `history`, and `undo --to-revision=N`. `kubectl set image` needs the name of the container. Get it with `kubectl get deployment web -o jsonpath='{.spec.template.spec.containers[*].name}'`. After a rollback, check the image before you go on.
 </Callout>
 
 ## Practice
@@ -350,7 +414,7 @@ kubectl annotate deployment/web -n demo kubernetes.io/change-cause="update to ng
 kubectl rollout status deployment/web -n demo
 ```
 
-Update to the broken image. This rollout never finishes, so give `rollout status` a timeout:
+Update to the broken image. This rollout never finishes, so give `rollout status` a time limit:
 
 ```bash
 kubectl set image deployment/web nginx=nginx:1.300 -n demo
@@ -359,18 +423,9 @@ kubectl rollout status deployment/web -n demo --timeout=30s
 kubectl get pods -n demo -l app=web
 ```
 
-```text
-NAME                   READY   STATUS         RESTARTS   AGE
-web-5f6bdcdb7f-bf5h4   1/1     Running        0          32s
-web-5f6bdcdb7f-gr92j   1/1     Running        0          31s
-web-5f6bdcdb7f-h5pzx   1/1     Running        0          32s
-web-5f6bdcdb7f-lm4s2   1/1     Running        0          32s
-web-65744d4f9-q28nl    0/1     ErrImagePull   0          31s
-```
+Four Pods with `nginx:1.30` still serve traffic, and one new Pod shows `ErrImagePull` or `ImagePullBackOff`.
 
-Four Pods with `nginx:1.30` still serve traffic. With `maxUnavailable: 0` the Deployment does not remove an old Pod before a new Pod is ready, and the one new Pod never becomes ready.
-
-Find the revision with `nginx:1.29`:
+Find the revision that runs `nginx:1.29`:
 
 ```bash
 kubectl rollout history deployment/web -n demo
@@ -385,7 +440,7 @@ REVISION  CHANGE-CAUSE
 3         update to nginx 1.300
 ```
 
-Roll back and check:
+Roll back and check the result:
 
 ```bash
 kubectl rollout undo deployment/web -n demo --to-revision=1
@@ -394,9 +449,9 @@ kubectl get deployment web -n demo -o jsonpath='{.spec.template.spec.containers[
 kubectl get pods -n demo -l app=web -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[0].image,STATUS:.status.phase'
 ```
 
-`undo` prints the warning about `kubectl apply` that this lesson explains. Here the file `web.yaml` still has `nginx:1.29`, so the file and the cluster have the same image again.
+`undo` prints the warning about `kubectl apply` that this lesson explains. Here the file `web.yaml` still says `nginx:1.29`, so the file and the cluster have the same image again.
 
-The Deployment shows `nginx:1.29`, and 4 Pods run this image. If the list still has Pods with `nginx:1.30`, they are stopping and disappear after a few seconds. In the history, revision 1 is now revision 4.
+All 4 Pods run `nginx:1.29`. If the list also shows Pods with `nginx:1.30`, they are shutting down and disappear after a few seconds.
 
 Change the strategy, delete the block `rollingUpdate`, and update the image:
 
@@ -415,13 +470,12 @@ web-c5748c689-t4d56   1/1     Terminating   0          7s
 web-c5748c689-z66kz   1/1     Terminating   0          6s
 ```
 
-All old Pods stop at the same time. The Deployment creates the new Pods only after that.
+All old Pods stop at the same time. Only then the Deployment creates the new Pods.
 
-Clean up. The second command deletes the example Deployment of this lesson in the namespace `default`:
+Clean up:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete deployment web --ignore-not-found
 ```
 
 </Solution>
@@ -430,8 +484,8 @@ kubectl delete deployment web --ignore-not-found
 
 ## Summary
 
-- A Deployment owns ReplicaSets, and a ReplicaSet keeps the wanted number of Pods running. You change the Deployment, never its ReplicaSets.
+- You change the Deployment. The Deployment manages ReplicaSets, and a ReplicaSet keeps the right number of Pods running.
 - Only a change of the Pod template starts a rollout and creates a revision. Scaling does not.
-- `maxSurge` and `maxUnavailable` (both 25% by default) control a rolling update. `Recreate` stops all old Pods first and causes downtime. To change an existing Deployment to `Recreate`, also delete the block `rollingUpdate`.
-- `kubectl rollout status`, `history`, `undo`, `pause`, `resume`, and `restart` manage rollouts. The history lives in old ReplicaSets, limited by `revisionHistoryLimit`.
-- A stuck rollout is reported after `progressDeadlineSeconds`, but Kubernetes does not roll back by itself.
+- `kubectl rollout undo` goes back to the revision before, `--to-revision=N` to a chosen one. The template that you go back to gets a new number.
+- `maxSurge` and `maxUnavailable` (default 25%) say how many Pods are replaced at a time. `Recreate` stops all Pods first and needs the block `rollingUpdate` deleted.
+- A stuck update leaves old Pods running. Kubernetes reports it after `progressDeadlineSeconds`, but it never rolls back by itself.
