@@ -1,24 +1,67 @@
 ---
 title: How Scheduling Works
-description: Follow a Pod through the scheduler (queue, filter, score, bind), read FailedScheduling events, and bypass the scheduler with nodeName and static Pods.
+description: Watch the scheduler choose a node for a Pod, read FailedScheduling events to see why a Pod is Pending, and run Pods without the scheduler with nodeName and static Pods.
 ---
 
-A new Pod has no node. `kube-scheduler` picks one, and the kubelet on that node starts the containers. This lesson shows how the scheduler decides, what you see when it cannot decide, and two ways to run a Pod without it.
+When you create a Pod, you do not write on which node it runs. `kube-scheduler` picks a node, and the kubelet on that node starts the containers. After this lesson you know how the scheduler decides, you can read the reason when it finds no node, and you can run a Pod without the scheduler.
 
-## The scheduling cycle
+## The scheduler picks a node
 
-The scheduler watches the API server for Pods with an empty `spec.nodeName`. It handles them one at a time.
+Create a Pod and look where it runs:
+
+```bash
+kubectl run web --image=nginx:1.29
+kubectl wait --for=condition=Ready pod/web --timeout=120s
+kubectl get pod web -o jsonpath='{.spec.nodeName}{"\n"}'
+kubectl events --for pod/web
+```
+
+```text
+kind-worker2
+LAST SEEN   TYPE     REASON      OBJECT    MESSAGE
+3s          Normal   Scheduled   Pod/web   Successfully assigned default/web to kind-worker2
+3s          Normal   Pulling     Pod/web   Pulling image "nginx:1.29"
+1s          Normal   Pulled      Pod/web   Successfully pulled image "nginx:1.29" in 2.338s (2.338s including waiting). Image size: 62964090 bytes.
+1s          Normal   Created     Pod/web   Container created
+1s          Normal   Started     Pod/web   Container started
+```
+
+The command `kubectl run` names no node, but now the Pod has a `spec.nodeName`. The scheduler wrote this field. The event `Scheduled` tells you so, and all events after it come from the kubelet.
+
+The scheduler looks for Pods with an empty `spec.nodeName` and handles them one at a time, in four steps:
 
 <Diagram name="scheduler-path" />
 
-1. **Queue.** Pending Pods wait in a queue. Pods with a higher priority go first.
-2. **Filter.** The scheduler removes every node that cannot run the Pod. The nodes that pass are called *feasible* nodes.
-3. **Score.** The scheduler gives each feasible node a score and takes the node with the highest score. If several nodes have the same score, it picks one of them at random.
-4. **Bind.** The scheduler tells the API server its decision. The API server sets `spec.nodeName` on the Pod. The kubelet on that node sees the Pod and starts it.
+1. **Queue.** The waiting Pods stand in a queue. Pods with a higher priority stand in front.
+2. **Filter.** The scheduler removes every node that cannot run the Pod.
+3. **Score.** The scheduler gives the nodes that are left a score and takes the node with the highest score. For example, a node gets a higher score when it has more CPU and memory that no Pod has requested, or when it already has the image of the Pod. If several nodes have the same score, it picks one of them at random.
+4. **Bind.** The scheduler tells the API server its decision, and `spec.nodeName` is written into the Pod.
 
-The scheduler decides once for each Pod. It does not move a Pod that is already running, even when a better node appears later.
+The scheduler decides only once for each Pod. It does not move a running Pod to another node, even when a better node appears later.
 
-Each step is done by plugins. The official diagram shows all the places where plugins run. Such a place is called an *extension point*. When you look for an error, you meet only four of them: Filter, PostFilter, Score, and Bind.
+```bash
+kubectl delete pod web
+```
+
+### When a node is removed
+
+The filter step decides whether the Pod can run at all. When a row has a link, that lesson explains it in more detail:
+
+| The scheduler looks at | A node is removed when |
+| --- | --- |
+| [Requests](/learn/kubernetes/configuration/resource-requests-and-limits) of the Pod | The free CPU or memory (allocatable minus the requests of the Pods on the node) is less than the Pod requests |
+| [`nodeSelector` and node affinity](/learn/kubernetes/scheduling/node-selection) | The node does not have a label that the Pod asks for |
+| [Taints](/learn/kubernetes/scheduling/taints-and-tolerations) of the node | The Pod has no toleration for the taint |
+| Other Pods on the node | The new Pod must not run next to these Pods, because of a rule called [Pod anti-affinity](/learn/kubernetes/scheduling/node-selection) |
+| [Volumes](/learn/kubernetes/storage/persistent-volumes-and-claims) of the Pod | The node cannot reach the volume |
+| `hostPort` of a container, which is a port opened on the node itself that leads to the container | Another Pod on the node already uses the port |
+| A cordoned node | Always, except for the Pods of a DaemonSet |
+
+The scheduler counts requests, not real usage. A node with idle CPUs is still full when its Pods have requested all of its CPU.
+
+<More title="The official diagram of the scheduling framework">
+
+Plugins do the work of each step. This diagram shows all the places where plugins run. Such a place is called an *extension point*.
 
 <Figure
   src="/images/kubernetes/official/scheduling-framework-extensions.png"
@@ -28,26 +71,13 @@ Each step is done by plugins. The official diagram shows all the places where pl
   sourceUrl="https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/"
 />
 
-Read it from left to right. The green **scheduling cycle** selects a node, and scheduling cycles run one after another. The yellow **binding cycle** applies the decision, and binding cycles of different Pods can run at the same time. `PostFilter` runs only when no node passed the filter. This is where [preemption](/learn/kubernetes/scheduling/priority-and-preemption) happens.
+The green **scheduling cycle** selects a node, and the cycles run one after another. The yellow **binding cycle** applies the decision, and binding cycles of different Pods can run at the same time. `PostFilter` runs only when no node passed the filter.
 
-## What the scheduler looks at
+</More>
 
-| Input | Plugin | Effect |
-| --- | --- | --- |
-| CPU and memory `requests` of the containers | `NodeResourcesFit` | Filter: the node must have enough allocatable resources that are not requested by other Pods. See [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits). |
-| `nodeSelector` and node affinity | `NodeAffinity` | Filter for required rules, score for preferred rules. See [Node selection](/learn/kubernetes/scheduling/node-selection). |
-| Taints on nodes, tolerations on the Pod | `TaintToleration` | Filter or score, depending on the taint effect. See [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations). |
-| Inter-Pod affinity and anti-affinity | `InterPodAffinity` | Filter or score, based on Pods that already run. |
-| Topology spread constraints | `PodTopologySpread` | Filter or score, to spread Pods over nodes or zones. |
-| Volumes | `VolumeBinding`, `VolumeZone` | Filter: the node must be able to reach the volumes of the Pod. See [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims). |
-| `hostPort` of a container | `NodePorts` | Filter: the port must be free on the node. |
-| Cordoned node | `NodeUnschedulable` | Filter: nodes with `spec.unschedulable: true` are removed. |
+## Pending Pods: read the FailedScheduling event
 
-The scheduler counts **requests**, not real usage. A node with idle CPUs is full for the scheduler when the requests of its Pods add up to its allocatable CPU.
-
-## Pending Pods and FailedScheduling events
-
-When no node passes the filter, the Pod stays `Pending` and the scheduler writes a `FailedScheduling` event. The event says how many nodes failed and why. This Pod asks for 100 CPUs, so it does not fit on a node:
+When every node is removed, the Pod stays `Pending` and the scheduler writes a `FailedScheduling` event. This Pod asks for 1000 CPUs, so it does not fit on any node:
 
 ```yaml title="big.yaml" {9-11}
 apiVersion: v1
@@ -60,44 +90,61 @@ spec:
       image: nginx:1.29
       resources:
         requests:
-          cpu: "100"
+          cpu: "1000"
 ```
 
 ```bash
 kubectl apply -f big.yaml
-kubectl describe pod big
-kubectl get events --field-selector reason=FailedScheduling
+kubectl get pod big
+kubectl events --for pod/big
+```
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+big    0/1     Pending   0          2s
+LAST SEEN   TYPE      REASON             OBJECT    MESSAGE
+2s          Warning   FailedScheduling   Pod/big   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+The message counts the nodes for each reason. Read it part by part:
+
+| Part of the message | Meaning |
+| --- | --- |
+| `0/3 nodes are available` | All 3 nodes were removed |
+| `1 node(s) had untolerated taint(s)` | One node has a taint that the Pod does not tolerate. This is the control plane node |
+| `2 Insufficient cpu` | On two nodes, the free CPU is less than the Pod requests |
+| `preemption: ...` | It would not help to remove other Pods. Skip this part when you look for the error |
+
+A node can be counted twice, for example when it has too little CPU and too little memory.
+
+The reason tells you what to fix:
+
+| Reason in the message | Usual fix |
+| --- | --- |
+| `Insufficient cpu`, `Insufficient memory` | Lower the requests, remove other Pods, or add a node |
+| `didn't match Pod's node affinity/selector` | Fix the label of the node or the `nodeSelector` of the Pod |
+| `had untolerated taint(s)` | Add a toleration or remove the taint. `kubectl describe node` shows the name of the taint |
+| `didn't match pod anti-affinity rules` | Use fewer replicas or add nodes. The lesson [Node Selection](/learn/kubernetes/scheduling/node-selection) also shows how to change this rule from required to preferred |
+| `unbound immediate PersistentVolumeClaims` | Fix the PVC. The Pod waits for its volume |
+
+**Read the event again after each fix.** For each node, the scheduler checks the taints, then the labels, then CPU and memory. It stops at the first check that removes the node and skips the later ones. When you have fixed this reason, the message can show another one that was hidden from the start. CPU and memory belong to the same check, so the message can name both at once.
+
+The scheduler tries again by itself when the cluster changes, for example when a node joins or a Pod is deleted. You do not need to create the Pod again.
+
+```bash
 kubectl delete pod big
 ```
 
-The message is similar to this:
+### A Pending Pod without events
 
-```text
-Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
-```
+In this case, no scheduler has handled the Pod yet. There are two causes:
 
-Read it as a count for each reason: one node has a taint that the Pod does not tolerate, and two nodes do not have enough unrequested CPU.
+- The Pod `kube-scheduler` in the namespace `kube-system` does not run.
+- The field `spec.schedulerName` of the Pod names a scheduler that does not exist. A cluster can run several schedulers, and this field picks one of them. The default value is `default-scheduler`.
 
-- A node can be counted more than once, for example when it lacks both CPU and memory.
-- The message does not always name every reason. For each node, the scheduler stops at the first plugin that rejects the node. After you fix a taint, the message can show another reason, for example a wrong node label. Read the event again after each fix.
-- The message does not name the taint. Find it with `kubectl describe node`.
-- The part after `preemption:` says if it would help to remove Pods with a lower priority. Here it would not. To find out why the Pod is `Pending`, read only the first part.
+## Pick the node yourself with nodeName
 
-| Text in the message | Usual fix |
-| --- | --- |
-| `Insufficient cpu`, `Insufficient memory` | Lower the requests, remove other Pods, or add a node. |
-| `didn't match Pod's node affinity/selector` | Fix the labels of the node or the `nodeSelector` of the Pod. |
-| `had untolerated taint` | Add a toleration or remove the taint. |
-| `didn't match pod anti-affinity rules` | Use fewer replicas, add nodes, or use a preferred rule. |
-| `unbound immediate PersistentVolumeClaims` | Fix the PVC. The Pod waits for its volume. |
-
-The scheduler tries again when the cluster changes, for example when a node joins or a Pod is deleted. You do not need to recreate the Pod.
-
-A Pod that is `Pending` with **no events** was never handled by a scheduler. Check that the `kube-scheduler` Pod in `kube-system` is running and that `spec.schedulerName` of the Pod is correct.
-
-## Manual scheduling with nodeName
-
-You can set the node yourself. A Pod with `spec.nodeName` is ignored by the scheduler. The kubelet on that node starts it directly. The lessons of this module use the node names of the kubeadm cluster: `cp1`, `worker1`, and `worker2`. On the kind cluster, write `kind-control-plane`, `kind-worker`, and `kind-worker2`.
+The scheduler ignores a Pod that already has a `spec.nodeName`. So when you write this field yourself, the kubelet on that node starts the Pod at once:
 
 ```yaml title="manual.yaml" {6}
 apiVersion: v1
@@ -105,64 +152,111 @@ kind: Pod
 metadata:
   name: manual
 spec:
-  nodeName: worker2
+  nodeName: kind-worker2
   containers:
     - name: web
       image: nginx:1.29
 ```
 
-The scheduler does not check the node. The kubelet only does a few basic checks when it receives the Pod:
+```bash
+kubectl apply -f manual.yaml
+kubectl wait --for=condition=Ready pod/manual --timeout=120s
+kubectl get pod manual -o wide
+kubectl events --for pod/manual
+```
 
-- Nothing checks `NoSchedule` taints. The Pod runs even on a tainted or cordoned node. If the node has a `NoExecute` taint that the Pod does not tolerate, the kubelet rejects the Pod.
-- The kubelet checks the free resources, the host ports, and the `nodeSelector` or required node affinity of the Pod. If one of them does not fit, the Pod changes to `Failed` with a reason such as `OutOfcpu`, `OutOfmemory`, or `NodeAffinity`.
-- If the node does not exist, the Pod never runs, and the cluster can delete it.
+The `NODE` column shows `kind-worker2`. The list of events has no `Scheduled` line, because the scheduler took no part.
 
-You cannot set or change `nodeName` on an existing Pod. Delete the Pod and create it again with the field.
+When you skip the scheduler, you also skip its checks. The kubelet checks only a few things:
+
+| Situation on the node | Result |
+| --- | --- |
+| The node has a `NoSchedule` taint or is cordoned | The Pod runs anyway |
+| The node has a `NoExecute` taint, the kind that also evicts running Pods, and the Pod does not tolerate it | The kubelet rejects the Pod |
+| The node does not have enough CPU or memory | The Pod changes to `Failed` with the reason `OutOfcpu` or `OutOfmemory` |
+| The labels of the node do not match the `nodeSelector` of the Pod | The Pod changes to `Failed` with the reason `NodeAffinity` |
+| The node does not exist | The Pod never runs, and the cluster can delete it |
+
+You cannot add or change `nodeName` on an existing Pod. Delete the Pod and create it again with the field.
 
 <Callout type="warning" title="nodeName is not for daily use">
-The official documentation says that `nodeName` is for custom schedulers and special cases. To place a Pod on one node in normal work, use `nodeSelector` with the `kubernetes.io/hostname` label or node affinity, so the scheduler still checks the node.
+The official documentation says that `nodeName` is for custom schedulers and special cases. To place a Pod on one node, use `nodeSelector` with the label `kubernetes.io/hostname`. Then the scheduler still checks the node.
 </Callout>
+
+```bash
+kubectl delete pod manual
+```
 
 ## Static Pods
 
-A static Pod is managed by the kubelet of one node, not by the control plane. The kubelet reads Pod manifests from a directory on the node and runs them. It restarts a static Pod when it fails. kubeadm uses static Pods for `kube-apiserver`, `etcd`, `kube-scheduler`, and `kube-controller-manager`, because the kubelet can start them before an API server exists.
-
-For each static Pod, the kubelet creates a **mirror Pod** in the API server. The mirror Pod makes the static Pod visible in `kubectl get pods`, but you cannot control the Pod from the API. The name of the mirror Pod is the Pod name plus a hyphen and the node name, for example `static-web-worker1`.
+Some Pods must run when there is no API server and no scheduler yet, for example the Pod `kube-apiserver` itself. The kubelet does this job: it reads the Pod manifests in a directory on the node and runs them. Such a Pod is called a **static Pod**. kubeadm and kind run `kube-apiserver`, `etcd`, `kube-scheduler`, and `kube-controller-manager` in this way.
 
 ### Find the manifest directory
 
-The directory is the `staticPodPath` field of the kubelet configuration file. On a kubeadm cluster, the file is `/var/lib/kubelet/config.yaml` and the directory is `/etc/kubernetes/manifests`. Run these commands on the node:
+The name of the directory is in the field `staticPodPath` of the kubelet configuration file. Read this file on the node `kind-worker`:
 
 ```bash
-ps -ef | grep kubelet
-sudo grep staticPodPath /var/lib/kubelet/config.yaml
+docker exec kind-worker grep staticPodPath /var/lib/kubelet/config.yaml
 ```
 
-The first command shows the `--config` flag of the kubelet, which is the path of the configuration file. The second command prints the directory.
+```text
+staticPodPath: /etc/kubernetes/manifests
+```
 
-### Create, change, and delete
+`docker exec` runs a command inside a node of the practice cluster. On a kubeadm cluster and in the exam, you connect to the node with `ssh` and run the same command with `sudo`. If the configuration file is in another place, `ps -ef | grep kubelet` shows its path in the flag `--config`.
 
-- **Create**: put a Pod manifest in the directory. The kubelet scans the directory every 20 seconds by default (`fileCheckFrequency`) and starts the Pod.
-- **Change**: edit the file. The kubelet recreates the Pod.
-- **Delete**: remove the file. If you delete the mirror Pod with `kubectl delete pod`, the kubelet creates the mirror Pod again and the containers keep running.
+### Create a static Pod
 
-Limits of static Pods:
+Generate a Pod manifest, and copy the file into this directory on the node:
 
-- The spec cannot refer to other API objects such as a ConfigMap, a Secret, or a ServiceAccount.
-- Ephemeral containers are not supported.
-- The kubelet reads every file in the directory whose name does not start with a dot. It does not look at the file extension. A backup copy such as `kube-apiserver.yaml.bak` in the same directory is also read and can replace the real Pod. Keep backups in another directory.
+```bash
+kubectl run static-web --image=nginx:1.29 --dry-run=client -o yaml > static-web.yaml
+docker cp static-web.yaml kind-worker:/etc/kubernetes/manifests/static-web.yaml
+```
+
+The kubelet scans the directory every 20 seconds. The first command below waits until the Pod appears in the API:
+
+```bash
+kubectl wait --for=create pod/static-web-kind-worker --timeout=60s
+kubectl wait --for=condition=Ready pod/static-web-kind-worker --timeout=120s
+kubectl get pod static-web-kind-worker -o wide
+```
+
+You did not run `kubectl apply`, but `kubectl get pods` shows the Pod. The kubelet creates it in the API server, so that you can see the static Pod. This copy is called a **mirror Pod**. Its name is the name in the manifest plus the name of the node.
+
+### Delete a static Pod
+
+Try to delete the Pod in the normal way:
+
+```bash
+kubectl delete pod static-web-kind-worker
+kubectl wait --for=create pod/static-web-kind-worker --timeout=180s
+kubectl get pod static-web-kind-worker
+```
+
+After one to two minutes, the Pod comes back. You deleted only the copy in the API. The file on the node is still there, and the container never stopped. To delete a static Pod, delete the file:
+
+```bash
+docker exec kind-worker rm /etc/kubernetes/manifests/static-web.yaml
+kubectl wait --for=delete pod/static-web-kind-worker --timeout=60s
+```
+
+To change a static Pod, you also change the file. The kubelet creates the Pod again by itself.
+
+Two limits to remember:
+
+- The spec of a static Pod cannot refer to a ConfigMap, a Secret, or a ServiceAccount.
+- The kubelet reads **every** file in the directory, except files whose name starts with a dot. A backup `kube-apiserver.yaml.bak` in the same place is also read, and it can replace the real Pod. Keep backups in another directory.
 
 To run a Pod on every node, use a [DaemonSet](/learn/kubernetes/workloads/daemonsets), not static Pods.
 
 <Callout type="exam">
-To find out if a Pod is a static Pod, look at its name (it ends with the node name) and check for the `kubernetes.io/config.mirror` annotation. Then connect to that node with `ssh`, read `staticPodPath`, and edit or remove the manifest file there. Before you edit a control plane manifest, copy it to a directory outside `/etc/kubernetes/manifests`.
+The name of a static Pod ends with the node name, and it has the annotation `kubernetes.io/config.mirror`. For a task about a static Pod, connect to the right node with `ssh`, read `staticPodPath`, and create, change, or delete the file there. Before you change a control plane manifest, copy it to a directory outside `/etc/kubernetes/manifests`.
 </Callout>
 
-## Other schedulers and scheduling gates
+<More title="Scheduling gates: keep a Pod out of the queue">
 
-A cluster can run more than one scheduler. Each Pod names its scheduler in `spec.schedulerName`. The default value is `default-scheduler`. If no scheduler with that name runs, the Pod stays `Pending` and gets no events.
-
-A **scheduling gate** keeps a Pod out of the scheduling queue until another controller says that the Pod is ready. This feature is stable since Kubernetes v1.30. You can set gates only when you create the Pod:
+The CKA curriculum does not name this part. A **scheduling gate** keeps a Pod out of the queue until another controller says that the Pod is ready. This feature is stable since Kubernetes v1.30. You can set gates only when you create the Pod:
 
 ```yaml title="gated.yaml" {6-7}
 apiVersion: v1
@@ -177,102 +271,121 @@ spec:
       image: nginx:1.29
 ```
 
-Create the Pod and look at its status:
+The Pod has the status `SchedulingGated`. The scheduler starts to work on the Pod only when all gates are removed:
 
 ```bash
 kubectl apply -f gated.yaml
 kubectl get pod gated
-```
-
-```text
-NAME    READY   STATUS            RESTARTS   AGE
-gated   0/1     SchedulingGated   0          2s
-```
-
-The scheduler starts to work on the Pod when all gates are removed:
-
-```bash
 kubectl patch pod gated --type=json -p='[{"op":"remove","path":"/spec/schedulingGates"}]'
-kubectl get pod gated
 kubectl delete pod gated
 ```
 
+</More>
+
 ## Practice
 
-<Lab title="Create a static Pod and schedule a Pod by hand">
+<Lab title="Fix a Pending Pod, pick a node, and create a static Pod">
 
-Use a cluster with the nodes `cp1`, `worker1`, and `worker2`, for example the cluster from [kubeadm: Create the Cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). On the kind cluster, replace `worker1` and `worker2` with `kind-worker` and `kind-worker2`. Open a shell on the node with `docker exec -it kind-worker bash` instead of `ssh`, leave out `sudo`, and type `exit` only once. The static Pod then has the name `static-web-kind-worker`.
+Use your practice cluster. Create the Pod `picky`, which cannot run:
 
-1. On `worker1`, create a static Pod named `static-web` with the image `nginx:1.29`. Check that the Pod `static-web-worker1` is `Running`.
-2. Create a Pod named `manual` with the image `nginx:1.29` that runs on `worker2`. The scheduler must not place this Pod.
-3. Remove the static Pod so that it does not come back.
-
-<Solution>
-
-Connect to the node and find the manifest directory:
-
-```bash
-ssh worker1
-sudo -i
-grep staticPodPath /var/lib/kubelet/config.yaml
-```
-
-```text
-staticPodPath: /etc/kubernetes/manifests
-```
-
-Write the manifest into that directory:
-
-```bash
-cat <<EOF > /etc/kubernetes/manifests/static-web.yaml
+```yaml title="picky.yaml"
 apiVersion: v1
 kind: Pod
 metadata:
-  name: static-web
-  labels:
-    app: static-web
+  name: picky
 spec:
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker3
   containers:
     - name: web
       image: nginx:1.29
-      ports:
-        - containerPort: 80
-EOF
-exit
-exit
+      resources:
+        requests:
+          cpu: "1000"
 ```
-
-Back on the host where `kubectl` works, check the mirror Pod. It can take up to 20 seconds to appear:
 
 ```bash
-kubectl get pod static-web-worker1 -o wide
+kubectl apply -f picky.yaml
 ```
 
-For the second task, generate a manifest and add `nodeName`:
+1. Find every reason why `picky` is `Pending`, and make the Pod run on `kind-worker`. The container needs `100m` CPU.
+2. Create the Pod `pinned` with the image `nginx:1.29` on `kind-worker2`. The scheduler must not pick the node.
+3. Create the static Pod `probe` on `kind-worker2` with the image `busybox:1.36` and the command `sleep 3600`.
+4. List the static Pods in the namespace `kube-system`.
+5. Remove the static Pod `probe` so that it does not come back.
+
+<Solution>
+
+**Task 1.** Read the event:
 
 ```bash
-kubectl run manual --image=nginx:1.29 --dry-run=client -o yaml > manual.yaml
+kubectl events --for pod/picky
 ```
 
-Add the line `nodeName: worker2` under `spec:` in `manual.yaml`, then create the Pod and check the node:
+```text
+LAST SEEN   TYPE      REASON             OBJECT      MESSAGE
+2s          Warning   FailedScheduling   Pod/picky   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+The two workers do not match the `nodeSelector`, because the cluster has no node named `kind-worker3`. Change this value in `picky.yaml` to `kind-worker`. You cannot change the field on the existing Pod, so create the Pod again:
 
 ```bash
-kubectl apply -f manual.yaml
-kubectl wait --for=condition=Ready pod/manual --timeout=120s
-kubectl get pod manual -o wide
-kubectl describe pod manual
+# edit picky.yaml: kind-worker3 becomes kind-worker
+kubectl replace --force -f picky.yaml
+kubectl events --for pod/picky
 ```
 
-The `NODE` column shows `worker2`. The events of the Pod start with `Pulling` or `Pulled`. There is no `Scheduled` event from `default-scheduler`, which proves that the scheduler did not place the Pod.
+The last event shows the second reason, which was hidden before:
 
-For the third task, delete the file on the node. Deleting the mirror Pod is not enough. On the kind cluster, replace the first command with `docker exec kind-worker rm /etc/kubernetes/manifests/static-web.yaml`:
+```text
+0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). ...
+```
+
+The request is 1000 CPUs, but the container needs `100m`:
 
 ```bash
-ssh -t worker1 sudo rm /etc/kubernetes/manifests/static-web.yaml
-kubectl get pods
+# edit picky.yaml: cpu "1000" becomes 100m
+kubectl replace --force -f picky.yaml
+kubectl wait --for=condition=Ready pod/picky --timeout=120s
+kubectl get pod picky -o wide
 ```
 
-After some seconds, `static-web-worker1` is gone. Then delete the other Pod with `kubectl delete pod manual`.
+**Task 2.** Generate a manifest, add the line `nodeName: kind-worker2` directly under `spec:`, and apply it:
+
+```bash
+kubectl run pinned --image=nginx:1.29 --dry-run=client -o yaml > pinned.yaml
+# edit pinned.yaml: add nodeName: kind-worker2 under spec
+kubectl apply -f pinned.yaml
+kubectl wait --for=condition=Ready pod/pinned --timeout=120s
+kubectl get pod pinned -o wide
+```
+
+**Task 3.** Find the directory on the node, generate the manifest, and copy it there:
+
+```bash
+docker exec kind-worker2 grep staticPodPath /var/lib/kubelet/config.yaml
+kubectl run probe --image=busybox:1.36 --dry-run=client -o yaml --command -- sleep 3600 > probe.yaml
+docker cp probe.yaml kind-worker2:/etc/kubernetes/manifests/probe.yaml
+kubectl wait --for=create pod/probe-kind-worker2 --timeout=60s
+kubectl wait --for=condition=Ready pod/probe-kind-worker2 --timeout=120s
+kubectl get pod probe-kind-worker2 -o wide
+```
+
+**Task 4.** The name of a static Pod ends with the node name:
+
+```bash
+kubectl get pods -n kube-system | grep kind-control-plane
+```
+
+You see four Pods: `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler`.
+
+**Task 5.** Delete the file on the node, and clean up the two other Pods:
+
+```bash
+docker exec kind-worker2 rm /etc/kubernetes/manifests/probe.yaml
+kubectl wait --for=delete pod/probe-kind-worker2 --timeout=60s
+kubectl delete pod picky pinned
+```
 
 </Solution>
 
@@ -280,8 +393,8 @@ After some seconds, `static-web-worker1` is gone. Then delete the other Pod with
 
 ## Summary
 
-- The scheduler takes a Pod from the queue, filters the nodes, scores the feasible nodes, and binds the Pod to the best one.
-- The scheduler uses requests, labels, taints, affinity rules, volumes, and host ports. It does not use real CPU or memory usage.
-- A `Pending` Pod with a `FailedScheduling` event tells you the reason for each group of nodes. A `Pending` Pod without events has no working scheduler.
-- `spec.nodeName` skips the scheduler. The kubelet still rejects a Pod that does not fit on the node.
-- Static Pods come from files in `staticPodPath` on a node. Remove the file to delete the Pod. The mirror Pod in the API is only a copy.
+- The scheduler takes a Pod from the queue, removes the nodes that do not fit (filter), gives the others a score (score), and writes the chosen node into `spec.nodeName` (bind).
+- A `FailedScheduling` event counts the nodes for each reason. Read the event again after each fix, because one reason can hide another.
+- A `Pending` Pod without events was not handled by any scheduler.
+- `spec.nodeName` skips the scheduler and its checks. The kubelet still rejects a Pod that does not fit on the node.
+- Static Pods come from the files in `staticPodPath` on a node. To delete the Pod, delete the file. The mirror Pod in the API is only a copy.

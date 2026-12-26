@@ -1,24 +1,67 @@
 ---
 title: Scheduling hoạt động như thế nào
-description: Theo dõi một Pod đi qua scheduler (queue, filter, score, bind), đọc event FailedScheduling, rồi chạy Pod không qua scheduler bằng nodeName và static Pod.
+description: Theo dõi scheduler chọn node cho một Pod, đọc event FailedScheduling để biết vì sao Pod Pending, rồi chạy Pod không qua scheduler bằng nodeName và static Pod.
 ---
 
-Một Pod mới chưa có node. `kube-scheduler` chọn node cho Pod, sau đó kubelet trên node đó start các container. Bài này giải thích scheduler quyết định ra sao, bạn thấy gì khi scheduler không chọn được node, và hai cách chạy Pod mà không cần scheduler.
+Khi bạn tạo một Pod, bạn không viết Pod chạy ở node nào. `kube-scheduler` chọn node, rồi kubelet trên node đó start các container. Sau bài này, bạn biết scheduler quyết định ra sao, đọc được lý do khi nó không chọn được node nào, và chạy được Pod mà không cần scheduler.
 
-## Scheduling cycle
+## Scheduler chọn node
 
-Scheduler watch API server để tìm các Pod có `spec.nodeName` rỗng. Nó xử lý từng Pod một.
+Tạo một Pod rồi xem nó chạy ở đâu:
+
+```bash
+kubectl run web --image=nginx:1.29
+kubectl wait --for=condition=Ready pod/web --timeout=120s
+kubectl get pod web -o jsonpath='{.spec.nodeName}{"\n"}'
+kubectl events --for pod/web
+```
+
+```text
+kind-worker2
+LAST SEEN   TYPE     REASON      OBJECT    MESSAGE
+3s          Normal   Scheduled   Pod/web   Successfully assigned default/web to kind-worker2
+3s          Normal   Pulling     Pod/web   Pulling image "nginx:1.29"
+1s          Normal   Pulled      Pod/web   Successfully pulled image "nginx:1.29" in 2.338s (2.338s including waiting). Image size: 62964090 bytes.
+1s          Normal   Created     Pod/web   Container created
+1s          Normal   Started     Pod/web   Container started
+```
+
+Lệnh `kubectl run` không nhắc tới node nào, nhưng giờ Pod có `spec.nodeName`. Scheduler ghi field này. Event `Scheduled` cho biết điều đó, còn mọi event sau nó là của kubelet.
+
+Scheduler tìm các Pod có `spec.nodeName` rỗng và xử lý từng Pod một, theo bốn bước:
 
 <Diagram name="scheduler-path" />
 
-1. **Queue.** Các Pod đang Pending chờ trong một queue. Pod có priority cao hơn được xử lý trước.
-2. **Filter.** Scheduler loại mọi node không chạy được Pod. Những node vượt qua bước này gọi là *feasible node*.
-3. **Score.** Scheduler chấm điểm từng feasible node rồi lấy node có điểm cao nhất. Nếu nhiều node bằng điểm, nó chọn ngẫu nhiên một node trong số đó.
-4. **Bind.** Scheduler báo quyết định cho API server. API server ghi `spec.nodeName` vào Pod. Kubelet trên node đó thấy Pod và start Pod.
+1. **Queue.** Các Pod đang chờ đứng trong một hàng đợi. Pod có priority cao hơn đứng trước.
+2. **Filter.** Scheduler loại mọi node không chạy được Pod.
+3. **Score.** Scheduler chấm điểm các node còn lại rồi lấy node có điểm cao nhất. Ví dụ, node còn nhiều CPU và memory chưa bị request, hoặc đã có sẵn image của Pod, được điểm cao hơn. Nếu nhiều node bằng điểm, nó chọn ngẫu nhiên một node.
+4. **Bind.** Scheduler báo quyết định cho API server, và `spec.nodeName` được ghi vào Pod.
 
 Scheduler chỉ quyết định một lần cho mỗi Pod. Nó không chuyển một Pod đang chạy sang node khác, kể cả khi sau này có node tốt hơn.
 
-Mỗi bước do các plugin thực hiện. Diagram chính thức dưới đây cho thấy mọi vị trí mà plugin chạy. Mỗi vị trí như vậy gọi là một *extension point*. Khi tìm lỗi, bạn chỉ gặp bốn vị trí: Filter, PostFilter, Score và Bind.
+```bash
+kubectl delete pod web
+```
+
+### Khi nào một node bị loại
+
+Bước Filter quyết định Pod có chạy được hay không. Dòng nào có link thì bài đó giải thích kỹ hơn:
+
+| Scheduler xét | Node bị loại khi |
+| --- | --- |
+| [Request](/learn/kubernetes/configuration/resource-requests-and-limits) của Pod | Phần CPU hoặc memory còn trống (allocatable trừ request của các Pod trên node) nhỏ hơn request của Pod |
+| [`nodeSelector` và node affinity](/learn/kubernetes/scheduling/node-selection) | Node không có label mà Pod yêu cầu |
+| [Taint](/learn/kubernetes/scheduling/taints-and-tolerations) của node | Pod không có toleration cho taint đó |
+| Các Pod khác trên node | Pod mới không được nằm cạnh các Pod đó, theo một rule tên là [Pod anti-affinity](/learn/kubernetes/scheduling/node-selection) |
+| [Volume](/learn/kubernetes/storage/persistent-volumes-and-claims) của Pod | Node không truy cập được volume |
+| `hostPort` của container, tức một port mở ngay trên node và dẫn tới container | Một Pod khác trên node đã dùng port đó |
+| Node bị cordon | Luôn bị loại, trừ với Pod của DaemonSet |
+
+Scheduler tính theo request, không theo mức dùng thực tế. Một node có CPU đang rảnh vẫn bị coi là đầy khi các Pod trên node đã request hết CPU.
+
+<More title="Diagram chính thức của scheduling framework">
+
+Mỗi bước do các plugin thực hiện. Diagram này cho thấy mọi vị trí mà plugin chạy. Mỗi vị trí gọi là một *extension point*.
 
 <Figure
   src="/images/kubernetes/official/scheduling-framework-extensions.png"
@@ -28,26 +71,13 @@ Mỗi bước do các plugin thực hiện. Diagram chính thức dưới đây 
   sourceUrl="https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/"
 />
 
-Đọc diagram từ trái sang phải. **Scheduling cycle** (màu xanh lá) chọn node, và các scheduling cycle chạy lần lượt, hết cycle này mới tới cycle kia. **Binding cycle** (màu vàng) áp dụng quyết định, và binding cycle của nhiều Pod có thể chạy cùng lúc. `PostFilter` chỉ chạy khi không node nào vượt qua bước Filter. Đây là nơi diễn ra [preemption](/learn/kubernetes/scheduling/priority-and-preemption).
+**Scheduling cycle** (màu xanh lá) chọn node, và các cycle chạy lần lượt. **Binding cycle** (màu vàng) áp dụng quyết định, và binding cycle của nhiều Pod có thể chạy cùng lúc. `PostFilter` chỉ chạy khi không node nào vượt qua bước Filter.
 
-## Scheduler xét những gì
+</More>
 
-| Đầu vào | Plugin | Tác dụng |
-| --- | --- | --- |
-| `requests` về CPU và memory của các container | `NodeResourcesFit` | Filter: node phải còn đủ tài nguyên allocatable chưa bị Pod khác request. Xem [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits). |
-| `nodeSelector` và node affinity | `NodeAffinity` | Filter với rule bắt buộc, score với rule ưu tiên. Xem [Node Selection](/learn/kubernetes/scheduling/node-selection). |
-| Taint trên node, toleration trên Pod | `TaintToleration` | Filter hoặc score, tùy effect của taint. Xem [Taint và Toleration](/learn/kubernetes/scheduling/taints-and-tolerations). |
-| Inter-Pod affinity và anti-affinity | `InterPodAffinity` | Filter hoặc score, dựa trên các Pod đang chạy. |
-| Topology spread constraint | `PodTopologySpread` | Filter hoặc score, để dàn Pod ra nhiều node hoặc nhiều zone. |
-| Volume | `VolumeBinding`, `VolumeZone` | Filter: node phải truy cập được các volume của Pod. Xem [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims). |
-| `hostPort` của container | `NodePorts` | Filter: port đó phải còn trống trên node. |
-| Node đã bị cordon | `NodeUnschedulable` | Filter: node có `spec.unschedulable: true` bị loại. |
+## Pod Pending: đọc event FailedScheduling
 
-Scheduler tính theo **request**, không theo mức dùng thực tế. Một node có CPU đang rảnh vẫn bị scheduler coi là đầy khi tổng request của các Pod trên node bằng lượng CPU allocatable của node.
-
-## Pod Pending và event FailedScheduling
-
-Khi không node nào vượt qua bước Filter, Pod vẫn ở trạng thái `Pending` và scheduler ghi một event `FailedScheduling`. Event cho biết bao nhiêu node bị loại và vì sao. Pod dưới đây yêu cầu 100 CPU nên không vừa với node nào:
+Khi mọi node đều bị loại, Pod ở trạng thái `Pending` và scheduler ghi một event `FailedScheduling`. Pod dưới đây yêu cầu 1000 CPU nên không vừa với node nào:
 
 ```yaml title="big.yaml" {9-11}
 apiVersion: v1
@@ -60,44 +90,61 @@ spec:
       image: nginx:1.29
       resources:
         requests:
-          cpu: "100"
+          cpu: "1000"
 ```
 
 ```bash
 kubectl apply -f big.yaml
-kubectl describe pod big
-kubectl get events --field-selector reason=FailedScheduling
+kubectl get pod big
+kubectl events --for pod/big
+```
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+big    0/1     Pending   0          2s
+LAST SEEN   TYPE      REASON             OBJECT    MESSAGE
+2s          Warning   FailedScheduling   Pod/big   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Message này đếm số node theo từng lý do. Hãy đọc từng phần:
+
+| Phần của message | Ý nghĩa |
+| --- | --- |
+| `0/3 nodes are available` | Cả 3 node đều bị loại |
+| `1 node(s) had untolerated taint(s)` | Một node có taint mà Pod không tolerate. Đó là control plane node |
+| `2 Insufficient cpu` | Trên hai node, phần CPU còn trống nhỏ hơn request của Pod |
+| `preemption: ...` | Gỡ bớt Pod khác cũng không giúp được gì. Khi tìm lỗi, bạn bỏ qua phần này |
+
+Một node có thể được đếm hai lần, ví dụ khi thiếu cả CPU lẫn memory.
+
+Từ lý do, bạn biết phải sửa gì:
+
+| Lý do trong message | Cách sửa thường gặp |
+| --- | --- |
+| `Insufficient cpu`, `Insufficient memory` | Giảm request, xóa bớt Pod khác hoặc thêm node |
+| `didn't match Pod's node affinity/selector` | Sửa label của node hoặc `nodeSelector` của Pod |
+| `had untolerated taint(s)` | Thêm toleration hoặc gỡ taint. Xem tên taint bằng `kubectl describe node` |
+| `didn't match pod anti-affinity rules` | Giảm số replica hoặc thêm node. Bài [Node Selection](/learn/kubernetes/scheduling/node-selection) còn chỉ cách đổi rule này từ bắt buộc sang ưu tiên |
+| `unbound immediate PersistentVolumeClaims` | Sửa PVC. Pod đang chờ volume của nó |
+
+**Đọc lại event sau mỗi lần sửa.** Với mỗi node, scheduler kiểm tra taint, rồi label, rồi CPU và memory. Nó dừng ở bước đầu tiên loại node và không xét các bước sau. Khi bạn sửa xong lý do đó, message có thể hiện một lý do khác đã bị che từ đầu. CPU và memory thuộc cùng một bước, nên message nêu được cả hai cùng lúc.
+
+Scheduler tự thử lại khi cluster thay đổi, ví dụ khi một node mới join hoặc một Pod bị xóa. Bạn không cần tạo lại Pod.
+
+```bash
 kubectl delete pod big
 ```
 
-Message có dạng như sau:
+### Pod Pending mà không có event nào
 
-```text
-Warning  FailedScheduling  12s  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
-```
+Trường hợp này nghĩa là chưa có scheduler nào xử lý Pod. Có hai nguyên nhân:
 
-Message này đếm số node theo từng lý do: một node có taint mà Pod không tolerate, và hai node không còn đủ CPU chưa bị request.
+- Pod `kube-scheduler` trong namespace `kube-system` không chạy.
+- Field `spec.schedulerName` của Pod ghi tên một scheduler không tồn tại. Một cluster có thể chạy nhiều scheduler, và field này chọn một trong số đó. Giá trị mặc định là `default-scheduler`.
 
-- Một node có thể được đếm nhiều lần, ví dụ khi thiếu cả CPU lẫn memory.
-- Message không phải lúc nào cũng nêu đủ lý do. Với mỗi node, scheduler dừng ở plugin đầu tiên loại node đó. Sau khi bạn xử lý taint, message có thể hiện một lý do khác, ví dụ sai label của node. Hãy đọc lại event sau mỗi lần sửa.
-- Message không nêu tên taint. Hãy tìm taint đó bằng `kubectl describe node`.
-- Phần sau `preemption:` cho biết việc gỡ các Pod có priority thấp hơn có giúp được gì không. Ở đây thì không. Để tìm lý do Pod `Pending`, bạn chỉ cần đọc phần đầu.
+## Tự chọn node bằng nodeName
 
-| Đoạn text trong message | Cách xử lý thường gặp |
-| --- | --- |
-| `Insufficient cpu`, `Insufficient memory` | Giảm request, xóa bớt Pod khác hoặc thêm node. |
-| `didn't match Pod's node affinity/selector` | Sửa label của node hoặc `nodeSelector` của Pod. |
-| `had untolerated taint` | Thêm toleration hoặc gỡ taint. |
-| `didn't match pod anti-affinity rules` | Giảm số replica, thêm node hoặc dùng rule ưu tiên. |
-| `unbound immediate PersistentVolumeClaims` | Sửa PVC. Pod đang chờ volume của nó. |
-
-Scheduler thử lại khi cluster thay đổi, ví dụ khi một node mới join hoặc một Pod bị xóa. Bạn không cần tạo lại Pod.
-
-Một Pod `Pending` mà **không có event nào** thì chưa được scheduler nào xử lý. Hãy kiểm tra Pod `kube-scheduler` trong `kube-system` có đang chạy hay không và `spec.schedulerName` của Pod có đúng hay không.
-
-## Manual scheduling với nodeName
-
-Bạn có thể tự chỉ định node. Scheduler bỏ qua Pod đã có `spec.nodeName`. Kubelet trên node đó start Pod trực tiếp. Các bài trong module này dùng tên node của cluster kubeadm: `cp1`, `worker1` và `worker2`. Trên cluster kind, hãy viết `kind-control-plane`, `kind-worker` và `kind-worker2`.
+Scheduler bỏ qua Pod đã có `spec.nodeName`. Vì vậy, nếu bạn tự ghi field này, kubelet trên node đó start Pod ngay:
 
 ```yaml title="manual.yaml" {6}
 apiVersion: v1
@@ -105,64 +152,111 @@ kind: Pod
 metadata:
   name: manual
 spec:
-  nodeName: worker2
+  nodeName: kind-worker2
   containers:
     - name: web
       image: nginx:1.29
 ```
 
-Scheduler không kiểm tra node. Kubelet chỉ kiểm tra vài điều cơ bản khi nhận Pod:
+```bash
+kubectl apply -f manual.yaml
+kubectl wait --for=condition=Ready pod/manual --timeout=120s
+kubectl get pod manual -o wide
+kubectl events --for pod/manual
+```
 
-- Không thành phần nào kiểm tra taint `NoSchedule`. Pod vẫn chạy, kể cả trên node có taint hoặc node đã bị cordon. Nếu node có taint `NoExecute` mà Pod không tolerate, kubelet từ chối Pod.
-- Kubelet kiểm tra tài nguyên còn trống, host port, và `nodeSelector` hoặc node affinity bắt buộc của Pod. Nếu một điều kiện không đạt, Pod chuyển sang `Failed` với reason như `OutOfcpu`, `OutOfmemory` hoặc `NodeAffinity`.
-- Nếu node không tồn tại, Pod không bao giờ chạy và có thể bị cluster tự xóa.
+Cột `NODE` hiện `kind-worker2`. Trong danh sách event không có dòng `Scheduled`, vì scheduler không tham gia.
 
-Bạn không thể đặt hoặc đổi `nodeName` trên một Pod đã tồn tại. Hãy xóa Pod rồi tạo lại với field này.
+Khi bỏ qua scheduler, bạn cũng bỏ qua các bước kiểm tra của nó. Kubelet chỉ kiểm tra vài điều:
+
+| Tình huống trên node | Kết quả |
+| --- | --- |
+| Node có taint `NoSchedule` hoặc đã bị cordon | Pod vẫn chạy |
+| Node có taint `NoExecute`, loại taint đuổi cả Pod đang chạy, mà Pod không tolerate | Kubelet từ chối Pod |
+| Node không còn đủ CPU hoặc memory | Pod chuyển sang `Failed` với reason `OutOfcpu` hoặc `OutOfmemory` |
+| Label của node không khớp `nodeSelector` của Pod | Pod chuyển sang `Failed` với reason `NodeAffinity` |
+| Node không tồn tại | Pod không bao giờ chạy, và cluster có thể tự xóa nó |
+
+Bạn không thêm hoặc đổi được `nodeName` trên một Pod đã tồn tại. Hãy xóa Pod rồi tạo lại với field này.
 
 <Callout type="warning" title="Không dùng nodeName cho công việc hằng ngày">
-Tài liệu chính thức nói rằng `nodeName` dành cho custom scheduler và các trường hợp đặc biệt. Trong công việc thường ngày, để đặt một Pod lên đúng một node, hãy dùng `nodeSelector` với label `kubernetes.io/hostname` hoặc dùng node affinity. Khi đó scheduler vẫn kiểm tra node.
+Tài liệu chính thức nói rằng `nodeName` dành cho custom scheduler và các trường hợp đặc biệt. Để đặt một Pod lên đúng một node, hãy dùng `nodeSelector` với label `kubernetes.io/hostname`. Khi đó scheduler vẫn kiểm tra node.
 </Callout>
+
+```bash
+kubectl delete pod manual
+```
 
 ## Static Pod
 
-Static Pod do kubelet của một node quản lý chứ không phải do control plane. Kubelet đọc các Pod manifest trong một thư mục trên node và chạy chúng. Khi một static Pod fail, kubelet restart nó. kubeadm dùng static Pod cho `kube-apiserver`, `etcd`, `kube-scheduler` và `kube-controller-manager`, vì kubelet start được chúng trước khi có API server.
-
-Với mỗi static Pod, kubelet tạo một **mirror Pod** trên API server. Nhờ mirror Pod, bạn thấy static Pod trong `kubectl get pods`, nhưng không điều khiển được Pod qua API. Tên của mirror Pod gồm tên Pod, một dấu gạch ngang và tên node, ví dụ `static-web-worker1`.
+Có những Pod phải chạy khi chưa có cả API server lẫn scheduler, ví dụ chính Pod `kube-apiserver`. Kubelet lo việc này: nó đọc các Pod manifest trong một thư mục trên node và chạy chúng. Pod như vậy gọi là **static Pod**. kubeadm và kind chạy `kube-apiserver`, `etcd`, `kube-scheduler` và `kube-controller-manager` theo cách này.
 
 ### Tìm thư mục manifest
 
-Thư mục này được khai báo ở field `staticPodPath` trong file cấu hình của kubelet. Trên cluster dựng bằng kubeadm, file đó là `/var/lib/kubelet/config.yaml` và thư mục là `/etc/kubernetes/manifests`. Hãy chạy các lệnh này trên node:
+Tên thư mục nằm trong field `staticPodPath` của file cấu hình kubelet. Đọc file này trên node `kind-worker`:
 
 ```bash
-ps -ef | grep kubelet
-sudo grep staticPodPath /var/lib/kubelet/config.yaml
+docker exec kind-worker grep staticPodPath /var/lib/kubelet/config.yaml
 ```
 
-Lệnh thứ nhất cho thấy flag `--config` của kubelet, tức đường dẫn tới file cấu hình. Lệnh thứ hai in ra thư mục.
+```text
+staticPodPath: /etc/kubernetes/manifests
+```
 
-### Tạo, sửa và xóa
+`docker exec` chạy một lệnh trong node của cluster luyện tập. Trên cluster kubeadm và trong kỳ thi, bạn `ssh` vào node rồi chạy cùng lệnh đó với `sudo`. Nếu file cấu hình nằm ở chỗ khác, `ps -ef | grep kubelet` cho bạn thấy đường dẫn trong flag `--config`.
 
-- **Tạo**: đặt một Pod manifest vào thư mục. Mặc định kubelet quét thư mục mỗi 20 giây (`fileCheckFrequency`) rồi start Pod.
-- **Sửa**: sửa file. Kubelet tạo lại Pod.
-- **Xóa**: xóa file. Nếu bạn xóa mirror Pod bằng `kubectl delete pod`, kubelet tạo lại mirror Pod và các container vẫn chạy.
+### Tạo static Pod
 
-Giới hạn của static Pod:
+Sinh một Pod manifest, rồi copy file vào thư mục đó trên node:
 
-- Spec không thể tham chiếu tới API object khác như ConfigMap, Secret hoặc ServiceAccount.
-- Static Pod không hỗ trợ ephemeral container.
-- Kubelet đọc mọi file trong thư mục có tên không bắt đầu bằng dấu chấm. Nó không xét phần mở rộng của file. Một bản backup như `kube-apiserver.yaml.bak` nằm cùng thư mục cũng được đọc và có thể thay thế Pod thật. Hãy để bản backup ở thư mục khác.
+```bash
+kubectl run static-web --image=nginx:1.29 --dry-run=client -o yaml > static-web.yaml
+docker cp static-web.yaml kind-worker:/etc/kubernetes/manifests/static-web.yaml
+```
+
+Kubelet quét thư mục mỗi 20 giây. Lệnh đầu dưới đây chờ tới khi Pod xuất hiện trong API:
+
+```bash
+kubectl wait --for=create pod/static-web-kind-worker --timeout=60s
+kubectl wait --for=condition=Ready pod/static-web-kind-worker --timeout=120s
+kubectl get pod static-web-kind-worker -o wide
+```
+
+Bạn chưa chạy `kubectl apply`, nhưng Pod vẫn hiện trong `kubectl get pods`. Kubelet tạo nó trên API server để bạn nhìn thấy static Pod. Bản sao này gọi là **mirror Pod**. Tên của nó là tên trong manifest cộng với tên node.
+
+### Xóa static Pod
+
+Thử xóa Pod theo cách thông thường:
+
+```bash
+kubectl delete pod static-web-kind-worker
+kubectl wait --for=create pod/static-web-kind-worker --timeout=180s
+kubectl get pod static-web-kind-worker
+```
+
+Sau một tới hai phút, Pod xuất hiện lại. Bạn mới xóa bản sao trong API, còn file trên node vẫn nguyên và container vẫn chạy. Muốn xóa static Pod, hãy xóa file:
+
+```bash
+docker exec kind-worker rm /etc/kubernetes/manifests/static-web.yaml
+kubectl wait --for=delete pod/static-web-kind-worker --timeout=60s
+```
+
+Muốn sửa static Pod, bạn cũng sửa file. Kubelet tự tạo lại Pod.
+
+Hai giới hạn cần nhớ:
+
+- Spec của static Pod không tham chiếu được tới ConfigMap, Secret hoặc ServiceAccount.
+- Kubelet đọc **mọi** file trong thư mục, trừ file có tên bắt đầu bằng dấu chấm. Bản backup `kube-apiserver.yaml.bak` để cùng chỗ cũng được đọc, và có thể thay thế Pod thật. Hãy để bản backup ở thư mục khác.
 
 Để chạy một Pod trên mọi node, hãy dùng [DaemonSet](/learn/kubernetes/workloads/daemonsets) chứ không dùng static Pod.
 
 <Callout type="exam">
-Để biết một Pod có phải static Pod hay không, hãy xem tên Pod có kết thúc bằng tên node không và Pod có annotation `kubernetes.io/config.mirror` không. Sau đó `ssh` vào node ấy, đọc `staticPodPath` rồi sửa hoặc xóa file manifest tại đó. Trước khi sửa một manifest của control plane, hãy copy nó sang một thư mục nằm ngoài `/etc/kubernetes/manifests`.
+Static Pod có tên kết thúc bằng tên node và có annotation `kubernetes.io/config.mirror`. Khi gặp task về static Pod, hãy `ssh` vào đúng node, đọc `staticPodPath`, rồi tạo, sửa hoặc xóa file tại đó. Trước khi sửa manifest của control plane, hãy copy nó sang một thư mục nằm ngoài `/etc/kubernetes/manifests`.
 </Callout>
 
-## Scheduler khác và scheduling gate
+<More title="Scheduling gate: giữ Pod ở ngoài hàng đợi">
 
-Một cluster có thể chạy nhiều scheduler. Mỗi Pod ghi tên scheduler của mình trong `spec.schedulerName`. Giá trị mặc định là `default-scheduler`. Nếu không có scheduler nào mang tên đó đang chạy, Pod vẫn ở trạng thái `Pending` và không có event.
-
-**Scheduling gate** giữ Pod ở ngoài scheduling queue cho tới khi một controller khác báo rằng Pod đã sẵn sàng. Tính năng này stable từ Kubernetes v1.30. Bạn chỉ đặt được gate khi tạo Pod:
+Curriculum CKA không nêu phần này. **Scheduling gate** giữ Pod ở ngoài hàng đợi cho tới khi một controller khác báo rằng Pod đã sẵn sàng. Tính năng này stable từ Kubernetes v1.30. Bạn chỉ đặt được gate khi tạo Pod:
 
 ```yaml title="gated.yaml" {6-7}
 apiVersion: v1
@@ -177,102 +271,121 @@ spec:
       image: nginx:1.29
 ```
 
-Tạo Pod rồi xem status của nó:
+Pod có status `SchedulingGated`. Scheduler chỉ bắt đầu xử lý Pod khi mọi gate đã được gỡ:
 
 ```bash
 kubectl apply -f gated.yaml
 kubectl get pod gated
-```
-
-```text
-NAME    READY   STATUS            RESTARTS   AGE
-gated   0/1     SchedulingGated   0          2s
-```
-
-Scheduler bắt đầu xử lý Pod khi mọi gate đã được gỡ:
-
-```bash
 kubectl patch pod gated --type=json -p='[{"op":"remove","path":"/spec/schedulingGates"}]'
-kubectl get pod gated
 kubectl delete pod gated
 ```
 
+</More>
+
 ## Thực hành
 
-<Lab title="Tạo một static Pod và tự chọn node cho một Pod">
+<Lab title="Sửa một Pod Pending, tự chọn node và tạo static Pod">
 
-Dùng một cluster có các node `cp1`, `worker1` và `worker2`, ví dụ cluster dựng trong bài [kubeadm: Tạo cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster). Trên cluster kind, thay `worker1` và `worker2` bằng `kind-worker` và `kind-worker2`. Mở shell trên node bằng `docker exec -it kind-worker bash` thay cho `ssh`, bỏ `sudo` và chỉ gõ `exit` một lần. Static Pod khi đó có tên `static-web-kind-worker`.
+Dùng cluster luyện tập. Tạo Pod `picky`, Pod này không chạy được:
 
-1. Trên `worker1`, tạo một static Pod tên `static-web` với image `nginx:1.29`. Kiểm tra xem Pod `static-web-worker1` đã ở trạng thái `Running` chưa.
-2. Tạo một Pod tên `manual` với image `nginx:1.29`, chạy trên `worker2`. Scheduler không được tham gia chọn node cho Pod này.
-3. Gỡ static Pod sao cho nó không xuất hiện lại.
-
-<Solution>
-
-Kết nối tới node và tìm thư mục manifest:
-
-```bash
-ssh worker1
-sudo -i
-grep staticPodPath /var/lib/kubelet/config.yaml
-```
-
-```text
-staticPodPath: /etc/kubernetes/manifests
-```
-
-Ghi manifest vào thư mục đó:
-
-```bash
-cat <<EOF > /etc/kubernetes/manifests/static-web.yaml
+```yaml title="picky.yaml"
 apiVersion: v1
 kind: Pod
 metadata:
-  name: static-web
-  labels:
-    app: static-web
+  name: picky
 spec:
+  nodeSelector:
+    kubernetes.io/hostname: kind-worker3
   containers:
     - name: web
       image: nginx:1.29
-      ports:
-        - containerPort: 80
-EOF
-exit
-exit
+      resources:
+        requests:
+          cpu: "1000"
 ```
-
-Quay lại host chạy được `kubectl` rồi kiểm tra mirror Pod. Có thể mất tới 20 giây Pod mới xuất hiện:
 
 ```bash
-kubectl get pod static-web-worker1 -o wide
+kubectl apply -f picky.yaml
 ```
 
-Với task thứ hai, sinh một manifest rồi thêm `nodeName`:
+1. Tìm mọi lý do khiến `picky` ở trạng thái `Pending`, rồi làm cho Pod chạy trên `kind-worker`. Container cần `100m` CPU.
+2. Tạo Pod `pinned` với image `nginx:1.29` trên `kind-worker2`. Scheduler không được tham gia chọn node.
+3. Tạo static Pod `probe` trên `kind-worker2` với image `busybox:1.36` và command `sleep 3600`.
+4. Liệt kê các static Pod trong namespace `kube-system`.
+5. Gỡ static Pod `probe` sao cho nó không xuất hiện lại.
+
+<Solution>
+
+**Task 1.** Đọc event:
 
 ```bash
-kubectl run manual --image=nginx:1.29 --dry-run=client -o yaml > manual.yaml
+kubectl events --for pod/picky
 ```
 
-Thêm dòng `nodeName: worker2` ngay dưới `spec:` trong `manual.yaml`, sau đó tạo Pod và kiểm tra node:
+```text
+LAST SEEN   TYPE      REASON             OBJECT      MESSAGE
+2s          Warning   FailedScheduling   Pod/picky   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Hai worker không khớp `nodeSelector`, vì cluster không có node nào tên `kind-worker3`. Sửa giá trị này trong `picky.yaml` thành `kind-worker`. Bạn không đổi được field này trên Pod đang có, nên hãy tạo lại Pod:
 
 ```bash
-kubectl apply -f manual.yaml
-kubectl wait --for=condition=Ready pod/manual --timeout=120s
-kubectl get pod manual -o wide
-kubectl describe pod manual
+# sửa picky.yaml: kind-worker3 thành kind-worker
+kubectl replace --force -f picky.yaml
+kubectl events --for pod/picky
 ```
 
-Cột `NODE` hiển thị `worker2`. Các event của Pod bắt đầu bằng `Pulling` hoặc `Pulled`. Không có event `Scheduled` nào từ `default-scheduler`, chứng tỏ scheduler không chọn node cho Pod.
+Event cuối cùng cho thấy lý do thứ hai, trước đó bị che:
 
-Với task thứ ba, hãy xóa file trên node. Xóa mirror Pod là chưa đủ. Trên cluster kind, thay lệnh đầu bằng `docker exec kind-worker rm /etc/kubernetes/manifests/static-web.yaml`:
+```text
+0/3 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). ...
+```
+
+Request là 1000 CPU, trong khi container cần `100m`:
 
 ```bash
-ssh -t worker1 sudo rm /etc/kubernetes/manifests/static-web.yaml
-kubectl get pods
+# sửa picky.yaml: cpu "1000" thành 100m
+kubectl replace --force -f picky.yaml
+kubectl wait --for=condition=Ready pod/picky --timeout=120s
+kubectl get pod picky -o wide
 ```
 
-Sau vài giây, `static-web-worker1` biến mất. Sau đó xóa Pod còn lại bằng `kubectl delete pod manual`.
+**Task 2.** Sinh một manifest, thêm dòng `nodeName: kind-worker2` ngay dưới `spec:`, rồi apply:
+
+```bash
+kubectl run pinned --image=nginx:1.29 --dry-run=client -o yaml > pinned.yaml
+# sửa pinned.yaml: thêm nodeName: kind-worker2 dưới spec
+kubectl apply -f pinned.yaml
+kubectl wait --for=condition=Ready pod/pinned --timeout=120s
+kubectl get pod pinned -o wide
+```
+
+**Task 3.** Tìm thư mục trên node, sinh manifest rồi copy vào đó:
+
+```bash
+docker exec kind-worker2 grep staticPodPath /var/lib/kubelet/config.yaml
+kubectl run probe --image=busybox:1.36 --dry-run=client -o yaml --command -- sleep 3600 > probe.yaml
+docker cp probe.yaml kind-worker2:/etc/kubernetes/manifests/probe.yaml
+kubectl wait --for=create pod/probe-kind-worker2 --timeout=60s
+kubectl wait --for=condition=Ready pod/probe-kind-worker2 --timeout=120s
+kubectl get pod probe-kind-worker2 -o wide
+```
+
+**Task 4.** Tên của static Pod kết thúc bằng tên node:
+
+```bash
+kubectl get pods -n kube-system | grep kind-control-plane
+```
+
+Bạn thấy bốn Pod: `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`.
+
+**Task 5.** Xóa file trên node, rồi dọn dẹp hai Pod còn lại:
+
+```bash
+docker exec kind-worker2 rm /etc/kubernetes/manifests/probe.yaml
+kubectl wait --for=delete pod/probe-kind-worker2 --timeout=60s
+kubectl delete pod picky pinned
+```
 
 </Solution>
 
@@ -280,8 +393,8 @@ Sau vài giây, `static-web-worker1` biến mất. Sau đó xóa Pod còn lại 
 
 ## Tóm tắt
 
-- Scheduler lấy một Pod từ queue, lọc các node, chấm điểm các feasible node rồi bind Pod vào node tốt nhất.
-- Scheduler dùng request, label, taint, rule affinity, volume và host port. Nó không xét mức dùng CPU hay memory thực tế.
-- Pod `Pending` kèm event `FailedScheduling` cho bạn biết lý do của từng nhóm node. Nếu Pod `Pending` không có event thì không có scheduler nào đang xử lý Pod đó.
-- `spec.nodeName` bỏ qua scheduler. Kubelet vẫn từ chối Pod không phù hợp với node.
+- Scheduler lấy một Pod từ hàng đợi, loại các node không phù hợp (filter), chấm điểm các node còn lại (score), rồi ghi node được chọn vào `spec.nodeName` (bind).
+- Event `FailedScheduling` đếm số node theo từng lý do. Đọc lại event sau mỗi lần sửa, vì một lý do có thể che lý do khác.
+- Pod `Pending` mà không có event thì chưa được scheduler nào xử lý.
+- `spec.nodeName` bỏ qua scheduler và các bước kiểm tra của nó. Kubelet vẫn từ chối Pod không vừa với node.
 - Static Pod sinh ra từ các file trong `staticPodPath` trên node. Muốn xóa Pod thì xóa file. Mirror Pod trong API chỉ là bản sao.
