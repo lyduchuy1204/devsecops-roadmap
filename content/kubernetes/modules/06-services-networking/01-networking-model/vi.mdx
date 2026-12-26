@@ -3,34 +3,69 @@ title: Kubernetes Networking Model
 description: Nắm các quy tắc giúp mỗi Pod có IP address riêng, vai trò của CNI plugin và cách tìm dải địa chỉ của Pod và Service trong một cluster.
 ---
 
-Mỗi Pod trong cluster có một IP address riêng, và Pod nào cũng gọi được Pod khác bằng địa chỉ đó. Kubernetes đặt ra các quy tắc này nhưng không tự dựng network. Một network plugin làm việc đó trên từng node. Bài này giải thích các quy tắc, vai trò của plugin và cách kiểm tra network của một cluster đang chạy.
+Mỗi Pod trong cluster có một IP address riêng, và Pod nào cũng gọi được Pod khác bằng địa chỉ đó. Kubernetes đặt ra các quy tắc này nhưng không tự dựng network. Một network plugin làm phần đó trên từng node. Học xong bài này, bạn nắm được các quy tắc và đọc được thông số network của một cluster đang chạy.
 
-## Bốn bài toán networking
+Hãy dùng cluster kind mà bạn đã tạo ở bài đầu tiên của khóa học.
 
-Networking trong cluster giải quyết bốn bài toán riêng biệt. Mỗi bài toán có một cơ chế riêng.
+## Một request giữa hai Pod
 
-| Bài toán | Kubernetes giải quyết thế nào |
-| --- | --- |
-| Container tới container | Các container trong cùng một Pod dùng chung một network namespace. Chúng gọi nhau qua `localhost`. Xem bài [Pod](/learn/kubernetes/workloads/pods). |
-| Pod tới Pod | Pod network do một CNI plugin dựng lên. Bài này nói về phần đó. |
-| Pod tới Service | Service cấp cho một nhóm Pod một IP address ổn định. Xem bài [Service](/learn/kubernetes/services-networking/services). |
-| Bên ngoài tới Service | Service có type `NodePort` hoặc `LoadBalancer`, [Ingress](/learn/kubernetes/services-networking/ingress) và [Gateway API](/learn/kubernetes/services-networking/gateway-api). |
+Tạo một web server và một client trong namespace mới, rồi xem địa chỉ của chúng:
+
+```bash
+kubectl create namespace demo
+kubectl run web -n demo --image=nginx:1.29
+kubectl run client -n demo --image=busybox:1.36 --command -- sleep 3600
+kubectl wait -n demo --for=condition=Ready pod/web pod/client --timeout=120s
+kubectl get pods -n demo -o wide
+```
+
+Đây là output đã bỏ các cột cuối. Địa chỉ trên máy bạn có thể khác:
+
+```text
+NAME     READY   STATUS    RESTARTS   AGE   IP           NODE
+client   1/1     Running   0          3s    10.244.1.2   kind-worker2
+web      1/1     Running   0          3s    10.244.2.2   kind-worker
+```
+
+Mỗi Pod có IP address riêng, và ở đây hai Pod chạy trên hai node khác nhau. Hãy gửi một request từ `client` tới IP address của `web`, rồi đọc dòng cuối trong log của `web`:
+
+```bash
+WEB_IP=$(kubectl get pod web -n demo -o jsonpath='{.status.podIP}')
+kubectl exec -n demo client -- wget -qO- -T 5 "http://$WEB_IP" | head -n 4
+kubectl logs -n demo web --tail=1
+```
+
+```text
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+10.244.1.2 - - [25/Dec/2026:19:14:17 +0000] "GET / HTTP/1.1" 200 896 "-" "Wget" "-"
+```
+
+Dòng log bắt đầu bằng `10.244.1.2`. Đây là địa chỉ của Pod `client`, không phải địa chỉ của node chạy nó. Packet đi từ Pod tới Pod, và trên đường đi không ai đổi địa chỉ của nó.
 
 ## Các quy tắc của network model
 
-Network model là một danh sách quy tắc ngắn. Network plugin nào cũng phải tuân theo.
+Điều bạn vừa thấy không phải tính năng riêng của kind. Cluster nào cũng vậy, vì mọi network plugin đều phải theo cùng một bộ quy tắc:
 
 - **Mỗi Pod có một IP address riêng**, và địa chỉ này là duy nhất trong toàn cluster.
-- **Mọi container của một Pod dùng chung địa chỉ đó.** Chúng dùng chung một network namespace, nên gọi nhau qua `localhost` và không được dùng trùng port.
+- **Mọi container của một Pod dùng chung địa chỉ đó.** Chúng gọi nhau qua `localhost`, nên hai container trong một Pod không dùng trùng port được.
 - **Pod nào cũng nói chuyện được với mọi Pod khác**, dù ở cùng node hay khác node. Kết nối là trực tiếp, không qua network address translation (NAT).
 - **Các agent trên node**, ví dụ kubelet, nói chuyện được với mọi Pod trên node đó.
 
-Nhờ các quy tắc này, một Pod giống như một máy ảo nhỏ nằm trên một network phẳng. Ứng dụng thấy IP address của chính nó giống hệt địa chỉ mà các Pod khác thấy. Bạn không phải map port của container sang port của host, và hai Pod trên cùng một node đều có thể listen trên port 80.
+Nhờ các quy tắc này, một Pod giống như một máy ảo nhỏ nằm trên một network lớn. Bạn không phải map port của container sang port của node, và hai Pod trên cùng một node đều có thể listen trên port 80.
 
-Model này có hai giới hạn mà các bài sau sẽ giải quyết. IP address của Pod thay đổi mỗi khi Pod được thay thế, nên client dùng [Service](/learn/kubernetes/services-networking/services) và [DNS](/learn/kubernetes/services-networking/dns-and-coredns). Ngoài ra, mặc định Pod nào cũng gọi được mọi Pod khác, nên bạn giới hạn traffic bằng [NetworkPolicy](/learn/kubernetes/services-networking/network-policies).
+Các quy tắc trên còn để ngỏ ba câu hỏi. Những bài sau trả lời chúng:
 
-<Callout type="note">
-Pod có `hostNetwork: true` không nhận địa chỉ riêng. Pod đó dùng network namespace và IP address của node. Một số system Pod chạy theo cách này, ví dụ `kube-proxy` và các static Pod của control plane.
+| Câu hỏi | Câu trả lời |
+| --- | --- |
+| Pod mới có IP address mới. Client tìm ra nó bằng cách nào? | [Service](/learn/kubernetes/services-networking/services) và [DNS](/learn/kubernetes/services-networking/dns-and-coredns) |
+| Client ở ngoài cluster gọi tới Pod bằng cách nào? | [Ingress](/learn/kubernetes/services-networking/ingress) và [Gateway API](/learn/kubernetes/services-networking/gateway-api) |
+| Làm sao chặn những Pod không được phép gọi nhau? | [NetworkPolicy](/learn/kubernetes/services-networking/network-policies) |
+
+<Callout type="note" title="Pod không có địa chỉ riêng">
+Pod có `hostNetwork: true` trong `spec` dùng luôn network và IP address của node. Một số system Pod chạy theo cách này, ví dụ `kube-proxy` và các static Pod của control plane.
 </Callout>
 
 ## Ba dải địa chỉ
@@ -45,141 +80,178 @@ Pod có `hostNetwork: true` không nhận địa chỉ riêng. Pod đó dùng ne
 
 Đọc diagram từ dưới lên trên:
 
-- Đường **nodes** là network mà các máy của bạn nối vào. Mỗi node có một địa chỉ ở đây.
-- Đường **pods** là Pod network. Nó chạy xuyên qua mọi node, nên Pod ở node này gọi Pod ở node khác như thể cả hai nằm trên cùng một network.
-- Khung **services** chứa các địa chỉ ảo. Địa chỉ của Service không thuộc về máy nào. Nó chuyển traffic tới các Pod đứng sau Service.
+- Đường **nodes** là network của các máy. Mỗi node có một địa chỉ ở đây.
+- Đường **pods** là Pod network. Nó chạy xuyên qua mọi node.
+- Khung **services** chứa địa chỉ của các Service. Service là một địa chỉ ổn định đứng trước một nhóm Pod. Địa chỉ này là địa chỉ ảo, không thuộc về máy nào.
 
-Cluster dùng một dải địa chỉ (CIDR) cho mỗi network trong ba network trên. Các dải này không được chồng lên nhau. Các ví dụ trong module này lấy từ một cluster minh họa: node có địa chỉ `192.168.1.x`, Pod CIDR là `10.244.0.0/16`. Cluster kind của bạn cũng dùng Pod CIDR này, nhưng node thường có địa chỉ `172.18.0.x`. Cluster kubeadm của khóa học thì khác: node có địa chỉ `10.0.0.x`, còn Pod CIDR là dải bạn đã chọn khi dựng cluster, `192.168.0.0/16` hoặc `10.244.0.0/16`.
+Mỗi network trong ba network trên có một dải địa chỉ riêng, viết dưới dạng CIDR như `10.244.0.0/16`. Các dải không được chồng lên nhau. Đây là các dải của hai cluster trong khóa học:
 
-| Dải địa chỉ | Thành phần cấp địa chỉ | Nơi cấu hình |
+| Dải địa chỉ | Cluster kind để luyện tập | Cluster kubeadm |
 | --- | --- | --- |
-| Địa chỉ của node | Kubelet hoặc cloud-controller-manager | Network của các server hoặc VM |
-| Pod CIDR | Network plugin | Cấu hình của plugin. Với kubeadm, bạn còn truyền `--pod-network-cidr`. |
-| Service CIDR | `kube-apiserver` | Flag `--service-cluster-ip-range`. Kubeadm mặc định dùng `10.96.0.0/12`. |
+| Node | Thường là `172.18.0.0/16` | `10.0.0.0/24` |
+| Pod (Pod CIDR) | `10.244.0.0/16` | `192.168.0.0/16` hoặc `10.244.0.0/16`, theo lựa chọn của bạn khi chạy `kubeadm init` |
+| Service (Service CIDR) | `10.96.0.0/16` | `10.96.0.0/16`. Nếu bạn không chọn dải nào, kubeadm dùng `10.96.0.0/12`. |
 
-Khi bạn truyền `--pod-network-cidr` cho `kubeadm init`, control plane còn cấp cho mỗi node một phần của Pod CIDR. Bạn thấy phần này trong field `spec.podCIDR` của Node object, ví dụ `10.244.1.0/24` cho worker đầu tiên.
+Nhờ vậy, nhìn một địa chỉ là bạn biết nó thuộc về đâu. Trong ví dụ đầu bài, `10.244.1.2` nằm trong Pod CIDR.
 
-Flannel và plugin mặc định của kind dùng phần này. Calico với cấu hình mặc định thì không. Nó tự chia Pod CIDR thành các block nhỏ và cấp block cho từng node. Vì vậy, trên cluster dùng Calico, Pod trên `worker1` có thể có địa chỉ nằm ngoài `spec.podCIDR` của `worker1`. Đó không phải là lỗi.
+Mỗi loại địa chỉ do một thành phần khác nhau cấp:
+
+| Dải địa chỉ | Ai cấp địa chỉ | Dải được khai báo ở đâu |
+| --- | --- | --- |
+| Node | Network của bạn hoặc cloud provider | Cấu hình của các máy |
+| Pod CIDR | Network plugin | Flag `--pod-network-cidr` của `kubeadm init` và cấu hình của plugin |
+| Service CIDR | `kube-apiserver` | Flag `--service-cluster-ip-range` của `kube-apiserver` |
 
 <Callout type="warning" title="Pod CIDR phải khớp nhau">
 Pod CIDR bạn truyền cho kubeadm và Pod CIDR trong cấu hình của network plugin phải là cùng một dải. Hai giá trị lệch nhau là nguyên nhân thường gặp khiến các Pod không gọi được nhau. Xem bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
-Cluster cũng có thể chạy **dual-stack**: Pod và Service nhận cả địa chỉ IPv4 lẫn địa chỉ IPv6. Dual-stack networking đã stable từ Kubernetes v1.23. Tính năng này cần hai Pod CIDR, hai Service CIDR và một network plugin có hỗ trợ.
+### Mỗi node nhận một phần của Pod CIDR
+
+Control plane chia Pod CIDR thành nhiều phần và cấp cho mỗi node một phần. Bạn thấy phần này trong field `spec.podCIDR` của Node object:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,POD-CIDR:.spec.podCIDR
+```
+
+```text
+NAME                 POD-CIDR
+kind-control-plane   10.244.0.0/24
+kind-worker          10.244.2.0/24
+kind-worker2         10.244.1.0/24
+```
+
+Pod `web` có địa chỉ `10.244.2.2` vì nó chạy trên `kind-worker`. Plugin của kind và plugin Flannel dùng các phần này.
+
+Calico với cấu hình mặc định thì không dùng chúng. Nó tự chia Pod CIDR thành những block nhỏ. Vì vậy, trên cluster dùng Calico, một Pod có thể có địa chỉ nằm ngoài `spec.podCIDR` của node chạy nó. Đó không phải là lỗi.
+
+<More title="Dùng IPv4 cùng với IPv6 (dual-stack)">
+
+Trong cluster dual-stack, Pod và Service nhận cả địa chỉ IPv4 lẫn địa chỉ IPv6. Tính năng này đã stable từ Kubernetes v1.23. Cluster cần hai Pod CIDR, hai Service CIDR và một network plugin có hỗ trợ.
+
+</More>
 
 ## CNI plugin làm gì
 
-Container Network Interface (CNI) là bộ quy ước giữa container runtime và network plugin. Kubernetes không có sẵn Pod network, nên cluster cần một CNI plugin để tuân theo network model. Khi thiếu plugin, các node vẫn ở trạng thái `NotReady` và những Pod như CoreDNS vẫn ở trạng thái `Pending`.
-
-Plugin làm việc mỗi khi một Pod khởi động hoặc dừng:
+Kubernetes không có sẵn Pod network. Bạn cài một network plugin, và container runtime gọi plugin đó mỗi khi một Pod khởi động hoặc dừng. Container Network Interface (**CNI**) là bộ quy ước giữa hai bên: runtime gọi plugin như thế nào và plugin trả về những gì. Đó là lý do network plugin còn được gọi là CNI plugin.
 
 <Diagram name="pod-network-setup" />
 
-Thành phần gọi plugin là container runtime chứ không phải kubelet. Runtime tìm trong hai thư mục trên node:
+Runtime tìm plugin trong hai thư mục trên node:
 
 | Đường dẫn | Nội dung |
 | --- | --- |
-| `/etc/cni/net.d` | File cấu hình CNI, ví dụ `10-calico.conflist` |
-| `/opt/cni/bin` | File binary của plugin, ví dụ `calico`, `bridge`, `loopback`, `portmap` |
+| `/etc/cni/net.d` | File cấu hình CNI, ví dụ `10-kindnet.conflist` hoặc `10-calico.conflist` |
+| `/opt/cni/bin` | Các chương trình của plugin, ví dụ `calico`, `loopback`, `portmap` |
 
-Phần lớn plugin chạy dưới dạng DaemonSet. Pod của plugin trên mỗi node ghi file cấu hình, cài binary và thiết lập route hoặc tunnel tới các node khác.
+Bạn không phải tự copy các file này. Phần lớn plugin chạy dưới dạng DaemonSet, nên trên mỗi node có một Pod của plugin. Pod này ghi các file trên và thiết lập route tới các node khác.
+
+Cluster thiếu plugin có hai dấu hiệu rõ ràng: các node vẫn ở trạng thái `NotReady`, và những Pod như CoreDNS vẫn ở trạng thái `Pending`.
 
 ## Packet đi giữa các Pod như thế nào
 
 <Diagram name="pod-to-pod-traffic" />
 
-### Trên cùng một node
+**Trên cùng một node.** Mỗi Pod có network namespace riêng với một interface, thường tên là `eth0`. Plugin nối interface này với node bằng một cặp virtual Ethernet (veth). Bạn có thể hình dung nó như một sợi cáp có một đầu nằm trong Pod, đầu còn lại nằm trên node. Packet từ Pod A tới Pod C đi ra qua sợi cáp của Pod A, rồi node chuyển nó vào sợi cáp của Pod C.
 
-Mỗi Pod có network namespace riêng với một interface, thường tên là `eth0`. Plugin nối interface này với network stack của node bằng một cặp virtual Ethernet (veth). Một đầu nằm trong Pod, đầu còn lại nằm trên node.
+**Sang node khác.** Pod B chạy trên `kind-worker2`, nên node `kind-worker` phải gửi packet sang máy đó. Các plugin làm việc này theo một trong hai cách:
 
-Khi Pod A gửi packet tới Pod C, packet đi ra qua cặp veth của Pod A. Node chuyển tiếp packet sang cặp veth của Pod C, qua một Linux bridge hoặc qua các route, tùy plugin. Packet không rời khỏi node.
-
-### Giữa các node
-
-Khi Pod A gửi packet tới Pod B, node `worker1` phải chuyển packet sang node `worker2`. Các plugin làm việc này theo một trong hai cách.
-
-| | Overlay network | Routed network (native routing) |
+| | Overlay network | Routed network |
 | --- | --- | --- |
-| Cách hoạt động | Node bọc packet của Pod trong một packet thứ hai đi từ IP của node này tới IP của node kia (VXLAN, IP-in-IP hoặc Geneve). | Node gửi nguyên packet của Pod. Network biết route tới Pod CIDR của từng node. |
-| Yêu cầu với network | Chỉ cần các node kết nối được với nhau | Cần route cho các dải địa chỉ của Pod, ví dụ từ các router hoặc từ route table của cloud |
-| Chi phí | Mỗi packet chịu thêm một ít overhead, và MTU nhỏ hơn | Không có overhead do encapsulation |
+| Node làm gì | Bỏ packet vào trong một packet thứ hai đi từ node này tới node kia, giống như bỏ lá thư vào một phong bì lớn hơn. | Gửi nguyên packet. |
+| Network giữa các node cần gì | Chỉ cần các node kết nối được với nhau | Cần route tới địa chỉ Pod của từng node |
+| Chi phí | Mỗi packet lớn hơn một chút | Không có |
+| Tên thường gặp | VXLAN, IP-in-IP | Native routing |
 
-Trong cả hai cách, Pod B đều thấy source là IP address thật của Pod A. Đây chính là quy tắc "không NAT" của model.
+Trong cả hai cách, Pod B đều thấy địa chỉ thật của Pod A. Đây chính là quy tắc "không qua NAT".
 
 ### Các plugin thường gặp
 
-| Plugin | Ghi chú |
-| --- | --- |
-| Calico | Networking và NetworkPolicy. Chạy với overlay hoặc với native routing. Calico có thể dùng BGP, protocol mà các router dùng để báo route cho nhau. |
-| Cilium | Networking và NetworkPolicy bằng eBPF, tức các chương trình nhỏ chạy trong Linux kernel. Chạy với overlay hoặc với native routing, và có thể thay thế `kube-proxy`. |
-| Flannel | Một overlay network đơn giản. Flannel không thực thi NetworkPolicy. |
-| kindnet | Plugin mặc định của kind, dành cho cluster chạy trên máy cá nhân. |
+| Plugin | Có thực thi NetworkPolicy không | Điều nên biết |
+| --- | --- | --- |
+| Calico | Có | Overlay hoặc routed. Cluster kubeadm của khóa học dùng plugin này. |
+| Cilium | Có | Overlay hoặc routed. Nó còn thay thế được `kube-proxy`. |
+| Flannel | Không | Một overlay network đơn giản |
+| kindnet | Có | Plugin mặc định của kind |
 
 Bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces) so sánh CNI với interface cho runtime và interface cho storage.
 
 ## Tìm thông số network của một cluster
 
-Địa chỉ của node và phần Pod CIDR của từng node:
+Với một cluster do người khác dựng, bạn chưa biết các dải địa chỉ của nó. `kubectl` trả lời được phần lớn câu hỏi:
 
 ```bash
+# Địa chỉ của các node, ở cột INTERNAL-IP
 kubectl get nodes -o wide
-kubectl get nodes -o custom-columns=NAME:.metadata.name,POD-CIDR:.spec.podCIDR
-```
 
-Pod CIDR và Service CIDR của một cluster dựng bằng kubeadm:
-
-```bash
+# Pod CIDR và Service CIDR của cluster dựng bằng kubeadm. kind cũng dùng kubeadm
 kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet|serviceSubnet"
-```
 
-Các giá trị này cũng là flag của những component trong control plane. Chạy lệnh sau trên một control plane node. Trên node của kind, bạn đã là root và không có lệnh `sudo`, nên hãy bỏ `sudo` khỏi mọi lệnh chạy trên node:
-
-```bash
-sudo grep cluster-cidr /etc/kubernetes/manifests/kube-controller-manager.yaml
-sudo grep service-cluster-ip-range /etc/kubernetes/manifests/kube-apiserver.yaml
-```
-
-API còn có object ServiceCIDR cho dải địa chỉ của Service:
-
-```bash
+# Service CIDR lấy từ API
 kubectl get servicecidrs
-```
 
-```text
-NAME         CIDRS          AGE
-kubernetes   10.96.0.0/16   12d
-```
-
-Network plugin đang dùng. Hai lệnh đầu chạy trên một node:
-
-```bash
-sudo ls /etc/cni/net.d/
-ls /opt/cni/bin/
+# Network plugin: tìm tên kindnet, calico-node, cilium hoặc kube-flannel-ds
 kubectl get daemonsets -A
 ```
 
-IP address của các Pod, và node đang chạy từng Pod:
+```text
+      podSubnet: 10.244.0.0/16
+      serviceSubnet: 10.96.0.0/16
+NAME         CIDRS          AGE
+kubernetes   10.96.0.0/16   12d
+NAMESPACE     NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kube-system   kindnet      3         3         3       3            3           kubernetes.io/os=linux   12d
+kube-system   kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   12d
+```
+
+Các file trên node cũng chứa những thông tin này. Node của kind là một container, nên bạn chạy lệnh trên node bằng `docker exec`:
 
 ```bash
-kubectl get pods -A -o wide
+docker exec kind-control-plane grep cluster-cidr /etc/kubernetes/manifests/kube-controller-manager.yaml
+docker exec kind-control-plane grep service-cluster-ip-range /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec kind-worker ls /etc/cni/net.d /opt/cni/bin
+```
+
+```text
+    - --cluster-cidr=10.244.0.0/16
+    - --service-cluster-ip-range=10.96.0.0/16
+/etc/cni/net.d:
+10-kindnet.conflist
+
+/opt/cni/bin:
+host-local
+loopback
+portmap
+ptp
+```
+
+Trên cluster kubeadm và trong kỳ thi, hãy vào node bằng `ssh` trước rồi thêm `sudo` vào đầu lệnh, ví dụ `sudo ls /etc/cni/net.d`.
+
+Xóa hai Pod của bài này:
+
+```bash
+kubectl delete namespace demo
 ```
 
 <Callout type="exam">
-Trong kỳ thi CKA, các tình huống "Pod không gọi được nhau" và "node ở trạng thái `NotReady` sau `kubeadm init`" thường dẫn tới CNI plugin. Hãy kiểm tra `/etc/cni/net.d` có file cấu hình hay chưa, các Pod của plugin có chạy trên mọi node hay không, và Pod CIDR của cluster có khớp với cấu hình của plugin hay không. Hãy thử connectivity bằng Pod IP trước, sau đó mới xét tới Service và DNS.
+Các tình huống "Pod không gọi được nhau" và "node ở trạng thái `NotReady` sau `kubeadm init`" thường dẫn tới CNI plugin. Hãy kiểm tra ba điều: `/etc/cni/net.d` có file cấu hình, trên mỗi node có một Pod của plugin đang chạy, và Pod CIDR của cluster giống với Pod CIDR trong cấu hình của plugin. Hãy thử bằng Pod IP trước, sau đó mới xét tới Service và DNS.
 
-Nếu task yêu cầu cài CNI plugin, hãy đọc kỹ yêu cầu trước. Nếu task cần NetworkPolicy thì đừng chọn Flannel. Tải manifest về và đặt Pod CIDR của cluster vào đó trước khi apply. Mặc định, Flannel dùng `10.244.0.0/16`, còn Calico dùng `192.168.0.0/16`. Các bước cài Calico có trong bài [kubeadm: Tạo cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+Khi task yêu cầu cài một CNI plugin và cần NetworkPolicy, đừng chọn Flannel. Hãy ghi Pod CIDR của cluster vào manifest trước khi apply. Mặc định, Flannel dùng `10.244.0.0/16`, còn Calico dùng `192.168.0.0/16`. Các bước cài Calico có trong bài [kubeadm: Tạo cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
 ## Thực hành
 
-<Lab title="Tìm các network của cluster và kiểm tra connectivity giữa các Pod">
+<Lab title="Tìm các network của cluster và giải thích địa chỉ của hai Pod">
 
-Dùng một cluster dựng bằng kubeadm, kind hoặc minikube.
+Dùng cluster kind để luyện tập hoặc cluster kubeadm.
 
 1. Ghi Pod CIDR, Service CIDR và tên CNI plugin vào file `/tmp/network-info.txt`.
-2. Trong namespace mới `net-lab`, tạo Pod `web` dùng image `nginx:1.29` và Pod `client` dùng image `busybox:1.36`, chạy lệnh `sleep 3600`.
-3. Từ `client`, gửi một HTTP request tới IP address của `web`.
-4. Chứng minh `web` thấy source address là Pod IP của `client`.
+2. Trong namespace mới `net-lab`, tạo ba Pod:
+   - `web` dùng image `nginx:1.29`
+   - `host-web` dùng image `nginx:1.29` và có `hostNetwork: true`
+   - `client` dùng image `busybox:1.36`, chạy lệnh `sleep 3600`
+3. So sánh IP address của `web` và `host-web`. Mỗi địa chỉ thuộc dải nào, và vì sao?
+4. Gửi request từ `client` tới cả hai địa chỉ. Chứng minh `web` thấy source address là Pod IP của `client`.
 
 <Solution>
 
@@ -190,7 +262,7 @@ kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet
 kubectl get daemonsets -A
 ```
 
-Danh sách DaemonSet cho thấy plugin, ví dụ `calico-node`, `cilium`, `kube-flannel-ds` hoặc `kindnet`. Trên node, lệnh `sudo ls /etc/cni/net.d/` xác nhận lại điều này. Ghi các giá trị vào file. Giá trị trong ví dụ này lấy từ một cluster kind. Giá trị trong cluster của bạn có thể khác.
+Ghi các giá trị vào file. Đây là giá trị của cluster kind:
 
 ```bash
 cat <<EOF > /tmp/network-info.txt
@@ -200,40 +272,44 @@ cni: kindnet
 EOF
 ```
 
-Tạo namespace và hai Pod:
+`kubectl run` không có flag cho host network, nên hãy viết manifest cho `host-web`:
+
+```yaml title="host-web.yaml" {7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: host-web
+  namespace: net-lab
+spec:
+  hostNetwork: true
+  containers:
+    - name: web
+      image: nginx:1.29
+```
 
 ```bash
 kubectl create namespace net-lab
-kubectl run web -n net-lab --image=nginx:1.29 --port=80
+kubectl run web -n net-lab --image=nginx:1.29
 kubectl run client -n net-lab --image=busybox:1.36 --command -- sleep 3600
-kubectl wait -n net-lab --for=condition=Ready pod/web pod/client --timeout=120s
+kubectl apply -f host-web.yaml
+kubectl wait -n net-lab --for=condition=Ready pod --all --timeout=120s
 kubectl get pods -n net-lab -o wide
+kubectl get nodes -o wide
 ```
 
-```text
-NAME     READY   STATUS    RESTARTS   AGE   IP            NODE
-client   1/1     Running   0          20s   10.244.2.7    kind-worker2
-web      1/1     Running   0          25s   10.244.1.5    kind-worker
-```
+Địa chỉ của `web` thuộc Pod CIDR, vì network plugin đã cấp nó. Địa chỉ của `host-web` chính là `INTERNAL-IP` của node chạy nó, vì Pod này dùng network của node.
 
-Gửi request từ `client` tới Pod IP của `web`:
+Gửi request tới cả hai địa chỉ. Mỗi lệnh in ra tiêu đề trang của nginx:
 
 ```bash
 WEB_IP=$(kubectl get pod web -n net-lab -o jsonpath='{.status.podIP}')
-kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$WEB_IP" | head -n 4
-```
-
-Lệnh in ra những dòng đầu trong trang chào mừng của nginx. Tiếp theo, đọc access log của `web`:
-
-```bash
+HOST_IP=$(kubectl get pod host-web -n net-lab -o jsonpath='{.status.podIP}')
+kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$WEB_IP" | grep title
+kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$HOST_IP" | grep title
 kubectl logs -n net-lab web --tail=1
 ```
 
-```text
-10.244.2.7 - - [25/Dec/2026:09:14:03 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
-```
-
-Field đầu tiên là Pod IP của `client` chứ không phải địa chỉ của node. Packet đi từ Pod tới Pod mà không qua NAT, kể cả khi hai Pod chạy trên hai node khác nhau.
+Dòng log của `web` bắt đầu bằng Pod IP của `client`. Hãy so nó với output của `kubectl get pods`.
 
 Dọn dẹp:
 
@@ -247,8 +323,8 @@ kubectl delete namespace net-lab
 
 ## Tóm tắt
 
-- Mỗi Pod có một IP address riêng, duy nhất trong toàn cluster. Các container trong Pod dùng chung địa chỉ này và gọi nhau qua `localhost`.
-- Pod nào cũng gọi trực tiếp được mọi Pod khác mà không qua NAT. CNI plugin dựng Pod network này bằng overlay hoặc bằng routing thuần.
+- Mỗi Pod có một IP address riêng trong cluster. Các container của Pod dùng chung địa chỉ này và gọi nhau qua `localhost`.
+- Pod nào cũng gọi trực tiếp được mọi Pod khác, không qua NAT. CNI plugin dựng Pod network này.
 - Cluster có ba dải địa chỉ không được chồng lên nhau: địa chỉ của node, Pod CIDR và Service CIDR.
-- Container runtime gọi CNI plugin cho từng Pod. Cấu hình nằm trong `/etc/cni/net.d`, binary nằm trong `/opt/cni/bin`.
-- Bạn tìm các dải địa chỉ trong ConfigMap `kubeadm-config`, trong manifest của control plane, trong `spec.podCIDR` của node và bằng lệnh `kubectl get servicecidrs`.
+- Container runtime gọi CNI plugin cho từng Pod. File cấu hình nằm trong `/etc/cni/net.d`, chương trình nằm trong `/opt/cni/bin`.
+- Tìm các dải địa chỉ trong ConfigMap `kubeadm-config`, bằng `kubectl get servicecidrs` và trong manifest của control plane. Tìm plugin bằng `kubectl get daemonsets -A`.
