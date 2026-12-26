@@ -1,11 +1,123 @@
 ---
 title: StorageClass và Dynamic Provisioning
-description: Để cluster tự tạo volume khi cần. Viết StorageClass, đặt default class, chọn binding mode, mở rộng claim và tìm hiểu snapshot.
+description: Để cluster tự tạo PersistentVolume khi có claim mới. Viết StorageClass, đặt default class, và chuyển dữ liệu sang một claim lớn hơn.
 ---
 
-Với static provisioning, administrator phải tự tay tạo từng PersistentVolume trước khi có ai cần. **Dynamic provisioning** làm theo chiều ngược lại: người dùng tạo PersistentVolumeClaim, còn cluster tạo volume và PV cho claim đó. **StorageClass** cho cluster biết cần gọi provisioner nào và với những thiết lập nào.
+Ở bài trước, bạn tự tạo một PersistentVolume cho mỗi claim. Cách đó không theo kịp khi nhiều team cùng cần storage mỗi ngày. Với **dynamic provisioning**, bạn chỉ tạo claim, còn cluster tự tạo volume và PV cho claim đó.
 
-## StorageClass object
+Object **StorageClass** cho cluster biết phải tạo loại volume nào. Sau bài này, bạn viết được một StorageClass, chọn được class mặc định, và xử lý được một claim đã đầy.
+
+## Một claim mà không cần tạo PV
+
+Cluster kind đã có sẵn một StorageClass:
+
+```bash
+kubectl get storageclass
+```
+
+```text
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  90s
+```
+
+- `(default)`: claim nào không ghi class sẽ nhận class này.
+- `PROVISIONER`: chương trình tạo volume. Provisioner của kind tạo một thư mục trên node cho mỗi claim.
+
+Hãy tạo một claim không có `storageClassName`:
+
+```yaml title="pvc.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f pvc.yaml
+kubectl get pvc data -n demo
+kubectl describe pvc data -n demo | tail -n 4
+```
+
+```text
+NAME   STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data   Pending                                      standard       <unset>                 0s
+Events:
+  Type    Reason                Age   From                         Message
+  ----    ------                ----  ----                         -------
+  Normal  WaitForFirstConsumer  0s    persistentvolume-controller  waiting for first consumer to be created before binding
+```
+
+Cluster đã điền class `standard`. Claim đang `Pending`, nhưng đây không phải lỗi. Event cho biết nó đang chờ Pod đầu tiên dùng nó. Hãy tạo Pod đó bằng một Deployment:
+
+```yaml title="web.yaml" {19-25}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.29
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl rollout status deployment web -n demo --timeout=120s
+kubectl exec -n demo deployment/web -- sh -c 'echo hello > /usr/share/nginx/html/index.html'
+kubectl get pvc,pv -n demo
+```
+
+```text
+NAME                         STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+persistentvolumeclaim/data   Bound    pvc-e66e3da5-7adb-4024-bb37-8a835658d1ca   1Gi        RWO            standard       <unset>                 5s
+
+NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+persistentvolume/pvc-e66e3da5-7adb-4024-bb37-8a835658d1ca   1Gi        RWO            Delete           Bound    demo/data   standard       <unset>                          2s
+```
+
+Claim đã `Bound` với một PV tên `pvc-...` mà bạn không hề tạo. Reclaim policy của PV là `Delete`, lấy từ class. Nếu bạn xóa claim này, PV và dữ liệu cũng mất.
+
+### Cluster đã làm những gì
+
+<Diagram name="dynamic-provisioning" />
+
+1. Claim chờ ở `Pending` cho tới khi có Pod dùng nó.
+2. Scheduler chọn node cho Pod và ghi tên node đó vào claim.
+3. Provisioner thấy claim, tạo volume ở nơi node truy cập được, rồi tạo PV.
+4. Control plane bind PV với claim. Kubelet mount volume và start container.
+
+Trong cluster thật, provisioner thường là một phần của **CSI driver**. CSI (Container Storage Interface) là chuẩn chung để nối một hệ thống storage với Kubernetes, còn driver là phần mềm bạn cài vào cluster cho hệ thống đó. Bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces) giải thích các thành phần của driver.
+
+Cluster dựng bằng kubeadm không có StorageClass nào. Ở đó, claim như trên kẹt ở `Pending` cho tới khi bạn cài một provisioner, ví dụ [local-path-provisioner](https://github.com/rancher/local-path-provisioner).
+
+## Viết một StorageClass
+
+StorageClass `fast` dùng cùng provisioner với `standard`, nhưng có thêm `allowVolumeExpansion: true`. Field này cho phép claim xin thêm dung lượng. Provisioner cũng phải làm được việc đó. Provisioner của kind thì không, như bạn sẽ thấy ở phần [Mở rộng claim](#mở-rộng-claim). Đây là manifest:
 
 ```yaml title="storageclass-fast.yaml"
 apiVersion: storage.k8s.io/v1
@@ -18,146 +130,101 @@ volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 ```
 
-StorageClass là object ở phạm vi cluster. Tên của nó là giá trị người dùng ghi vào `storageClassName`. Class này dùng provisioner của cluster kind. Lệnh `kubectl get storageclass` cho biết provisioner của cluster bạn.
+StorageClass không thuộc namespace nào và không có `spec`. Các field nằm ngay ở cấp cao nhất:
 
-| Field | Ý nghĩa | Mặc định |
+| Field | Ý nghĩa | Nếu không đặt |
 | --- | --- | --- |
-| `provisioner` | Driver tạo volume, ví dụ tên của một CSI driver. Bắt buộc. | không có |
-| `parameters` | Thiết lập cho provisioner, ví dụ loại disk hoặc file system. Mỗi driver có bộ key riêng. | rỗng |
-| `reclaimPolicy` | Reclaim policy của các PV do class này tạo: `Delete` hoặc `Retain`. | `Delete` |
-| `volumeBindingMode` | Khi nào bind và provision: `Immediate` hoặc `WaitForFirstConsumer`. | `Immediate` |
-| `allowVolumeExpansion` | Claim thuộc class này có được mở rộng hay không. | false |
-| `mountOptions` | Mount option cho các PV mới. Chúng không được kiểm tra trước. Option sai sẽ làm mount thất bại. | rỗng |
-| `allowedTopologies` | Giới hạn nơi được tạo volume, ví dụ chỉ một số zone. | không giới hạn |
+| `provisioner` | Chương trình tạo volume. `kubectl get storageclass` cho biết tên có trong cluster của bạn. | Bắt buộc |
+| `reclaimPolicy` | Reclaim policy của các PV do class này tạo ra. | `Delete` |
+| `volumeBindingMode` | Volume được tạo lúc nào. Xem phần sau. | `Immediate` |
+| `allowVolumeExpansion` | Claim của class này có được mở rộng hay không. | Không |
+| `parameters` | Thiết lập riêng của provisioner, ví dụ loại disk. | Rỗng |
 
-Bạn không đổi được `provisioner`, `parameters`, `reclaimPolicy` hay `volumeBindingMode` sau khi tạo class. Muốn đổi, hãy xóa class rồi tạo lại. Các PV đã có vẫn giữ thiết lập cũ.
-
-Provisioner `kubernetes.io/no-provisioner` nghĩa là class này không tạo gì cả. Administrator dùng nó cho PV loại `local`, loại PV mà họ tự tạo nhưng vẫn muốn hoãn việc bind.
-
-## Dynamic provisioning hoạt động ra sao
-
-Ngày nay phần lớn provisioner là CSI driver. Một CSI driver có phần controller và phần node. Phần controller chạy cùng các sidecar container theo dõi Kubernetes API. Một trong số đó là **external-provisioner**, chịu trách nhiệm tạo volume. Bài [Extension Interface: CRI, CNI, CSI](/learn/kubernetes/extending-kubernetes/extension-interfaces) giải thích các thành phần của CSI.
-
-<Diagram name="dynamic-provisioning" />
-
-<Steps>
-
-### Claim nêu tên class
-
-PVC đặt `storageClassName: fast`, hoặc không có class và được gán default class.
-
-### Cluster chờ hoặc hành động ngay
-
-Với `Immediate`, việc provision bắt đầu ngay khi claim được tạo. Với `WaitForFirstConsumer`, cluster chờ tới khi một Pod dùng claim được schedule. Scheduler ghi node đã chọn vào claim.
-
-### Provisioner tạo volume
-
-external-provisioner thấy một claim dành cho driver của mình và gọi driver. Sau đó nó tạo PV với kích thước, access mode, reclaim policy và mount option lấy từ claim và class. PV controller bind PV vào claim.
-
-### Kubelet mount volume
-
-Kubelet trên node yêu cầu phần node của driver mount volume vào Pod.
-
-</Steps>
-
-PV được tạo ra có tên dạng `pvc-<uid của claim>`. Với policy mặc định `Delete`, xóa claim sẽ xóa cả PV lẫn volume thật.
-
-## Volume binding mode
-
-`Immediate` tạo volume trước khi scheduler biết Pod sẽ chạy ở đâu. Nếu storage chỉ truy cập được từ một số node hoặc một zone, volume có thể nằm ở nơi Pod không chạy được. Khi đó Pod kẹt ở `Pending`.
-
-`WaitForFirstConsumer` hoãn việc bind và provision cho tới khi có Pod dùng claim. Trước tiên, scheduler chọn một node thỏa mọi quy tắc của Pod, như resource, node selector, affinity và taint. Sau đó volume được tạo ở nơi node đó truy cập được. Hãy dùng mode này cho local storage và cho disk gắn với một zone.
-
-Trong lúc claim chờ, `kubectl describe pvc` hiện một event bình thường chứ không phải lỗi:
-
-```text
-Normal  WaitForFirstConsumer  persistentvolume-controller  waiting for first consumer to be created before binding
+```bash
+kubectl apply -f storageclass-fast.yaml
+kubectl get storageclass
 ```
+
+Sau khi tạo class, bạn không đổi được `provisioner`, `parameters`, `reclaimPolicy` và `volumeBindingMode`. API server trả lời `field is immutable`. Muốn đổi, hãy xóa class rồi tạo lại. Các PV đã có vẫn giữ thiết lập cũ.
+
+## Volume được tạo lúc nào
+
+| `volumeBindingMode` | Volume được tạo |
+| --- | --- |
+| `Immediate` | Ngay khi claim được tạo |
+| `WaitForFirstConsumer` | Khi scheduler đã chọn node cho Pod đầu tiên dùng claim |
+
+`Immediate` có một rủi ro. Giả sử storage tạo volume trong zone A, còn Pod chỉ chạy được trong zone B. Pod không bao giờ truy cập được volume và kẹt ở `Pending`. `WaitForFirstConsumer` tránh được điều này, vì volume được tạo theo node của Pod. Hãy dùng nó cho storage nằm trên node và cho disk gắn với một zone.
 
 <Callout type="warning" title="Đừng dùng nodeName với WaitForFirstConsumer">
-`spec.nodeName` bỏ qua scheduler. Khi đó không có thành phần nào chọn node cho claim, nên cả claim lẫn Pod đều kẹt ở `Pending`. Để đặt Pod lên một node cụ thể, hãy dùng `nodeSelector` với label `kubernetes.io/hostname`.
+`nodeName` trong Pod bỏ qua scheduler, nên không ai ghi node vào claim. Claim ở lại `Pending`, và container không start. Để đặt Pod lên một node cụ thể, hãy dùng `nodeSelector` với label `kubernetes.io/hostname`.
 </Callout>
 
-`allowedTopologies` giới hạn volume trong một số giá trị topology. Với `WaitForFirstConsumer` bạn hiếm khi cần nó, vì volume đi theo Pod.
+### Class cho PV bạn tự tạo
 
-```yaml
-allowedTopologies:
-  - matchLabelExpressions:
-      - key: topology.kubernetes.io/zone
-        values:
-          - zone-a
-          - zone-b
-```
+Giả sử bạn tự tạo PV loại `local`, trên mỗi node một PV. Nếu class chỉ là một cái tên như `manual` ở bài trước, claim bind với một PV ngay lúc được tạo, khi chưa có Pod nào. PV đó có thể nằm trên một node mà Pod không được phép chạy, và Pod sẽ kẹt ở `Pending`. Muốn claim chờ Pod, hãy tạo một object StorageClass chỉ để đặt `WaitForFirstConsumer`:
 
-## Default StorageClass
-
-Claim không có `storageClassName` sẽ được gán default class. Default class là class mang annotation sau:
-
-```yaml
+```yaml title="local.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
 metadata:
-  annotations:
-    storageclass.kubernetes.io/is-default-class: "true"
+  name: local
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
 ```
 
-Admission plugin `DefaultStorageClass` của API server ghi tên class vào các claim mới. Plugin này bật sẵn theo mặc định. Nếu lúc tạo claim chưa có default class, field này của claim để trống. Về sau, khi có default class, control plane gán class đó cho những claim như vậy. Claim có `storageClassName: ""` không bao giờ được gán default.
+- `kubernetes.io/no-provisioner` nghĩa là class này không tạo volume nào.
+- Bạn ghi tên class vào `storageClassName` của cả các PV lẫn claim. Khi có Pod dùng claim, scheduler chọn node và PV cùng một lúc.
 
-`kubectl get storageclass` đánh dấu default class bằng `(default)`. Để đổi, hãy gỡ dấu khỏi class cũ rồi thêm vào class mới. Bạn sẽ chạy các lệnh này trong bài lab bên dưới, sau khi tạo class `fast`:
+## Đổi default StorageClass
+
+Default class là class có annotation `storageclass.kubernetes.io/is-default-class: "true"`. Để đổi, hãy bỏ dấu ở class cũ rồi đánh dấu class mới:
 
 ```bash
-kubectl get storageclass
 kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
 kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
-```
-
-Nếu có hai class cùng được đánh dấu default, claim mới nhận class được tạo sau cùng. Chỉ nên giữ một default class.
-
-## Cluster local
-
-Các cluster dùng để học có sẵn default class, nên claim dùng được mà không cần thiết lập gì:
-
-| Cluster | Default class | Provisioner | Binding mode |
-| --- | --- | --- | --- |
-| kind | `standard` | `rancher.io/local-path` (local-path-provisioner) | `WaitForFirstConsumer` |
-| minikube | `standard` | `k8s.io/minikube-hostpath` | `Immediate` |
-
-Cả hai đều tạo một thư mục trên node cho mỗi claim. local-path-provisioner không giới hạn volume theo kích thước mà claim xin, và cả hai provisioner đều không mở rộng được claim. Provisioner của minikube không phải CSI driver.
-
-Cluster dựng bằng kubeadm không có StorageClass và cũng không có provisioner. Trên cluster đó, claim cần dynamic provisioning sẽ kẹt ở `Pending` cho tới khi bạn cài một storage driver, ví dụ [local-path-provisioner](https://github.com/rancher/local-path-provisioner).
-
-Để dùng các tính năng CSI trên minikube, hãy bật CSI hostpath driver. Addon này thêm class `csi-hostpath-sc` với provisioner `hostpath.csi.k8s.io`, hỗ trợ mở rộng volume, snapshot và cluster nhiều node:
-
-```bash
-minikube addons enable volumesnapshots
-minikube addons enable csi-hostpath-driver
 kubectl get storageclass
 ```
 
-## Mở rộng claim
+Bây giờ `(default)` nằm cạnh `fast`. Claim `data` vẫn giữ class `standard`, vì thay đổi chỉ áp dụng cho claim mới.
 
-Để mở rộng claim, hãy tăng `spec.resources.requests.storage`. Việc này thành công khi:
+- Hãy giữ đúng một default class. Nếu có hai, claim mới nhận class được tạo sau cùng.
+- Nếu cluster không có default class, claim không ghi class phải chờ. Khi có default class, claim nhận class đó.
+- Claim có `storageClassName: ""` không bao giờ nhận default class.
 
-- class có `allowVolumeExpansion: true`. Bạn có thể đặt field này trên một class đã tồn tại.
-- claim đang `Bound` và sinh ra từ dynamic provisioning.
-- driver hỗ trợ mở rộng volume.
+## Claim đã đầy thì làm gì
 
-Bài lab bên dưới chạy các lệnh này trên một claim tên `data`:
+### Mở rộng claim
+
+Hãy thử tăng claim `data` từ 1Gi lên 2Gi:
 
 ```bash
 kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
-kubectl get pvc data -n demo -w
 ```
 
-Việc mở rộng gồm hai bước. Driver mở rộng volume, sau đó kubelet mở rộng file system trong lúc có Pod dùng claim. Khi bước thứ hai còn chờ, claim có condition `FileSystemResizePending`.
+```text
+Error from server (Forbidden): persistentvolumeclaims "data" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize
+```
 
-- Khi `CAPACITY` hiện kích thước mới, việc mở rộng đã xong.
-- Claim không bao giờ thu nhỏ được. API server từ chối kích thước nhỏ hơn với lỗi `field can not be less than status.capacity`.
-- Đừng sửa kích thước trên PV. Khi đó Kubernetes bỏ qua bước resize thật.
+Việc mở rộng cần đủ ba điều kiện:
 
-### Copy dữ liệu sang một claim lớn hơn
+1. Claim đến từ dynamic provisioning, không phải từ một PV bạn tự tạo.
+2. Class của claim có `allowVolumeExpansion: true`. Class `standard` không có field này. Bạn thêm được nó vào một class đã tồn tại.
+3. Provisioner biết mở rộng volume.
 
-Nếu class hoặc driver không hỗ trợ mở rộng, hãy tạo một claim lớn hơn rồi copy các file. Manifest sau tạo claim mới và một Pod mount cả hai claim:
+Khi đủ cả ba, bạn chỉ cần chạy lệnh trên rồi chờ cột `CAPACITY` hiện kích thước mới. Bước cuối là mở rộng file system, và nó cần một Pod đang dùng claim. Đừng sửa dung lượng trên PV, và đừng thử thu nhỏ claim: API server từ chối yêu cầu đó.
 
-```yaml title="copy.yaml"
+Provisioner của kind thiếu điều kiện thứ ba. Với class `fast`, API server nhận yêu cầu, nhưng `CAPACITY` đứng yên và claim có event này:
+
+```text
+Normal  ExternalExpanding  volume_expand  waiting for an external controller to expand this PVC
+```
+
+### Chuyển dữ liệu sang claim lớn hơn
+
+Khi không mở rộng được, bạn tạo một claim lớn hơn rồi copy file sang. Manifest sau tạo claim mới, và một Pod mount cả hai claim. Claim mới không ghi class nên nhận default class, lúc này là `fast`:
+
+```yaml title="copy.yaml" {21,28-34}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -195,28 +262,41 @@ spec:
         claimName: data-v2
 ```
 
-- Claim mới không có `storageClassName` nên được gán default class. Hãy thêm field này nếu bạn cần class khác.
-- `cp -a` giữ nguyên owner và permission. Dấu chấm trong `/old/.` nghĩa là nội dung của thư mục, gồm cả file ẩn.
-- Với `restartPolicy: Never`, Pod kết thúc sau khi copy xong.
+`cp -a` giữ nguyên owner và permission. Dấu chấm trong `/old/.` nghĩa là toàn bộ nội dung của thư mục, gồm cả file ẩn. Với `restartPolicy: Never`, Pod kết thúc sau khi copy xong.
 
-Toàn bộ việc chuyển dữ liệu gồm bốn bước, và lab bên dưới thực hiện các bước này:
+Hãy dừng ứng dụng trước, để không file nào thay đổi trong lúc copy:
 
-1. Scale Deployment về 0 để không file nào thay đổi trong lúc copy. Lệnh `kubectl wait --for=delete pod -l app=web` chờ tới khi các Pod của nó biến mất.
-2. Tạo claim và Pod, rồi chờ tới khi Pod ở trạng thái `Completed`.
-3. Đổi `claimName` trong Pod template của Deployment rồi scale lên lại.
-4. Kiểm tra các file trước khi xóa claim cũ. Với reclaim policy `Delete`, volume cũ biến mất cùng claim của nó.
+```bash
+kubectl scale deployment web -n demo --replicas=0
+kubectl wait -n demo --for=delete pod -l app=web --timeout=60s
+kubectl apply -f copy.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Succeeded pod/copy --timeout=120s
+```
 
-## Snapshot
+Sau đó cho Deployment dùng claim mới và start lại nó. Bạn cũng có thể đổi `claimName` bằng `kubectl edit deployment web -n demo`:
 
-**VolumeSnapshot** là bản sao của một claim tại một thời điểm. Các object snapshot được tổ chức theo cùng pattern với storage:
+```bash
+kubectl patch deployment web -n demo -p '{"spec":{"template":{"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-v2"}}]}}}}'
+kubectl scale deployment web -n demo --replicas=1
+kubectl rollout status deployment web -n demo --timeout=120s
+kubectl exec -n demo deployment/web -- cat /usr/share/nginx/html/index.html
+```
 
-| Storage | Snapshot |
-| --- | --- |
-| StorageClass | VolumeSnapshotClass (`driver`, `deletionPolicy`, `parameters`) |
-| PersistentVolumeClaim | VolumeSnapshot (yêu cầu của người dùng) |
-| PersistentVolume | VolumeSnapshotContent (snapshot thật) |
+Lệnh cuối in ra `hello`, lần này đọc từ `data-v2`. Hãy kiểm tra dữ liệu như vậy **trước khi** xóa claim cũ. Với reclaim policy `Delete`, volume cũ mất cùng claim.
 
-Các kind này là CRD thuộc group `snapshot.storage.k8s.io`, không nằm trong core API. Cluster cần các CRD, snapshot controller và một CSI driver có sidecar `external-snapshotter` (tên container là `csi-snapshotter`). Những thành phần này do bản phân phối Kubernetes cài, không phải do phần lõi của Kubernetes.
+Dọn dẹp và trả default class về `standard`:
+
+```bash
+kubectl delete namespace demo
+kubectl delete storageclass fast
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=true --overwrite
+```
+
+<More title="Snapshot: bản sao của một claim">
+
+Curriculum CKA không nêu phần này. **VolumeSnapshot** là bản sao của một claim tại một thời điểm. Ba kind của snapshot tương ứng với ba kind của storage: VolumeSnapshotClass giống StorageClass, VolumeSnapshot giống claim, VolumeSnapshotContent giống PV.
+
+Chúng là các CRD, không có sẵn trong Kubernetes. Cluster cần các CRD đó, một snapshot controller, và một CSI driver hỗ trợ snapshot. kind không có những thứ này. Trên minikube, bạn có chúng bằng `minikube addons enable volumesnapshots` và `minikube addons enable csi-hostpath-driver`. Driver này cũng mở rộng được claim.
 
 ```yaml title="snapshot.yaml"
 apiVersion: snapshot.storage.k8s.io/v1
@@ -230,162 +310,190 @@ spec:
     persistentVolumeClaimName: data
 ```
 
-Để khôi phục, hãy tạo một claim mới lấy snapshot làm `dataSource`:
+Để khôi phục, bạn tạo một claim mới có field `dataSource` trỏ tới snapshot:
 
-```yaml title="restore.yaml"
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: data-restore
-  namespace: demo
+```yaml
 spec:
   storageClassName: csi-hostpath-sc
   dataSource:
     name: data-snap
     kind: VolumeSnapshot
     apiGroup: snapshot.storage.k8s.io
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Gi
 ```
 
-## VolumeAttributesClass
+</More>
 
-StorageClass cố định từ lúc tạo. **VolumeAttributesClass** (`storage.k8s.io/v1`, stable từ v1.34) mô tả các thiết lập có thể đổi về sau, như IOPS hoặc throughput. Claim nêu tên một class như vậy trong `volumeAttributesClassName`, và bạn đổi được tên này trên claim đã bound. CSI driver phải hiện thực lời gọi `ModifyVolume`. Đó là lý do `kubectl get pvc` có cột `VOLUMEATTRIBUTESCLASS`, thường hiện `<unset>`.
+<More title="Các thiết lập ít gặp">
+
+- `mountOptions` trong StorageClass chứa các tùy chọn mount cho PV mới. Kubernetes không kiểm tra trước, nên một tùy chọn sai làm mount thất bại.
+- `allowedTopologies` trong StorageClass giới hạn volume trong một số zone. Bạn hiếm khi cần nó khi đã dùng `WaitForFirstConsumer`.
+- **VolumeAttributesClass** chứa những thiết lập đổi được sau khi volume đã có, ví dụ tốc độ của disk. Claim nêu tên nó trong `volumeAttributesClassName`, và CSI driver phải hỗ trợ. Đó là lý do `kubectl get pvc` có cột `VOLUMEATTRIBUTESCLASS`.
+
+</More>
+
+<Callout type="exam">
+`kubectl create` không tạo được StorageClass. Hãy copy YAML từ trang "Storage Classes" trong tài liệu Kubernetes. Giá trị của annotation default phải là chuỗi `"true"`, có dấu nháy. Claim `Pending` với event `WaitForFirstConsumer` không bị lỗi, nó chờ một Pod.
+</Callout>
 
 ## Thực hành
 
-<Lab title="Tạo default StorageClass và mở rộng claim">
+<Lab title="Tạo StorageClass còn thiếu và chuyển dữ liệu">
 
-Manifest `storageclass-fast.yaml` ở đầu bài dùng được ngay trên cluster kind. Trên minikube, hãy bật addon `csi-hostpath-driver` như ở trên và ghi `provisioner: hostpath.csi.k8s.io`.
+Tạo trạng thái ban đầu:
 
-1. Tạo StorageClass `fast` dùng provisioner của cluster bạn, reclaim policy `Delete`, binding mode `WaitForFirstConsumer` và cho phép mở rộng volume.
-2. Đặt `fast` làm default StorageClass duy nhất.
-3. Trong namespace `demo`, tạo PVC `data` 1Gi (`ReadWriteOnce`) **không có** `storageClassName`. Kiểm tra rằng claim được gán class `fast` và vẫn ở `Pending`.
-4. Tạo Deployment `web` (`nginx:1.29`, một replica) mount claim tại `/usr/share/nginx/html`. Kiểm tra rằng claim chuyển sang `Bound`, rồi ghi một file `index.html` vào volume.
-5. Tăng claim lên 2Gi. Trên minikube, `CAPACITY` chuyển thành 2Gi. Trên kind, nó vẫn là 1Gi vì provisioner không mở rộng được volume. Hãy tìm event cho biết điều đó.
-6. Tạo claim `data-v2` 2Gi, copy mọi file của `data` sang đó, và để Deployment `web` dùng claim mới.
-
-<Solution>
-
-Tạo class và đổi default:
-
-```bash
-kubectl apply -f storageclass-fast.yaml
-kubectl get storageclass
-kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
-kubectl annotate storageclass fast storageclass.kubernetes.io/is-default-class=true --overwrite
-kubectl get storageclass
-```
-
-Hãy chạy lệnh `annotate` đầu tiên cho mọi class đang hiện `(default)`. Cuối cùng chỉ còn `fast` hiện `(default)`.
-
-Tạo claim không có class:
-
-```yaml title="pvc.yaml"
+```yaml title="reports.yaml"
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: data
+  name: reports
   namespace: demo
 spec:
   accessModes:
     - ReadWriteOnce
+  storageClassName: team-disk
   resources:
     requests:
       storage: 1Gi
-```
-
-```bash
-kubectl create namespace demo
-kubectl apply -f pvc.yaml
-kubectl get pvc data -n demo -o jsonpath='{.spec.storageClassName}{"\n"}'
-kubectl describe pvc data -n demo
-```
-
-Class là `fast`. Claim đang `Pending` với event `WaitForFirstConsumer`. Bây giờ hãy tạo Deployment:
-
-```yaml title="web.yaml"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web
+  name: reports
   namespace: demo
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: web
+      app: reports
   template:
     metadata:
       labels:
-        app: web
+        app: reports
     spec:
       containers:
         - name: web
           image: nginx:1.29
           volumeMounts:
-            - name: data
+            - name: files
               mountPath: /usr/share/nginx/html
       volumes:
-        - name: data
+        - name: files
           persistentVolumeClaim:
-            claimName: data
+            claimName: reports
 ```
 
 ```bash
-kubectl apply -f web.yaml
-kubectl rollout status deployment web -n demo --timeout=120s
-kubectl exec -n demo deployment/web -- sh -c 'echo hello > /usr/share/nginx/html/index.html'
-kubectl get pvc,pv -n demo
+kubectl create namespace demo
+kubectl apply -f reports.yaml
 ```
 
-Sau khi Pod được schedule, claim chuyển sang `Bound` với một PV mới tên `pvc-...`.
+1. Pod của `reports` đang `Pending`. Tìm nguyên nhân và làm cho Pod chạy mà không sửa claim hay Deployment. Class còn thiếu dùng provisioner của cluster, reclaim policy `Delete`, và chờ Pod đầu tiên rồi mới tạo volume.
+2. Làm cho class này thành default class duy nhất.
+3. Ghi file `/usr/share/nginx/html/index.html` có nội dung `report 1` trong container.
+4. Tạo claim `reports-v2` 2Gi mà không ghi class. Chuyển file sang claim này và cho Deployment dùng nó. File phải còn nguyên.
 
-Mở rộng claim và theo dõi capacity. Nhấn `Ctrl+C` để dừng theo dõi khi `CAPACITY` hiện `2Gi`, hoặc sau vài giây nếu bạn dùng kind:
+<Solution>
+
+Đọc event của claim:
 
 ```bash
-kubectl patch pvc data -n demo -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
-kubectl get pvc data -n demo -w
-kubectl describe pvc data -n demo
+kubectl describe pvc reports -n demo | tail -n 3
+kubectl get storageclass
 ```
 
-Trên kind, mức xin đã là 2Gi nhưng không có thành phần nào mở rộng volume. Event sau vẫn nằm trên claim:
+Event ghi `storageclass.storage.k8s.io "team-disk" not found`. Class này chưa tồn tại, nên hãy tạo nó với provisioner mà `kubectl get storageclass` hiện ra:
 
-```text
-Normal  ExternalExpanding  volume_expand  waiting for an external controller to expand this PVC
+```yaml title="team-disk.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: team-disk
+provisioner: rancher.io/local-path
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
 ```
 
-Trên minikube, các event của claim cho thấy từng bước resize. Bạn cũng có thể thấy warning `VolumeResizeFailed` với nội dung `the object has been modified`. Hai component sửa claim cùng lúc, và resizer đã thử lại. Khi `CAPACITY` hiện `2Gi` thì việc resize đã thành công.
-
-Bây giờ hãy chuyển các file sang một claim lớn hơn. `copy.yaml` là manifest trong phần copy dữ liệu ở trên:
+Claim đang chờ tự tiếp tục, bạn không phải tạo lại nó:
 
 ```bash
-kubectl scale deployment web -n demo --replicas=0
-kubectl wait -n demo --for=delete pod -l app=web --timeout=60s
-kubectl apply -f copy.yaml
-kubectl wait -n demo --for=jsonpath='{.status.phase}'=Succeeded pod/copy --timeout=120s
-```
-
-Đổi claim trong Deployment, start lại Deployment rồi đọc file:
-
-```bash
-kubectl patch deployment web -n demo -p '{"spec":{"template":{"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-v2"}}]}}}}'
-kubectl scale deployment web -n demo --replicas=1
-kubectl rollout status deployment web -n demo
-kubectl exec -n demo deployment/web -- cat /usr/share/nginx/html/index.html
+kubectl apply -f team-disk.yaml
+kubectl rollout status deployment reports -n demo --timeout=120s
 kubectl get pvc -n demo
 ```
 
-Lệnh `exec` cuối in ra `hello`, lần này từ claim `data-v2`.
+Đổi default class rồi ghi file:
 
-Dọn dẹp và đặt lại class cũ làm default:
+```bash
+kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+kubectl annotate storageclass team-disk storageclass.kubernetes.io/is-default-class=true --overwrite
+kubectl get storageclass
+kubectl exec -n demo deployment/reports -- sh -c 'echo "report 1" > /usr/share/nginx/html/index.html'
+```
+
+Dừng ứng dụng, tạo claim mới và copy file:
+
+```yaml title="move.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reports-v2
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: move
+  namespace: demo
+spec:
+  restartPolicy: Never
+  containers:
+    - name: move
+      image: busybox:1.36
+      command: ["sh", "-c", "cp -a /old/. /new/"]
+      volumeMounts:
+        - name: old
+          mountPath: /old
+        - name: new
+          mountPath: /new
+  volumes:
+    - name: old
+      persistentVolumeClaim:
+        claimName: reports
+    - name: new
+      persistentVolumeClaim:
+        claimName: reports-v2
+```
+
+```bash
+kubectl scale deployment reports -n demo --replicas=0
+kubectl wait -n demo --for=delete pod -l app=reports --timeout=60s
+kubectl apply -f move.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Succeeded pod/move --timeout=120s
+```
+
+Cho Deployment dùng claim mới. Tên volume trong Deployment này là `files`:
+
+```bash
+kubectl patch deployment reports -n demo -p '{"spec":{"template":{"spec":{"volumes":[{"name":"files","persistentVolumeClaim":{"claimName":"reports-v2"}}]}}}}'
+kubectl scale deployment reports -n demo --replicas=1
+kubectl rollout status deployment reports -n demo --timeout=120s
+kubectl exec -n demo deployment/reports -- cat /usr/share/nginx/html/index.html
+kubectl get pvc -n demo
+```
+
+Lệnh `exec` in ra `report 1`. Claim `reports-v2` có class `team-disk` và đang `Bound`.
+
+Dọn dẹp và trả default class về `standard`:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete storageclass fast
+kubectl delete storageclass team-disk
 kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=true --overwrite
 ```
 
@@ -393,14 +501,10 @@ kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-cla
 
 </Lab>
 
-<Callout type="exam">
-`kubectl create` không có generator cho StorageClass. Hãy copy YAML từ trang "Storage Classes" trong tài liệu. Hãy nhớ chính xác annotation `storageclass.kubernetes.io/is-default-class`, giá trị phải là chuỗi `"true"`. Claim ở `Pending` với event `WaitForFirstConsumer` không hề lỗi: nó sẽ bind khi có Pod dùng nó.
-</Callout>
-
 ## Tóm tắt
 
-- StorageClass nêu tên provisioner và các thiết lập của nó. Claim nêu tên class sẽ nhận một PV mới khi cần.
-- `WaitForFirstConsumer` tạo volume sau khi scheduler chọn node. Hãy dùng nó cho local storage và storage gắn với một zone, và đừng bao giờ kết hợp nó với `nodeName`.
-- Default class mang annotation `storageclass.kubernetes.io/is-default-class: "true"`. Chỉ nên giữ một default class.
-- Claim mở rộng được khi class có `allowVolumeExpansion: true` và driver hỗ trợ, nhưng không bao giờ thu nhỏ được. Nếu không mở rộng được, hãy copy các file sang một claim lớn hơn bằng một Pod mount cả hai claim.
-- Snapshot dùng CRD và snapshot controller do bản phân phối cung cấp. VolumeAttributesClass đổi thiết lập của volume sau khi tạo.
+- StorageClass nêu một provisioner và các thiết lập của nó. Claim nêu tên class thì cluster tự tạo PV.
+- `WaitForFirstConsumer` tạo volume sau khi scheduler chọn node. Claim ở `Pending` cho tới lúc đó, và đây là hành vi bình thường.
+- Default class có annotation `storageclass.kubernetes.io/is-default-class: "true"`. Hãy giữ đúng một default class.
+- PV do class tạo ra mặc định có reclaim policy `Delete`, nên xóa claim là mất dữ liệu.
+- Claim chỉ mở rộng được khi class cho phép và provisioner hỗ trợ. Nếu không, hãy copy dữ liệu sang một claim lớn hơn.
