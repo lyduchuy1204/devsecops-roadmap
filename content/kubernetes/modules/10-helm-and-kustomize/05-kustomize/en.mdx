@@ -1,24 +1,29 @@
 ---
 title: Kustomize
-description: "Customize plain Kubernetes manifests without templates: bases, overlays, patches, generators, and the kubectl -k commands."
+description: Keep one set of plain manifests, describe the differences of each environment in an overlay, and apply the result with kubectl apply -k.
 ---
 
-Kustomize changes plain YAML manifests without templates. You keep one set of manifests, the **base**, and you describe what is different in each environment in a file named `kustomization.yaml`. Kustomize is built into `kubectl`, so there is nothing to install.
+You run the same application in development and in production, with a few differences: another namespace, more replicas, another log level. Kustomize keeps your manifests once, as plain YAML without placeholders. The differences go into a small file for each environment. Kustomize is a part of `kubectl`, so you do not install anything. After this lesson you can write such a file, change or remove any field with it, and apply the result.
 
-## How Kustomize works
+## Base and overlay
 
 <Diagram name="base-and-overlays" />
 
-A directory with a `kustomization.yaml` file is a **kustomization**. The file lists resources and the changes to make to them. An **overlay** is a kustomization that uses another kustomization (the base) as a resource. The build reads the files and prints complete manifests. It never changes the source files, and the output is plain YAML with no trace of Kustomize.
+- The **base** is a folder with your normal manifests.
+- An **overlay** is a folder for one environment. It points to the base and lists the changes.
 
-You can run Kustomize in two ways:
+Both folders contain a file with the name `kustomization.yaml`. `kubectl` reads the overlay, takes the manifests of the base, applies the changes, and prints the result. The files of the base never change.
 
-- `kubectl kustomize <dir>` prints the result. `kubectl apply -k <dir>` builds and applies in one step.
-- The standalone `kustomize` binary (`kustomize build <dir>`) follows the newest release and adds helper commands such as `kustomize edit`. `kubectl version --client` shows the Kustomize version inside `kubectl`.
+## Write the base
 
-## Create a base
+Create the folders and stay in `~/app` for the whole lesson:
 
-A base holds manifests that work without any change. Save the three files below in the directory `~/app/base`, and run the commands of this lesson in the directory `~/app`.
+```bash
+mkdir -p ~/app/base ~/app/overlays/prod
+cd ~/app
+```
+
+Save these three files in `~/app/base`. The first two are normal manifests, and the third one lists them:
 
 ```yaml title="base/deployment.yaml"
 apiVersion: apps/v1
@@ -63,60 +68,61 @@ resources:
   - service.yaml
 ```
 
-Check it with `kubectl kustomize base`. The output is the two manifests.
-
-## Add overlays
-
-Each environment gets a directory that points to the base:
-
-```text
-app/
-├── base/
-│   ├── kustomization.yaml
-│   ├── deployment.yaml
-│   └── service.yaml
-└── overlays/
-    ├── dev/
-    │   ├── kustomization.yaml
-    │   └── secret.env
-    └── prod/
-        ├── kustomization.yaml
-        └── resources-patch.yaml
+```bash
+kubectl kustomize base
 ```
 
-The `prod` overlay uses the most common fields:
+The command prints both manifests without a change.
+
+## Write a first overlay
+
+Production needs the namespace `prod`, 3 replicas, and a newer image. For these frequent changes, Kustomize has ready fields:
 
 ```yaml title="overlays/prod/kustomization.yaml"
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: prod
-namePrefix: prod-
 resources:
   - ../../base
+namespace: prod
+replicas:
+  - name: web
+    count: 3
+images:
+  - name: nginx
+    newTag: "1.29"
 labels:
   - pairs:
       env: prod
     includeTemplates: true
-commonAnnotations:
-  owner: platform-team
-images:
-  - name: nginx
-    newTag: "1.29"
-replicas:
-  - name: web
-    count: 3
-patches:
-  - path: resources-patch.yaml
-  - target:
-      kind: Service
-      name: web
-    patch: |-
-      - op: add
-        path: /spec/type
-        value: NodePort
 ```
 
-```yaml title="overlays/prod/resources-patch.yaml"
+| Field | What it does |
+| --- | --- |
+| `resources` | The manifests to start with. The path to the base starts at the folder of the overlay. |
+| `namespace` | Sets the namespace of every object. It does not create the namespace. |
+| `replicas` | Sets the number of replicas of the workload with this name. |
+| `images` | Changes the tag of every image with this name. Write the name without a tag, and put the new tag into quotes. `newName` changes the name of the image. |
+| `labels` | Adds labels to all objects. With `includeTemplates: true`, the Pods get them too. |
+
+Look at the result first, then apply it with `-k` instead of `-f`:
+
+```bash
+kubectl kustomize overlays/prod
+kubectl create namespace prod
+kubectl apply -k overlays/prod
+kubectl -n prod rollout status deployment/web
+kubectl -n prod get deployment,pods --show-labels
+```
+
+The Deployment has 3 replicas, and the Pods have the label `env=prod`. The base still says 1 replica.
+
+More fields work in the same way: `namePrefix: prod-` and `nameSuffix: -prod` add text to all names, and `commonAnnotations` adds annotations to all objects.
+
+## Change any other field with a patch
+
+There is no ready field for everything. For all other changes you write a **patch**. The usual form is a piece of the manifest. It has the name of the object and only the lines that are new or different:
+
+```yaml title="overlays/prod/container-patch.yaml"
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -128,96 +134,59 @@ spec:
         - name: nginx
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
+              memory: 64Mi
             limits:
-              memory: 256Mi
+              memory: 128Mi
 ```
 
-`kubectl kustomize overlays/prod` now prints a Deployment `prod-web` in the namespace `prod` with 3 replicas, the image `nginx:1.29`, resource requests and limits, the label `env: prod`, and the annotation `owner: platform-team`. The Service is `prod-web` with the type `NodePort`. Its selector is still `app: web`.
+Kustomize finds the Deployment `web` and merges the lines into it. It finds the container by its name `nginx`, so the image and the port stay. This form is called a **strategic merge patch**.
 
-## What the fields do
-
-| Field | Effect |
-| --- | --- |
-| `resources` | Files, directories with a kustomization, or URLs to include. |
-| `namespace` | Sets the namespace of every namespaced object. It does not create the Namespace. |
-| `namePrefix`, `nameSuffix` | Adds text to every name and updates the references between objects. |
-| `labels` | Adds labels to every object. |
-| `commonAnnotations` | Adds annotations to every object and to the Pod template of every workload. A change starts a rollout. |
-| `images` | Changes the image name (`newName`), the tag (`newTag`), or the digest (`digest`) of images that match `name`. |
-| `replicas` | Sets the replica count of the workload with this name. |
-| `configMapGenerator`, `secretGenerator` | Creates ConfigMaps and Secrets from literals, files, or env files. |
-| `patches` | Changes any field of the selected objects. |
-
-Details that matter:
-
-- `labels` adds the pairs to `metadata.labels` only. `includeTemplates: true` also adds them to the Pod template. `includeSelectors: true` also adds them to selectors.
-- In `images`, `name` is the image name without the tag. Put the tag in quotes, or YAML reads `1.29` as a number.
-- `replicas` and patch targets use the name from the base (`web`), not the name with the prefix.
-- `replicas` works for Deployments, StatefulSets, ReplicaSets, and ReplicationControllers. Use a patch for other kinds.
-
-<Callout type="warning" title="Old field names">
-Older kustomizations use `commonLabels`, `patchesStrategicMerge`, `patchesJson6902`, `vars`, and `bases`. These fields are deprecated: use `labels`, `patches`, `replacements`, and `resources`. They still work in `kustomize.config.k8s.io/v1beta1` files, and `kustomize edit fix` converts them (`vars` only with the flag `--vars`). Take care with `commonLabels`: it always adds the labels to selectors, and the selector of a Deployment cannot change after creation.
-</Callout>
-
-## Generate ConfigMaps and Secrets
-
-A generator creates a ConfigMap or a Secret from data that you list in the kustomization. The `dev` overlay shows both:
-
-```yaml title="overlays/dev/kustomization.yaml"
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-namespace: dev
-namePrefix: dev-
-resources:
-  - ../../base
-configMapGenerator:
-  - name: web-config
-    literals:
-      - LOG_LEVEL=debug
-secretGenerator:
-  - name: web-secret
-    envs:
-      - secret.env
-```
-
-`literals` takes `KEY=value` pairs, `files` stores a whole file under one key, and `envs` reads `KEY=value` lines from a file and makes one key for each line. Here `secret.env` is a local file that you keep out of Git. Create it before you build the overlay, with a line such as `API_TOKEN=change-me`.
-
-Kustomize adds a hash of the content to the name: `dev-web-config-<hash>`. This has two effects:
-
-- Every reference to `web-config` in the same build (in `envFrom`, `env`, or a volume) is rewritten to the generated name.
-- When the data changes, the name changes. The Pod template of the Deployment changes with it, so a rolling update starts. A plain ConfigMap update does not do that.
-
-`kubectl apply -k` does not delete the ConfigMap with the old name. Remove old ones from time to time.
-
-To change the behavior, add `generatorOptions` to the kustomization. `disableNameSuffixHash: true` keeps the plain name, and `labels` and `annotations` are added to every generated object. See [ConfigMaps](/learn/kubernetes/configuration/configmaps) and [Secrets](/learn/kubernetes/configuration/secrets) for how Pods use these objects.
-
-## Patches
-
-The `patches` field takes a list. Each entry is a file (`path`) or inline text (`patch`), in one of two formats. The `prod` overlay has one of each.
-
-| | Strategic merge patch | JSON 6902 patch |
-| --- | --- | --- |
-| Looks like | A partial manifest with `apiVersion`, `kind`, `metadata.name`, and only the fields to change | A list of operations: `add`, `remove`, `replace` with a `path` |
-| Finds the object by | Its own kind and name, or by `target` | `target`, which is required |
-| Lists | Merges by key, for example a container by its `name` | Uses an index, for example `/spec/template/spec/containers/0/image` |
-| Use it to | Add or change fields in a readable way | Remove a field, or change one list item exactly |
-
-A `target` selects objects by `group`, `version`, `kind`, `name`, `namespace`, `labelSelector`, or `annotationSelector`. With a target that has only `kind: Deployment`, one patch changes every Deployment of the build.
-
-### Paths in a JSON 6902 patch
-
-`path` names the field, with a `/` between the levels:
-
-- A number is a position in a list and starts at 0: `/spec/template/spec/containers/0/image`.
-- `-` at the end appends to a list: `/spec/template/spec/containers/0/args/-`. The list must exist. If it does not, the build fails with `doc is missing path`. Then use the path `/spec/template/spec/containers/0/args` and give the whole list as the `value`.
-- Write a `/` inside a key as `~1`. The annotation `example.com/team` has the path `/metadata/annotations/example.com~1team`. The base does not need to have any annotation yet.
-
-This patch removes the ports of the first container and adds the annotation:
+Add the patch to the end of the overlay:
 
 ```yaml
 patches:
+  - path: container-patch.yaml
+```
+
+```bash
+kubectl kustomize overlays/prod | grep -A 12 'containers:'
+```
+
+```text
+      containers:
+      - image: nginx:1.29
+        name: nginx
+        ports:
+        - containerPort: 80
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            memory: 64Mi
+```
+
+### Remove a field, or change one entry of a list
+
+With the first form you add and change fields. To remove one, use the second form, a **JSON patch**. It is a list of operations, and it needs a `target` that says which object it changes. The second patch in this overlay removes the port and adds an annotation. It is written in this file itself, after `|-`, the YAML sign for text with several lines:
+
+```yaml title="overlays/prod/kustomization.yaml" {18-26}
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+namespace: prod
+replicas:
+  - name: web
+    count: 3
+images:
+  - name: nginx
+    newTag: "1.29"
+labels:
+  - pairs:
+      env: prod
+    includeTemplates: true
+patches:
+  - path: container-patch.yaml
   - target:
       kind: Deployment
       name: web
@@ -229,12 +198,94 @@ patches:
         value: shop
 ```
 
-### Leave out an object of the base
+`op` is `add`, `remove`, or `replace`. `path` is the way to the field, with `/` between the levels:
 
-An overlay can also remove an object that comes from the base. Write a strategic merge patch with `$patch: delete`:
+| In the path | Meaning |
+| --- | --- |
+| `/containers/0` | The first entry of a list. The count starts at 0. |
+| `/args/-` | A new entry at the end of the list `args`. The list must exist. |
+| `example.com~1team` | A key with a slash in its name, here `example.com/team`. Write `~1` for the slash. |
+
+Check the difference to the running objects, then apply the overlay:
+
+```bash
+kubectl diff -k overlays/prod
+kubectl apply -k overlays/prod
+kubectl -n prod rollout status deployment/web
+```
+
+`kubectl diff -k` compares the overlay with the cluster and changes nothing. The lines with `+` are new, and the lines with `-` go away.
+
+## Generate a ConfigMap
+
+The container needs the variable `LOG_LEVEL`. You could write a ConfigMap by hand, but Kustomize can generate it, and this has an advantage that you see in a moment. Add a generator to the end of the overlay:
 
 ```yaml
-patches:
+configMapGenerator:
+  - name: web-config
+    literals:
+      - LOG_LEVEL=warn
+```
+
+The container must read it. Add `envFrom` to the patch for the container:
+
+```yaml title="overlays/prod/container-patch.yaml" {11-13}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          envFrom:
+            - configMapRef:
+                name: web-config
+          resources:
+            requests:
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+```
+
+```bash
+kubectl kustomize overlays/prod | grep 'web-config'
+kubectl apply -k overlays/prod
+kubectl -n prod rollout status deployment/web
+kubectl -n prod exec deployment/web -- printenv LOG_LEVEL
+```
+
+```text
+  name: web-config-dfk4bdbtkk
+            name: web-config-dfk4bdbtkk
+```
+
+These are the lines of the first command. Both have the same long name. Kustomize adds a hash of the content to the name of the ConfigMap, and it writes this name into the Deployment too.
+
+Now change `LOG_LEVEL=warn` to `LOG_LEVEL=error` in the overlay, and apply it again:
+
+```bash
+kubectl apply -k overlays/prod
+kubectl -n prod rollout status deployment/web
+kubectl -n prod exec deployment/web -- printenv LOG_LEVEL
+kubectl -n prod get configmap
+```
+
+The Pods have the new value without a restart by hand. This is the advantage: new content gives a new name, the new name changes the Deployment, and the Deployment replaces its Pods. The old ConfigMap stays in the cluster until you delete it.
+
+Besides `literals`, a generator knows `files` (one key for each file) and `envs` (a file with lines like `KEY=value`). `secretGenerator` works in the same way for Secrets. If you need a fixed name without a hash, add this block:
+
+```yaml
+generatorOptions:
+  disableNameSuffixHash: true
+```
+
+## Remove an object
+
+Production does not need the Service anymore. The base must not change, because development still uses it. A patch with `$patch: delete` removes the whole object from the output. Add this item to the end of the `patches` list, directly before `configMapGenerator`:
+
+```yaml
   - patch: |-
       apiVersion: v1
       kind: Service
@@ -243,37 +294,24 @@ patches:
       $patch: delete
 ```
 
-Now the output of the build has no Service. But if the Service already runs in the cluster, it stays there, because `kubectl apply -k` only creates and updates objects. Delete it yourself, for example with `kubectl -n prod delete service prod-web`. This is also necessary when you remove a file from `resources`.
+Add only this item, and no second line `patches:`. When a file has two lines `patches:`, Kustomize drops all patches of the first list without an error.
 
-## Components, replacements, and Helm charts
+This removes the Service only from the output. If you apply the overlay now, the Service still runs, because `kubectl apply -k` creates and changes objects, but it never deletes one. Delete it yourself, here with `kubectl -n prod delete service web`. The same is true when you delete a file from `resources`. In the lab, you do both steps.
 
-- **Components.** A component is a kustomization with `apiVersion: kustomize.config.k8s.io/v1alpha1` and `kind: Component`. It holds one optional feature, for example the patches and generators for an external database. Overlays include it with the `components` field.
-- **Replacements.** `replacements` copies a value from a field of one object into fields of other objects, for example the name of a Service into a container argument. It replaces `vars`.
-- **Helm charts.** `helmCharts` renders a Helm chart and uses the result as resources. It needs the `helm` binary and the flag `--enable-helm` on `kubectl kustomize`. It supports only a part of Helm.
-
-## Apply, compare, delete
-
-`apply`, `diff`, `get`, `describe`, and `delete` take a kustomization directory with `-k` in place of `-f`:
+Remove everything from this lesson. `delete -k` deletes all objects of the overlay:
 
 ```bash
-kubectl create namespace prod
-kubectl kustomize overlays/prod
-kubectl diff -k overlays/prod
-kubectl apply -k overlays/prod
-kubectl get -k overlays/prod
 kubectl delete -k overlays/prod
 kubectl delete namespace prod
 ```
 
-`kubectl diff -k` compares the build with the live objects and changes nothing.
-
 <Callout type="exam">
-Render with `kubectl kustomize <dir>` and read the output before you run `kubectl apply -k <dir>`. Use `-k` with the directory: `kubectl apply -f kustomization.yaml` fails, because `Kustomization` is not a kind in the cluster API. Put a change for one environment in its overlay. Edit the base only when the task wants the change in every environment. If the task removes an object, also delete it in the cluster.
+Read the output of `kubectl kustomize <dir>` before you run `kubectl apply -k <dir>`. Use `-k` with the folder: `kubectl apply -f kustomization.yaml` fails, because the cluster has no kind `Kustomization`. Do not change the base when the task is about one environment. When a task removes an object, delete it in the cluster too.
 </Callout>
 
 ## Install a cluster component
 
-`resources` also accepts the URL of a manifest, so Kustomize can install a published component together with your changes. This kustomization installs Metrics Server and adds a flag that lab clusters need:
+An entry in `resources` can also be a URL. So you can take the published manifest of a component and add your own change. This kustomization is for Metrics Server, with the flag that a lab cluster needs. Create the directory `~/app/metrics-server` and save the file there:
 
 ```yaml title="metrics-server/kustomization.yaml"
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -291,68 +329,90 @@ patches:
 ```
 
 ```bash
-kubectl kustomize metrics-server
-kubectl apply -k metrics-server
-kubectl -n kube-system rollout status deployment/metrics-server
+kubectl kustomize metrics-server | grep -A 8 'args:'
 ```
 
-Pin the version in the URL, so every build gives the same result. If Metrics Server already runs from Helm or from another manifest, only render this kustomization and do not apply it. `--kubelet-insecure-tls` is for lab clusters only. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) explains why.
+The new flag is at the end of the list. Metrics Server already runs in your cluster from the lesson about Helm, so only look at the output. On a new cluster, `kubectl apply -k metrics-server` installs it. Write a fixed version into the URL, so that you get the same result every time.
 
 ## Kustomize or Helm
 
 | | Kustomize | Helm |
 | --- | --- | --- |
-| Method | Patches and transformers on plain YAML | Templates filled with values |
-| Tool | Built into `kubectl` | Separate `helm` CLI |
-| Package | Directories in Git: base, overlays, components | A versioned chart in a repository or OCI registry |
-| State in the cluster | None. It only produces manifests for `kubectl apply` | Release history in Secrets, with `helm rollback` |
-| Life cycle | Apply and delete | Install, upgrade, rollback, hooks, tests |
-| Good fit | Your own applications with a few differences between environments | Software that you publish for others, with many options |
+| How it works | Changes plain YAML | Fills in templates with values |
+| Tool | Part of `kubectl` | A program of its own |
+| History and rollback | No | Yes |
+| Good for | Your own application in a few environments | Software for many users with many settings |
 
-The two tools work together. A common pattern renders a vendor chart with `helm template` and changes the output with a Kustomize overlay. See [Helm concepts](/learn/kubernetes/helm-and-kustomize/helm-concepts).
+You can use both together. For example, render a chart with `helm template` into a file, and change this file with an overlay.
+
+<More title="Old field names, and fields for special cases">
+
+Old kustomizations use fields that are deprecated. They still work:
+
+| Old field | Use instead |
+| --- | --- |
+| `patchesStrategicMerge`, `patchesJson6902` | `patches` |
+| `commonLabels` | `labels`. The old field also changes the selector, as `labels` does only with `includeSelectors: true`. The selector of a Deployment cannot change after its creation. |
+| `bases` | `resources` |
+| `vars` | `replacements` |
+
+Three fields for special cases:
+
+- `components` adds an optional feature, a folder of `kind: Component`, to an overlay.
+- `replacements` copies a value from one object to another.
+- `helmCharts` renders a Helm chart. It needs `helm` and the flag `--enable-helm`.
+
+The separate program `kustomize` has some more commands. `kustomize edit fix` rewrites the old fields.
+
+</More>
 
 ## Practice
 
-<Lab title="Write an overlay for staging">
+<Lab title="Write an overlay for staging and change it later">
 
-Create the directory `~/app/base` and save the three files from the section "Create a base" in it. After that, do not change them.
+Use the base in `~/app/base` from this lesson. Do not change its files.
 
-**Part 1.** Create the overlay `~/app/overlays/staging` and apply it. At the end:
+**Part 1.** Create the overlay `~/app/overlays/staging` and apply it:
 
 - All objects are in the namespace `staging`.
-- The Deployment `web` has 3 replicas and runs the image `nginx:1.29`.
-- A generated ConfigMap `web-config` holds `LOG_LEVEL=debug`, and the container `nginx` gets all its keys as environment variables.
+- The Deployment `web` has 2 replicas and uses the image `nginx:1.29`.
+- All objects and all Pods have the label `env=staging`.
+- Kustomize generates the Secret `web-token` with the key `API_TOKEN` and the value `s3cret`. The container `nginx` gets this key as an environment variable.
 
-**Part 2.** Change the overlay that is already applied:
+**Part 2.** Change the overlay that you applied:
 
-- Staging does not need the Service `web` any more. It is not in the output of the overlay and not in the cluster.
-- The Deployment has the annotation `example.com/team` with the value `shop`.
+- Staging does not need the Service `web` anymore. It must disappear from the output and from the cluster.
+- The Deployment gets the annotation `example.com/team` with the value `shop`.
 
 <Solution>
 
-Create the overlay with a strategic merge patch that adds `envFrom`:
+Create the overlay. The patch adds `envFrom` with a `secretRef`:
 
 ```bash
 mkdir -p ~/app/overlays/staging
-cd ~/app/overlays/staging
+cd ~/app
 ```
 
 ```yaml title="overlays/staging/kustomization.yaml"
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: staging
 resources:
   - ../../base
+namespace: staging
+replicas:
+  - name: web
+    count: 2
 images:
   - name: nginx
     newTag: "1.29"
-replicas:
-  - name: web
-    count: 3
-configMapGenerator:
-  - name: web-config
+labels:
+  - pairs:
+      env: staging
+    includeTemplates: true
+secretGenerator:
+  - name: web-token
     literals:
-      - LOG_LEVEL=debug
+      - API_TOKEN=s3cret
 patches:
   - path: env-patch.yaml
 ```
@@ -368,33 +428,24 @@ spec:
       containers:
         - name: nginx
           envFrom:
-            - configMapRef:
-                name: web-config
+            - secretRef:
+                name: web-token
 ```
 
-Render it first. In the output, the ConfigMap has a hash in its name and `configMapRef.name` has the same name:
+Look at the output, then apply it. The name of the Secret has a hash, and `secretRef` has the same name:
 
 ```bash
-kubectl kustomize .
-```
-
-Create the namespace, apply, and check:
-
-```bash
+kubectl kustomize overlays/staging
 kubectl create namespace staging
-kubectl apply -k .
+kubectl apply -k overlays/staging
 kubectl -n staging rollout status deployment/web
-kubectl -n staging get deployment,configmap
-kubectl -n staging exec deploy/web -- printenv LOG_LEVEL
+kubectl -n staging get deployment,service,secret,pods --show-labels
+kubectl -n staging exec deployment/web -- printenv API_TOKEN
 ```
 
-```text
-debug
-```
+For part 2, add two patches to the list:
 
-For part 2, extend the list `patches`. The first new patch leaves out the Service, and the second one adds the annotation:
-
-```yaml title="overlays/staging/kustomization.yaml (end)"
+```yaml
 patches:
   - path: env-patch.yaml
   - patch: |-
@@ -413,13 +464,12 @@ patches:
 ```
 
 ```bash
-kubectl kustomize .
-kubectl apply -k .
-kubectl -n staging get deployment,service
+kubectl apply -k overlays/staging
 kubectl -n staging get deployment web -o jsonpath='{.metadata.annotations.example\.com/team}{"\n"}'
+kubectl -n staging get service
 ```
 
-The annotation is there, but the Service still runs. Delete it:
+The annotation is there, but the Service still runs. Delete it yourself:
 
 ```bash
 kubectl -n staging delete service web
@@ -428,7 +478,7 @@ kubectl -n staging delete service web
 Clean up:
 
 ```bash
-kubectl delete -k .
+kubectl delete -k overlays/staging
 kubectl delete namespace staging
 ```
 
@@ -438,9 +488,8 @@ kubectl delete namespace staging
 
 ## Summary
 
-- A kustomization is a directory with a `kustomization.yaml`. An overlay points to a base and adds changes. The source files stay unchanged.
-- `kubectl kustomize <dir>` renders, `kubectl apply -k <dir>` renders and applies, and `diff`, `get`, and `delete` take `-k` too.
-- `namespace`, `namePrefix`, `labels`, `images`, and `replicas` cover the common changes. `patches` covers the rest, as a strategic merge patch or a JSON 6902 patch.
-- `kubectl apply -k` never deletes an object. After you remove an object from a kustomization, delete it in the cluster yourself.
-- Generators add a content hash to the name of a ConfigMap or Secret, so a data change starts a rollout.
-- Use `labels` and `patches`, not the deprecated `commonLabels`, `patchesStrategicMerge`, and `patchesJson6902`.
+- A base holds plain manifests. An overlay points to the base and lists the changes for one environment.
+- `kubectl kustomize <dir>` prints the result, `kubectl apply -k <dir>` applies it, and `kubectl diff -k <dir>` compares it with the cluster.
+- `namespace`, `replicas`, `images`, and `labels` are ready fields for frequent changes. For everything else, use `patches`: a piece of the manifest, or a JSON patch with `op` and `path`.
+- A generated ConfigMap or Secret has a hash in its name. New content gives a new name and starts a rollout.
+- `kubectl apply -k` never deletes an object. When you remove an object from an overlay, delete it in the cluster yourself.
