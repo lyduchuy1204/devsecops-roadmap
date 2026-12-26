@@ -1,188 +1,239 @@
 ---
 title: Pod Security Standards
-description: Chặn các Pod nguy hiểm trong một namespace bằng ba level privileged, baseline và restricted, và sửa một Pod bị từ chối.
+description: Dùng một label để namespace từ chối các Pod nguy hiểm, đọc thông báo từ chối, và sửa Pod hoặc Deployment để nó chạy được.
 ---
 
-Plugin `PodSecurity` là cơ chế có sẵn để chặn các Pod nguy hiểm. Nó được bật mặc định và thay thế PodSecurityPolicy, vốn đã bị gỡ bỏ ở v1.25. Plugin kiểm tra mỗi Pod theo một trong ba **Pod Security Standards**:
+Ở bài [Security Context](/learn/kubernetes/security/security-contexts), bạn đã tự siết chặt một Pod. Nhưng chưa có gì buộc đồng nghiệp của bạn làm như vậy. API server có sẵn admission plugin `PodSecurity` cho việc này. Chỉ cần một label trên namespace, plugin sẽ từ chối mọi Pod chưa đủ an toàn.
 
-| Level | Cho phép những gì |
-| --- | --- |
-| `privileged` | Mọi thứ. Dành cho system workload như CNI plugin và storage driver. |
-| `baseline` | Pod với cấu hình mặc định. Chặn các kiểu leo thang đặc quyền đã biết: container privileged, host namespace (`hostNetwork`, `hostPID`, `hostIPC`), volume `hostPath`, host port, capability bổ sung. |
-| `restricted` | Chỉ những Pod đã được siết chặt bảo mật. Bổ sung cho `baseline`: chạy non-root, `allowPrivilegeEscalation: false`, drop capability `ALL`, có seccomp profile và chỉ dùng một số loại volume. |
+Sau bài này, bạn bảo vệ được một namespace, và sửa được Pod hay Deployment bị namespace đó từ chối.
 
-Bạn chọn level cho từng namespace bằng label. Có ba mode, mỗi mode có thể dùng một level khác nhau:
+## Một Pod bị từ chối
 
-| Mode | Label | Hệ quả khi vi phạm |
-| --- | --- | --- |
-| `enforce` | `pod-security.kubernetes.io/enforce` | Pod bị từ chối. |
-| `audit` | `pod-security.kubernetes.io/audit` | Pod vẫn được tạo. Một annotation được thêm vào event trong audit log. |
-| `warn` | `pod-security.kubernetes.io/warn` | Pod vẫn được tạo. Client nhận một cảnh báo. |
-
-<Diagram name="pod-security-check" />
-
-Namespace không có các label này thì không bị hạn chế, trừ khi quản trị viên cluster đã đổi giá trị mặc định của plugin.
-
-### Gắn label cho namespace
-
-```yaml title="namespace-demo.yaml"
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: demo
-  labels:
-    pod-security.kubernetes.io/enforce: baseline
-    pod-security.kubernetes.io/enforce-version: v1.38
-    pod-security.kubernetes.io/warn: restricted
-    pod-security.kubernetes.io/audit: restricted
-```
-
-Label `-version` là tùy chọn, dùng để cố định bộ quy tắc theo một minor version của Kubernetes. Nếu không đặt, giá trị là `latest`.
-
-Với namespace đã có, hãy dùng `kubectl label`. Hãy chạy server-side dry run trước. Lệnh này không thay đổi gì, nhưng cho biết Pod nào đang chạy vi phạm level mới. Pod `old` trong ví dụ này không có thiết lập bảo mật nào:
+Hãy tạo namespace `demo`, gắn label rồi tạo một Pod bình thường:
 
 ```bash
-kubectl -n demo run old --image=nginx:1.27
-kubectl label --dry-run=server --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
-kubectl label --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
-```
-
-```text
-Warning: existing pods in namespace "demo" violate the new PodSecurity enforce level "restricted:latest"
-Warning: old: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
-namespace/demo labeled (server dry run)
-```
-
-Lệnh `label` thứ hai in ra các cảnh báo giống như vậy và gắn label thật. Nó không xóa các Pod đang chạy trong namespace. Level mới áp dụng cho những Pod được tạo hoặc sửa sau thời điểm thay đổi.
-
-### Một Pod bị từ chối
-
-Khi namespace có `enforce=restricted`, một Pod thông thường không qua được:
-
-```bash
-kubectl -n demo run web --image=nginx:1.27
+kubectl create namespace demo
+kubectl label namespace demo pod-security.kubernetes.io/enforce=restricted
+kubectl run web --image=busybox:1.36 -n demo -- sleep 3600
 ```
 
 ```text
 Error from server (Forbidden): pods "web" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
 ```
 
-Thông báo liệt kê đầy đủ các field cần sửa. Tất cả đều là thiết lập của `securityContext`, được giải thích trong bài [Security Context](/learn/kubernetes/security/security-contexts).
+Thông báo dài nhưng dễ đọc. Mỗi phần nêu một điểm vi phạm, rồi ghi trong ngoặc field cần đặt:
 
-<Callout type="note">
-`enforce` chỉ kiểm tra Pod object. Một Deployment có Pod template sai vẫn được tạo mà không báo lỗi, nhưng ReplicaSet của nó không tạo được Pod. Thông báo `Forbidden` nằm trong kết quả của `kubectl describe replicaset <name>` và trong event của namespace. Mode `warn` và `audit` kiểm tra cả workload object, nên `warn` cho thấy vấn đề ngay lúc bạn tạo Deployment.
-</Callout>
+| Điểm vi phạm | Field cần đặt | Đặt ở đâu |
+| --- | --- | --- |
+| `allowPrivilegeEscalation != false` | `allowPrivilegeEscalation: false` | Container |
+| `unrestricted capabilities` | `capabilities.drop: ["ALL"]` | Container |
+| `runAsNonRoot != true` | `runAsNonRoot: true` | Pod hoặc container |
+| `seccompProfile` | `seccompProfile.type: RuntimeDefault` | Pod hoặc container |
 
-Hãy xóa các object ví dụ. Nếu giữ lại, policy và level `restricted` sẽ từ chối cả object của các bài sau:
+Đó chính là các field của bài trước.
 
-```bash
-kubectl delete -f replica-limit.yaml
-kubectl delete namespace demo
-```
+## Sửa Pod cho đạt yêu cầu
 
-## Thực hành
-
-<Lab title="Áp dụng Pod Security Standards và bật một admission plugin">
-
-Bạn cần một cluster dựng bằng kubeadm và quyền truy cập shell vào control plane node cho phần 3.
-
-1. Tạo namespace `team-a`. Namespace này phải enforce level `baseline` và warn ở level `restricted`.
-2. Tạo Pod bên dưới trong `team-a` và đọc cảnh báo. Sau đó sửa manifest để Pod ở trạng thái `Running` và `kubectl apply` không in ra cảnh báo nào. Hãy đặt mọi field mà cảnh báo nêu tên vào một khối `securityContext` của container, ngang cấp với `image`. Image `busybox` chạy bằng root, nên hãy thêm cả `runAsUser: 1000`. Bài tiếp theo, [Security Context](/learn/kubernetes/security/security-contexts), giải thích các field này.
-
-```yaml title="api.yaml"
+```yaml title="web.yaml" {7-11,16-19}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: api
-  namespace: team-a
+  name: web
+  namespace: demo
 spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
   containers:
-  - name: api
-    image: busybox:1.36
-    command: ["sleep", "3600"]
-```
-
-3. Bật admission plugin `AlwaysPullImages` trên API server. Chứng minh plugin hoạt động: một Pod mới được tạo với `imagePullPolicy: IfNotPresent` phải có giá trị cuối cùng là `Always`.
-
-<Solution>
-
-**Phần 1.** Tạo namespace và thêm label:
-
-```bash
-kubectl create namespace team-a
-kubectl label namespace team-a pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted
-```
-
-**Phần 2.** Tạo Pod. Pod đạt `baseline`, nhưng lệnh in ra một cảnh báo bắt đầu bằng `Warning: would violate PodSecurity "restricted:latest"`:
-
-```bash
-kubectl apply -f api.yaml
-```
-
-Hãy thêm các field mà cảnh báo nêu tên, cùng với `runAsUser`:
-
-```yaml title="api.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: api
-  namespace: team-a
-spec:
-  containers:
-  - name: api
+  - name: web
     image: busybox:1.36
     command: ["sleep", "3600"]
     securityContext:
-      runAsNonRoot: true
-      runAsUser: 1000
       allowPrivilegeEscalation: false
       capabilities:
         drop: ["ALL"]
-      seccompProfile:
-        type: RuntimeDefault
 ```
-
-Phần lớn field `securityContext` của một Pod đang chạy không sửa được, nên hãy xóa Pod rồi tạo lại:
 
 ```bash
-kubectl delete pod api -n team-a
-kubectl apply -f api.yaml
-kubectl wait -n team-a --for=condition=Ready pod/api --timeout=60s
-kubectl get pod api -n team-a
+kubectl apply -f web.yaml
+kubectl wait -n demo --for=condition=Ready pod/web --timeout=60s
+kubectl get pod web -n demo
 ```
 
-Lần `apply` thứ hai chỉ in ra `pod/api created`. Nếu thiếu `runAsUser: 1000`, cảnh báo cũng hết, nhưng Pod hiện `CreateContainerConfigError`: `runAsNonRoot: true` không cho user root của image start.
+Lần này API server nhận Pod, và Pod ở trạng thái `Running`.
 
-**Phần 3.** Trên control plane node, lưu một bản copy của manifest ra ngoài thư mục manifests rồi sửa file:
+Thông báo không nhắc tới `runAsUser`, nhưng Pod này vẫn cần nó. Image `busybox` chạy bằng root. Nếu thiếu `runAsUser: 1000`, API server vẫn nhận Pod, nhưng kubelet không start container và Pod hiện `CreateContainerConfigError`.
+
+## Ba level
+
+`restricted` là level nghiêm ngặt nhất trong ba **Pod Security Standards**:
+
+| Level | Chặn những gì |
+| --- | --- |
+| `privileged` | Không chặn gì. Dành cho các component hệ thống như CNI plugin. |
+| `baseline` | Các Pod có thể chiếm node: container `privileged`, volume `hostPath`, `hostNetwork`, `hostPID`, `hostIPC`, host port và capability bổ sung. |
+| `restricted` | Mọi thứ `baseline` chặn, và cả những Pod thiếu bốn field ở trên. |
+
+Một Pod bình thường không có thiết lập bảo mật nào thì đạt `baseline` nhưng không đạt `restricted`. Namespace không có label thì không bị giới hạn gì, trừ khi quản trị viên cluster đã đổi giá trị mặc định của plugin.
+
+## Ba mode
+
+Phần cuối của label là mode, tức cách plugin xử lý một Pod vi phạm:
+
+| Label | Khi Pod vi phạm level |
+| --- | --- |
+| `pod-security.kubernetes.io/enforce` | Pod bị từ chối. |
+| `pod-security.kubernetes.io/warn` | Pod vẫn được tạo, `kubectl` in ra một cảnh báo. |
+| `pod-security.kubernetes.io/audit` | Pod vẫn được tạo, vi phạm được ghi vào audit log của API server. Mặc định kubeadm không bật audit log. |
+
+<Diagram name="pod-security-check" />
+
+Mỗi mode có thể dùng một level khác nhau. Một cách phổ biến là chặn những Pod nguy hiểm nhất và cảnh báo về phần còn lại: `enforce=baseline` cùng với `warn=restricted`.
+
+Quy tắc của các level có thể đổi theo phiên bản Kubernetes. Nếu muốn giữ nguyên quy tắc của một phiên bản, bạn thêm label `pod-security.kubernetes.io/enforce-version`, ví dụ với giá trị `v1.37`.
+
+## Deployment được tạo, nhưng không có Pod
+
+Đây là lỗi hay gặp nhất trong namespace có `enforce`. Hãy tạo một Deployment trong `demo`:
 
 ```bash
-sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
-sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl create deployment api --image=busybox:1.36 -n demo -- sleep 3600
+kubectl get deployment api -n demo
 ```
-
-Thêm plugin vào flag đã có:
 
 ```text
-    - --enable-admission-plugins=NodeRestriction,AlwaysPullImages
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "busybox" must set securityContext.allowPrivilegeEscalation=false), ...
+deployment.apps/api created
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+api    0/1     0            0           3s
 ```
 
-Chờ tới khi API server mới phản hồi rồi kiểm tra. Vòng lặp kết thúc khi Pod đang chạy đã có flag mới. Nếu sau hai phút vòng lặp vẫn chưa kết thúc, hãy nhấn `Ctrl+C` và đọc log của container bằng `crictl`:
+Deployment được tạo, nhưng nó không có Pod nào. Lý do là `enforce` chỉ từ chối **Pod**, không từ chối Deployment. Về sau, khi ReplicaSet tạo Pod, API server mới từ chối. Dòng `Warning` là dấu hiệu duy nhất lúc bạn tạo Deployment.
+
+Nếu bạn không thấy cảnh báo đó, hãy đọc event của ReplicaSet:
 
 ```bash
-until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev/null | grep -q AlwaysPullImages; do sleep 3; done
-kubectl run pull-test --image=busybox:1.36 --image-pull-policy=IfNotPresent -- sleep 3600
-kubectl get pod pull-test -o jsonpath='{.spec.containers[0].imagePullPolicy}'
+kubectl describe replicaset -n demo -l app=api --show-events=true | grep FailedCreate | tail -n 1
 ```
 
-Lệnh cuối in ra `Always`. Mutating plugin đã sửa Pod trước khi Pod được lưu.
+```text
+  Warning  FailedCreate  2s    replicaset-controller  Error creating: pods "api-5566b8db7-ts7zl" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false ...
+```
 
-Dọn dẹp. Lệnh `cp` khôi phục các flag ban đầu, và API server restart thêm một lần nữa. Vòng lặp ở cuối chờ tới khi API server phản hồi trở lại. Scheduler cần thêm một chút thời gian để kết nối lại, nên Pod mới tiếp theo có thể ở trạng thái `Pending` khoảng 20 giây:
+Cách sửa là thêm các field vào Pod template của Deployment, dưới `spec.template.spec`. Bạn sẽ làm việc này trong bài lab.
+
+Hãy xóa namespace ví dụ:
 
 ```bash
-kubectl delete pod pull-test
+kubectl delete namespace demo
+```
+
+## Bảo vệ một namespace đang có Pod
+
+Trước khi gắn label cho một namespace đang được dùng, bạn cần biết Pod nào sẽ gặp vấn đề. Namespace `shop` dưới đây có hai Pod đang chạy, và Pod `agent` là một container `privileged`:
+
+```bash
+kubectl create namespace shop
+kubectl run agent --image=busybox:1.36 --privileged -n shop -- sleep 3600
+kubectl run cart --image=busybox:1.36 -n shop -- sleep 3600
+kubectl label --dry-run=server --overwrite namespace shop pod-security.kubernetes.io/enforce=baseline
+kubectl label --dry-run=server --overwrite namespace shop pod-security.kubernetes.io/enforce=restricted
+```
+
+`--dry-run=server` gửi request tới API server nhưng không lưu gì. API server vẫn so sánh các Pod đang chạy với level mới:
+
+```text
+Warning: existing pods in namespace "shop" violate the new PodSecurity enforce level "baseline:latest"
+Warning: agent: privileged
+namespace/shop labeled (server dry run)
+Warning: existing pods in namespace "shop" violate the new PodSecurity enforce level "restricted:latest"
+Warning: agent: privileged, allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+Warning: cart: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/shop labeled (server dry run)
+```
+
+Chỉ `agent` vi phạm `baseline`, còn cả hai Pod vi phạm `restricted`.
+
+Khi bạn gắn label thật, Kubernetes không xóa các Pod đang chạy. Level mới chỉ áp dụng cho Pod được tạo sau đó. Vì vậy, vấn đề có thể xuất hiện muộn, ví dụ ở lần rollout tiếp theo.
+
+```bash
+kubectl delete namespace shop
+```
+
+<Callout type="exam">
+Khi một Deployment có `0/1` Pod mà `kubectl get pods` không hiện Pod nào, hãy xem event của ReplicaSet. Nếu event ghi `violates PodSecurity`, hãy sửa Pod template theo các field trong thông báo. Đừng bỏ label của namespace, trừ khi đề bài yêu cầu.
+</Callout>
+
+## Thực hành
+
+<Lab title="Đưa một Deployment có sẵn vào namespace restricted">
+
+Tạo trạng thái ban đầu:
+
+```bash
+kubectl create namespace team-a
+kubectl create deployment api --image=busybox:1.36 -n team-a -- sleep 3600
+kubectl rollout status deployment api -n team-a
+```
+
+1. Không thay đổi gì trong cluster, hãy tìm những điểm mà Pod của `api` vi phạm level `restricted`.
+2. Làm cho `team-a` từ chối mọi Pod không đạt `restricted`.
+3. Sửa Deployment `api` để các Pod mới của nó chạy được trong namespace này. Không xóa Deployment và không đổi image.
+4. Chứng minh rằng Pod mới đang `Running`, và process trong đó không chạy bằng root.
+
+<Solution>
+
+Chạy thử label với server-side dry run:
+
+```bash
+kubectl label --dry-run=server --overwrite namespace team-a pod-security.kubernetes.io/enforce=restricted
+```
+
+Cảnh báo nêu cả bốn điểm: `allowPrivilegeEscalation`, `capabilities`, `runAsNonRoot` và `seccompProfile`. Bây giờ hãy gắn label thật:
+
+```bash
+kubectl label namespace team-a pod-security.kubernetes.io/enforce=restricted
+```
+
+Pod cũ vẫn chạy, nhưng Deployment không tạo được Pod mới. Hãy thêm bốn field đó vào Pod template, cùng với `runAsUser`, vì `busybox` chạy bằng root. Container do `kubectl create deployment` tạo ra có tên giống image, tức `busybox`:
+
+```yaml title="api-security.yaml"
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: busybox
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+```
+
+```bash
+kubectl patch deployment api -n team-a --patch-file api-security.yaml
+kubectl rollout status deployment api -n team-a --timeout=120s
+kubectl get pods -n team-a
+```
+
+Lệnh `patch` không in ra cảnh báo nào, và rollout hoàn tất. Pod cũ cần khoảng 30 giây để dừng. Khi chỉ còn Pod mới, hãy kiểm tra user của nó:
+
+```bash
+kubectl exec deployment/api -n team-a -- id
+```
+
+Output bắt đầu bằng `uid=1000`.
+
+Dọn dẹp:
+
+```bash
 kubectl delete namespace team-a
-sudo cp /root/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
-until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev/null | grep -q 'admission-plugins=NodeRestriction$'; do sleep 3; done
 ```
 
 </Solution>
@@ -191,5 +242,8 @@ until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev
 
 ## Tóm tắt
 
-- Pod Security Admission áp dụng standard `privileged`, `baseline` hoặc `restricted` cho namespace qua các label `pod-security.kubernetes.io/` ở ba mode `enforce`, `audit` và `warn`.
-- `enforce` từ chối Pod chứ không từ chối Deployment. Hãy xem event của ReplicaSet khi một Deployment không có Pod nào.
+- Label `pod-security.kubernetes.io/enforce=<level>` trên namespace làm API server từ chối các Pod vi phạm level đó.
+- `privileged` không chặn gì, `baseline` chặn các Pod có thể chiếm node, `restricted` còn yêu cầu bốn field của `securityContext`.
+- Thông báo từ chối nêu từng field cần đặt. Nếu image chạy bằng root, hãy đặt thêm `runAsUser`.
+- `enforce` từ chối Pod chứ không từ chối Deployment. Lỗi nằm trong event của ReplicaSet.
+- `kubectl label --dry-run=server` cho biết Pod nào đang chạy vi phạm một level, mà không thay đổi gì.
