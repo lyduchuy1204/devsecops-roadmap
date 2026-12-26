@@ -1,290 +1,328 @@
 ---
 title: "Helm nâng cao: dependency, hook và OCI registry"
-description: Thêm subchart, chạy hook và test, publish chart lên OCI registry và tránh các lỗi upgrade thường gặp trong Helm 4.
+description: Dùng chart khác bên trong chart của bạn, chạy một Job trước mỗi lần upgrade, và publish chart lên registry cho team khác.
 ---
 
-Một chart lúc đầu chỉ có một Deployment rồi sẽ lớn dần. Nó cần thêm chart của database, một bước migration trước mỗi lần upgrade và một nơi để các team khác tải chart về. Bài này trình bày những tính năng đó. Nội dung dựa trên các bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts), [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage) và [Tạo Helm chart](/learn/kubernetes/helm-and-kustomize/helm-create-charts). Mọi lệnh trong bài dùng cho Helm 4.
+Trong bài [Tạo Helm chart](/learn/kubernetes/helm-and-kustomize/helm-create-charts), bạn đã viết chart cho một ứng dụng. Bài này thêm ba thứ mà chart thật hay cần. Chart mang theo một ứng dụng thứ hai, chạy một Job trước mỗi lần upgrade, và các team khác cài được nó từ registry.
 
-Curriculum CKA không nêu các tính năng này. Nếu bạn chỉ thi CKA, bạn có thể đọc bài này sau.
+Curriculum CKA và CKAD không nêu các chủ đề này. Nếu bạn học để thi, bạn có thể đọc bài này sau. Bạn cần cluster luyện tập, Helm 4 và Docker.
 
-## Dependency và subchart
+## Dùng chart khác làm dependency
 
-Một chart có thể phụ thuộc vào những chart khác, và Helm gọi những chart đó là **subchart**. Bạn khai báo subchart trong `Chart.yaml`, còn Helm lưu chúng trong thư mục `charts/` của chart cha.
+Ứng dụng `shop` của bạn cần một ứng dụng thứ hai chạy cùng, và đã có người publish chart cho ứng dụng đó. Bạn không copy chart đó. Bạn khai báo nó là **dependency**, và Helm cài cả hai cùng lúc. Chart nằm bên trong gọi là **subchart**. Trong ví dụ này, `podinfo` là subchart.
 
-Hãy tạo hai chart để thực hành:
+Tạo một chart để thực hành. `helm create` viết sẵn một ví dụ đầy đủ:
 
 ```bash
-mkdir helm-lab && cd helm-lab
-helm create web
-helm create api
+helm create shop
 ```
 
-Thêm khối `dependencies` vào chart cha:
+Thêm dependency vào cuối `shop/Chart.yaml`:
 
-```yaml title="web/Chart.yaml" {7-11}
-apiVersion: v2
-name: web
-description: A Helm chart for Kubernetes
-type: application
-version: 0.1.0
-appVersion: "1.16.0"
+```yaml
 dependencies:
-  - name: api
-    version: "0.1.0"
-    repository: "file://../api"
-    condition: api.enabled
+  - name: podinfo
+    version: 7.1.0
+    repository: https://stefanprodan.github.io/podinfo
+    condition: podinfo.enabled
 ```
 
-| Field | Ý nghĩa |
-| --- | --- |
-| `name`, `version` | Tên chart và version (hoặc dải version) bạn cần. Cả hai đều bắt buộc. |
-| `repository` | URL `https://` của một chart repository, `@name` cho repository đã thêm bằng `helm repo add`, đường dẫn `oci://` tới registry không kèm tên chart, hoặc đường dẫn `file://` trên máy. |
-| `condition` | Một đường dẫn trong values. Giá trị boolean ở đó bật hoặc tắt subchart. |
-| `tags` | Tên nhóm. `--set tags.backend=false` tắt mọi subchart có tag `backend`. |
-| `alias` | Tên khác cho subchart, nhờ vậy bạn dùng được cùng một chart hai lần. |
+Ba field đầu cho biết bạn cần chart nào và nó nằm ở đâu. `repository` cũng có thể là địa chỉ `oci://`. `condition` ghi tên một value dùng để bật hoặc tắt subchart.
 
-Condition luôn thắng tag. Key `tags` phải nằm ở cấp cao nhất trong values của chart cha.
+Thiết lập của subchart nằm trong values của chart bạn, dưới tên của subchart. Hãy thêm chúng vào cuối `shop/values.yaml`:
 
-Tải các dependency về:
-
-```bash
-helm dependency update web
-helm dependency list web
-```
-
-`helm dependency update` đặt `api-0.1.0.tgz` vào `web/charts/` và ghi file `Chart.lock` chứa version chính xác. `helm dependency build` dựng lại `charts/` từ `Chart.lock` mà không chọn lại version.
-
-### Truyền values cho subchart
-
-Chart cha đặt values cho subchart dưới một key trùng với tên subchart (hoặc alias của nó). Thêm đoạn sau vào cuối file values của chart cha:
-
-```yaml title="web/values.yaml"
-api:
+```yaml
+podinfo:
   enabled: true
   replicaCount: 2
-
-global:
-  env: demo
 ```
 
-- Mọi thứ dưới `api` được chuyển cho subchart. Trong subchart, template đọc giá trị này bằng `.Values.replicaCount`.
-- Subchart không đọc được values của chart cha.
-- `global` là ngoại lệ: mọi chart trong cây đều đọc được nó bằng `.Values.global.env`.
-- Trên command line, bạn dùng cùng đường dẫn đó: `--set api.replicaCount=3`.
+Bây giờ hãy tải dependency về và xem kết quả:
 
-Mọi object của chart cha và các subchart nằm chung trong một release. Helm sắp xếp chúng theo kind, ví dụ ConfigMap trước Deployment. Helm không cài chart này xong rồi mới cài chart kia. Đừng dựa vào thứ tự giữa các object cùng kind.
+```bash
+helm dependency update shop
+ls shop/charts
+helm template demo shop | grep -A 2 '^kind: Deployment'
+```
 
-### Library chart
+```text
+kind: Deployment
+metadata:
+  name: demo-podinfo
+--
+kind: Deployment
+metadata:
+  name: demo-shop
+```
 
-Chart có `type: library` trong `Chart.yaml` chỉ chứa các named template (khối `define`) để những chart khác dùng chung. Bạn thêm nó làm dependency rồi gọi template của nó bằng `include`. Nó không tạo object nào, và `helm install` từ chối nó với lỗi `library charts are not installable`.
+Package `podinfo-7.1.0.tgz` nằm trong thư mục `shop/charts`, và output có Deployment của cả hai chart. Helm còn ghi version chính xác vào `shop/Chart.lock`. Nhờ file này, `helm dependency build` tải lại đúng version đó trên máy khác.
 
-## Hook
+Cài chart. Cả hai Deployment thuộc cùng một release:
 
-Hook là một template có annotation `helm.sh/hook`. Helm không apply nó cùng các object khác của release. Helm tạo hook tại một thời điểm cố định của thao tác và chờ hook chạy xong. Hook điển hình là một Job chạy migration cho database trước khi upgrade.
+```bash
+helm install demo shop -n demo --create-namespace --wait
+helm list -n demo
+kubectl get deployments -n demo
+```
 
-| Hook | Thời điểm chạy |
-| --- | --- |
-| `pre-install`, `post-install` | Trước khi object đầu tiên của release được tạo, và sau khi mọi object đã được đưa vào cluster. |
-| `pre-upgrade`, `post-upgrade` | Trước khi object đầu tiên được cập nhật, và sau khi mọi object đã được upgrade. |
-| `pre-rollback`, `post-rollback` | Trước và sau khi `helm rollback` thay đổi các object. |
-| `pre-delete`, `post-delete` | Trước và sau khi `helm uninstall` xóa các object. |
-| `test` | Khi bạn chạy `helm test`. |
+```text
+NAME           READY   UP-TO-DATE   AVAILABLE   AGE
+demo-podinfo   2/2     2            2           20s
+demo-shop      1/1     1            1           20s
+```
 
-<Diagram name="upgrade-hook-order" />
+Ba quy tắc cho values của subchart:
 
-Job dưới đây chạy trước mỗi lần upgrade chart `web`:
+- Chart của bạn đổi được mọi value của subchart, kể cả trên dòng lệnh: `--set podinfo.replicaCount=3`.
+- Subchart không đọc được values của chart bạn.
+- Chỉ khối `global:` là chart nào cũng thấy. Các chart đọc nó bằng `.Values.global`.
 
-```yaml title="web/templates/pre-upgrade-job.yaml" {8-10}
+## Chạy một Job trước mỗi lần upgrade
+
+Phiên bản mới của `shop` thay đổi các bảng trong database. Thay đổi này phải xong trước khi các Pod mới start. Một Job bình thường trong chart không giúp được, vì Helm tạo nó cùng lúc với mọi thứ khác.
+
+**Hook** giải quyết việc này. Nó là một manifest bình thường có annotation `helm.sh/hook`. Annotation cho biết Helm tạo object vào thời điểm nào. Sau đó Helm chờ tới khi Job hoàn tất rồi mới làm tiếp.
+
+```yaml title="shop/templates/migrate-job.yaml" {5-7}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "web.fullname" . }}-pre-upgrade
-  labels:
-    {{- include "web.labels" . | nindent 4 }}
+  name: {{ .Release.Name }}-migrate
   annotations:
-    "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "0"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
 spec:
-  backoffLimit: 1
+  backoffLimit: 0
   template:
     spec:
       restartPolicy: Never
       containers:
-        - name: check
-          image: busybox:1.36
-          command: ["sh", "-c", "echo Preparing upgrade to revision {{ .Release.Revision }}; sleep 5"]
+        - name: migrate
+          image: busybox:1.37
+          command: ["sh", "-c", "echo prepare the database for revision {{ .Release.Revision }}; sleep 5"]
 ```
 
-- `helm.sh/hook` nhận một hoặc nhiều tên hook, cách nhau bằng dấu phẩy.
-- `helm.sh/hook-weight` là một số nguyên viết dưới dạng chuỗi. Helm sắp xếp hook theo weight (nhỏ trước, mặc định `0`) và chạy lần lượt từng hook. Hãy đặt weight khác nhau khi thứ tự quan trọng.
-- `helm.sh/hook-delete-policy` cho biết khi nào Helm xóa object của hook: `before-hook-creation` (mặc định: xóa object cũ trước lần chạy kế tiếp), `hook-succeeded` hoặc `hook-failed`.
+- `pre-upgrade` là thời điểm: trước khi Helm thay đổi object đầu tiên.
+- `before-hook-creation` xóa Job của lần upgrade trước. Nếu không, Helm không tạo được Job thứ hai cùng tên. Đây cũng là policy mặc định khi bạn không ghi annotation này.
 
-Helm chờ tới khi hook dạng Job hoặc Pod chạy xong, tối đa bằng `--timeout` (mặc định 5 phút). Nếu hook lỗi thì cả thao tác thất bại. `--no-hooks` bỏ qua hook. Hook của subchart cũng chạy, và chart cha không tắt được chúng.
+```bash
+helm upgrade demo shop -n demo --wait
+kubectl logs -n demo job/demo-migrate
+```
 
-<Callout type="warning" title="Object của hook không thuộc release">
-Helm không theo dõi các object do hook tạo ra, và `helm uninstall` không xóa chúng. Hãy đặt delete policy như `hook-succeeded`, hoặc đặt `ttlSecondsAfterFinished` cho Job.
+```text
+prepare the database for revision 2
+```
+
+Diagram sau cho thấy cả lần upgrade. `weight` là số thứ tự của một hook, dùng khi có nhiều hook cho cùng một thời điểm:
+
+<Diagram name="upgrade-hook-order" />
+
+Khi hook bị lỗi, lần upgrade dừng lại và các Pod của phiên bản cũ vẫn chạy. Nếu bước đổi database thất bại thì đây chính là điều bạn muốn.
+
+Helm có các thời điểm sau:
+
+| Hook | Chạy khi nào |
+| --- | --- |
+| `pre-install`, `post-install` | Trước và sau lần cài đầu tiên |
+| `pre-upgrade`, `post-upgrade` | Trước và sau một lần upgrade |
+| `pre-rollback`, `post-rollback` | Trước và sau một lần rollback |
+| `pre-delete`, `post-delete` | Trước và sau `helm uninstall` |
+| `test` | Chỉ khi bạn chạy `helm test` |
+
+Nếu có nhiều hook cho cùng một thời điểm, annotation `helm.sh/hook-weight` quyết định thứ tự. Số nhỏ nhất chạy trước.
+
+<Callout type="warning" title="Helm không xóa object của hook">
+Object của hook không thuộc về release. `helm uninstall` để Job lại trong cluster. Nếu chạy xong mà bạn không cần nó nữa, hãy dùng delete policy `hook-succeeded`, và Helm xóa Job ngay khi nó hoàn tất.
 </Callout>
 
-### Chart test
-
-Test là một hook có `helm.sh/hook: test`, theo quy ước nằm trong `templates/tests/`. Test thường là một Pod hoặc Job, và nó đạt khi container thoát với exit code 0. `helm create` tạo sẵn `templates/tests/test-connection.yaml`, file này gọi Service của chart bằng `wget`. Test chạy trên một release đã cài, vì vậy hãy cài chart trước:
+`helm create` còn viết sẵn một hook cho `helm test`, nằm trong `shop/templates/tests/`. Đó là một Pod gọi tới Service của chart. Test thất bại khi Pod kết thúc với lỗi:
 
 ```bash
-helm install web ./web -n demo --create-namespace --wait
-helm test web -n demo --logs
+helm test demo -n demo
 ```
 
-`--logs` in log của các test Pod. `--filter name=web-test-connection` chỉ chạy một test.
+Subchart `podinfo` cũng có các test riêng. Mỗi test kết thúc bằng `Phase: Succeeded`. Để xem mọi hook của một release, hãy dùng `helm get hooks demo -n demo`.
 
-## Package và publish lên OCI registry
+## Publish chart lên registry
 
-`helm package` đóng gói thư mục chart thành một file nén có tên `<name>-<version>.tgz`. File này chứa cả các subchart trong `charts/`.
+Tới giờ chart mới chỉ là một thư mục trên máy của bạn, và các team khác chưa cài được nó. Hãy đóng gói chart thành một file rồi push lên một OCI registry, cùng loại server dùng để lưu container image. Trong bài này, hãy chạy một registry nhỏ trên máy của bạn:
 
 ```bash
-helm package web
+docker run -d -p 5001:5000 --name registry registry:3
 ```
 
-`--version` và `--app-version` đặt version mà không cần sửa `Chart.yaml`.
-
-Phần lớn container registry cũng lưu được chart. Bạn đăng nhập rồi push file nén lên:
+`helm package` ghi ra một file mang tên và version của chart. Các subchart cũng nằm trong đó:
 
 ```bash
-echo "$REGISTRY_TOKEN" | helm registry login registry.example.com -u "$REGISTRY_USER" --password-stdin
-helm push web-0.1.0.tgz oci://registry.example.com/charts
-helm pull oci://registry.example.com/charts/web --version 0.1.0
-helm install web oci://registry.example.com/charts/web --version 0.1.0 -n demo --create-namespace
+helm package shop
+helm push shop-0.1.0.tgz oci://localhost:5001/charts --plain-http
 ```
 
-- `helm registry login` nhận host (và port), không nhận URL có `oci://` hay đường dẫn. `--password-stdin` giúp token không nằm lại trong shell history.
-- Đích của `helm push` không có tên chart và không có tag. Helm lấy cả hai từ chart, nên lệnh push này tạo ra `registry.example.com/charts/web:0.1.0`.
-- `pull`, `show`, `template`, `install` và `upgrade` dùng đường dẫn đầy đủ có tên chart, còn `--version` chọn tag. Khi cần một artifact cố định, hãy dùng digest: `oci://registry.example.com/charts/web@sha256:...`.
-- Chart trong registry có thể làm dependency: đặt `repository: "oci://registry.example.com/charts"`.
-
-### Ký chart và provenance
-
-`helm package --sign --key 'Jane Doe' --keyring ~/.gnupg/secring.gpg web` tạo thêm file `web-0.1.0.tgz.prov`. File provenance này chứa một bản sao của `Chart.yaml`, SHA-256 digest của file nén và một chữ ký PGP. `helm push` upload nó cùng với chart. Người dùng kiểm tra bằng `helm verify web-0.1.0.tgz`, hoặc bằng `--verify` trong `helm pull` và `helm install`.
-
-## CRD trong chart
-
-Bạn đặt các file CustomResourceDefinition trong thư mục `crds/` của chart. Helm xử lý thư mục này theo cách riêng:
-
-- Các file là YAML thuần, không phải template.
-- `helm install` tạo CRD trước khi render template. Helm bỏ qua CRD đã tồn tại, còn `--skip-crds` bỏ qua tất cả.
-- Helm không bao giờ upgrade và không bao giờ xóa CRD, vì xóa một CRD sẽ xóa mọi object thuộc kind đó trong cluster.
-
-Muốn thay đổi CRD, bạn tự apply file mới bằng `kubectl apply`, hoặc tách CRD ra một chart riêng và cài chart đó trước. Xem thêm bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
-
-## Function lookup và tpl
-
-`tpl` render một chuỗi như một template. Bạn dùng nó khi value chứa code template, ví dụ `greeting: "Hello from {{ .Release.Name }}"` trong `values.yaml`. `lookup` đọc một object đang có trong cluster lúc Helm render chart. Các argument của nó là apiVersion, kind, namespace và name.
-
-```yaml title="web/templates/info-configmap.yaml"
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "web.fullname" . }}-info
-data:
-  greeting: {{ tpl .Values.greeting . | quote }}
-  {{- $ns := lookup "v1" "Namespace" "" .Release.Namespace }}
-  namespaceUid: {{ if $ns }}{{ $ns.metadata.uid | quote }}{{ else }}"unknown"{{ end }}
+```text
+Successfully packaged chart and saved it to: /home/you/shop-0.1.0.tgz
+Pushed: localhost:5001/charts/shop:0.1.0
+Digest: sha256:...
 ```
 
-`helm template` và `--dry-run=client` không kết nối tới cluster, nên `lookup` trả về giá trị rỗng. Hãy luôn xử lý trường hợp đó, hoặc test bằng `--dry-run=server`.
+Địa chỉ cho `helm push` dừng lại trước tên chart. Helm tự thêm `/shop:0.1.0`. `--plain-http` chỉ cần ở đây vì registry này không có TLS.
 
-## Những lỗi thường gặp khi upgrade
+Bây giờ ai truy cập được registry cũng dùng được chart. Địa chỉ có tên chart, còn `--version` chọn version:
 
-**Conflict của server-side apply.** Helm 3 cập nhật object bằng three-way merge ở phía client: nó so sánh manifest cũ, manifest mới và object đang chạy rồi gửi một patch. Helm 4 cài release mới bằng server-side apply: API server merge manifest và ghi lại những field do Helm sở hữu. `helm upgrade` và `helm rollback` dùng `--server-side=auto`, tức là giữ cách làm của revision trước. Release tạo từ Helm 3 vẫn dùng client-side apply cho tới khi bạn truyền `--server-side=true`.
+```bash
+helm show chart oci://localhost:5001/charts/shop --version 0.1.0 --plain-http
+helm upgrade demo oci://localhost:5001/charts/shop --version 0.1.0 -n demo --plain-http
+helm history demo -n demo
+```
 
-Với server-side apply, lần upgrade thất bại vì conflict khi chart đặt một giá trị khác cho field đang do manager khác sở hữu. Ví dụ là `replicas` khi có HorizontalPodAutoscaler, hoặc một field mà ai đó đã sửa bằng `kubectl edit`. Bạn bỏ field đó khỏi chart, hoặc lấy lại quyền sở hữu bằng `--force-conflicts`.
+Registry của công ty bạn thường yêu cầu đăng nhập trước. `helm registry login registry.example.com -u USER --password-stdin` chỉ nhận host name, và đọc password từ input để password không nằm lại trong shell history.
 
-**Field immutable.** Một số field không đổi được sau khi tạo, chẳng hạn `spec.selector` của Deployment hay Pod template của Job. API server từ chối thay đổi và lần upgrade thất bại. Bạn xóa object rồi upgrade lại, hoặc đặt tên mới cho object.
+Trước mỗi lần push, hãy tăng `version` trong `Chart.yaml`. Để đổi nhanh version, bạn cũng có thể dùng `helm package shop --version 0.2.0`.
 
-**Đổi config nhưng Pod không restart.** ConfigMap thay đổi không làm Pod template thay đổi, nên không có rollout nào bắt đầu. Nếu chart có `templates/configmap.yaml`, hãy thêm checksum của nó vào annotation của Pod template trong Deployment:
+Gỡ release và xóa Job của hook. Hãy giữ registry lại cho bài lab:
+
+```bash
+helm uninstall demo -n demo
+kubectl get jobs -n demo
+kubectl delete namespace demo
+```
+
+## Khi upgrade thất bại
+
+| Bạn thấy gì | Lý do | Cách xử lý |
+| --- | --- | --- |
+| `conflict occurred while applying object` | Có thứ khác đang quản lý field này, ví dụ HorizontalPodAutoscaler quản lý `replicas`. | Đừng ghi field này trong chart. Hoặc giành lại nó bằng `--force-conflicts`. |
+| `field is immutable` | Field này không đổi được, ví dụ `spec.selector` của Deployment. | Xóa object rồi upgrade lại. |
+| Upgrade xong nhưng Pod vẫn giữ cấu hình cũ. | Chỉ ConfigMap thay đổi, nên không có rollout nào. | Đặt checksum của ConfigMap vào Pod template, xem bên dưới. |
+| CRD không thay đổi. | Helm chỉ cài các file trong `crds/` một lần. Nó không bao giờ upgrade hay xóa chúng. | Tự apply các file CRD mới bằng `kubectl apply`. |
+
+<More title="Checksum để khởi động rollout">
+
+Các dòng sau nằm trong Pod template của Deployment. Helm render file `configmap.yaml` rồi ghi hash của nó vào một annotation. Khi ConfigMap thay đổi, hash thay đổi theo, và Deployment thay các Pod của nó:
 
 ```yaml
+  template:
+    metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
 ```
 
-**Upgrade thất bại.** Lần upgrade thất bại để lại một revision có status `failed`. Với `--rollback-on-failure` (trong Helm 3 là `--atomic`), Helm rollback về revision thành công gần nhất.
+</More>
 
-## Plugin và GitOps
+<More title="Những tên khác bạn gặp trong chart">
 
-Plugin thêm lệnh và tính năng cho Helm. Helm 4 có ba loại plugin: CLI, getter (giao thức tải mới) và post-renderer. `helm plugin install` mặc định kiểm tra chữ ký của plugin, và nó từ chối plugin cài từ Git URL trừ khi bạn truyền `--verify=false`. Hãy làm theo hướng dẫn cài đặt của từng plugin, ví dụ [helm-diff](https://github.com/databus23/helm-diff), plugin cho thấy một lần upgrade sẽ thay đổi những gì:
+| Tên | Ý nghĩa |
+| --- | --- |
+| `alias` | Tên thứ hai cho một dependency, nhờ đó bạn dùng được cùng một chart hai lần |
+| `tags` | Một nhóm dependency được bật hoặc tắt bằng một value |
+| Library chart | Chart có `type: library`. Nó chỉ có named template cho chart khác dùng, và bạn không cài được nó. |
+| `tpl` | Function render một đoạn text trong values như một template |
+| `lookup` | Function đọc một object trong cluster. Với `helm template`, kết quả là rỗng. |
+| Provenance file | Chữ ký của chart. `helm package --sign` tạo ra nó, còn `helm verify` kiểm tra nó. |
+| Plugin | Thêm lệnh cho Helm. Ví dụ, [helm-diff](https://github.com/databus23/helm-diff) cho biết một lần upgrade sẽ thay đổi gì. |
+| Argo CD, Flux | Tool cài chart từ một Git repository. Argo CD tự render chart, nên `helm list` không hiện nó. |
 
-```bash
-helm plugin list
-helm diff upgrade web ./web -n demo --set api.replicaCount=3
-```
-
-Các tool GitOps giữ cho cluster đồng bộ với một Git repository, và chúng deploy được chart. Argo CD render chart rồi tự apply manifest, nên `helm list` không thấy release nào. Flux chạy Helm release thật từ một object `HelmRelease`. Trong cả hai trường hợp, bạn đổi version của chart hoặc values trong Git, còn tool chạy upgrade.
+</More>
 
 ## Thực hành
 
-<Lab title="Thêm dependency và hook, rồi publish chart">
+<Lab title="Dựng một chart dựa trên chart trong registry của bạn">
 
-Bạn cần một cluster, Helm 4 và Docker để chạy registry trên máy. Hãy làm trong một thư mục trống. Nếu release `web` của bài này vẫn còn, hãy gỡ nó trước bằng `helm uninstall web -n demo`.
+Registry của bài này vẫn đang chạy và có `shop` ở version 0.1.0.
 
-1. Tạo hai chart `web` và `api` bằng `helm create`. Cho `api` làm dependency của `web`, chỉ bật khi `api.enabled` là true. Chart cha đặt 2 replica cho `api`.
-2. Cài release `web` vào namespace `demo` và chạy các chart test.
-3. Thêm vào `web` một hook `pre-upgrade` dạng Job in ra một thông báo.
-4. Chạy một registry ở `localhost:5000` bằng `docker run -d -p 5000:5000 --name registry registry:3`. Package `web` với version `0.2.0` rồi push lên `oci://localhost:5000/charts`. Registry này không có TLS, nên mọi lệnh Helm gọi tới nó cần flag `--plain-http`.
-5. Upgrade release từ registry và chứng minh hook đã chạy.
+1. Tạo chart `portal` bằng `helm create`. Nó dùng `shop` 0.1.0 từ registry của bạn làm dependency. `shop` chạy với 2 replica, còn `podinfo` không được chạy.
+2. Sau mỗi lần cài, một Job in ra `portal is ready`. Job này không được nằm lại trong cluster.
+3. Push chart lên registry ở version `0.2.0`. Cài nó từ registry thành release `portal` trong namespace mới `lab`.
+4. Cho thấy chỉ có hai Deployment đang chạy, không còn Job nào, và release có chứa hook.
+
+`helm dependency update` cũng có flag `--plain-http`.
 
 <Solution>
 
-Tạo hai chart, rồi sửa `web/Chart.yaml` và `web/values.yaml` như trong phần về dependency. `--wait` làm Helm chờ tới khi các Pod sẵn sàng, nhờ đó test không chạy quá sớm:
+Tạo chart rồi thêm dependency vào `portal/Chart.yaml`. Repository là địa chỉ không có tên chart:
 
 ```bash
-mkdir helm-lab && cd helm-lab
-helm create web
-helm create api
-# sửa web/Chart.yaml và web/values.yaml
-helm dependency update web
-helm install web ./web -n demo --create-namespace --wait
-kubectl get deployments -n demo
-helm test web -n demo
+helm create portal
+```
+
+```yaml
+dependencies:
+  - name: shop
+    version: 0.1.0
+    repository: oci://localhost:5001/charts
+```
+
+Thêm values vào `portal/values.yaml`. `podinfo` là subchart của `shop`, nên công tắc của nó nằm sâu hơn một cấp:
+
+```yaml
+shop:
+  replicaCount: 2
+  podinfo:
+    enabled: false
+```
+
+Job dùng thời điểm `post-install`, và delete policy xóa nó khi nó hoàn tất:
+
+```yaml title="portal/templates/ready-job.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-ready
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: ready
+          image: busybox:1.37
+          command: ["echo", "portal is ready"]
+```
+
+Tải dependency về và xem các tên trước khi publish chart:
+
+```bash
+helm dependency update portal --plain-http
+helm template portal portal | grep -A 2 '^kind: Deployment'
+```
+
+Output có `portal-shop` và `portal`, nhưng không có `podinfo`. Deployment của chart chính không tên là `portal-portal`, vì template của `helm create` không lặp lại tên chart khi tên release đã chứa nó. Đóng gói, push rồi cài chart:
+
+```bash
+helm package portal --version 0.2.0
+helm push portal-0.2.0.tgz oci://localhost:5001/charts --plain-http
+helm install portal oci://localhost:5001/charts/portal --version 0.2.0 -n lab --create-namespace --plain-http --wait
+```
+
+Kiểm tra kết quả. Job không còn nữa, nên các event chứng minh rằng nó đã chạy. `helm get hooks` in ra mọi hook của release:
+
+```bash
+kubectl get deployments,jobs -n lab
+kubectl get events -n lab | grep 'job/portal-ready'
+helm get hooks portal -n lab | grep -A 3 'name: portal-ready'
 ```
 
 ```text
-NAME      READY   UP-TO-DATE   AVAILABLE   AGE
-web       1/1     1            1           40s
-web-api   2/2     2            2           40s
+NAME                          READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/portal        1/1     1            1           25s
+deployment.apps/portal-shop   2/2     2            2           25s
+20s         Normal   SuccessfulCreate    job/portal-ready   Created pod: portal-ready-zxkng
+17s         Normal   Completed           job/portal-ready   Job completed
+  name: portal-ready
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 ```
 
-Lưu Job trong phần về hook thành file `web/templates/pre-upgrade-job.yaml`. Chạy registry, package rồi push:
+Dọn dẹp:
 
 ```bash
-docker run -d -p 5000:5000 --name registry registry:3
-helm package web --version 0.2.0
-helm push web-0.2.0.tgz oci://localhost:5000/charts --plain-http
-```
-
-```text
-Pushed: localhost:5000/charts/web:0.2.0
-Digest: sha256:...
-```
-
-Upgrade từ registry và kiểm tra hook:
-
-```bash
-helm upgrade web oci://localhost:5000/charts/web --version 0.2.0 -n demo --plain-http
-helm history web -n demo
-kubectl logs job/web-pre-upgrade -n demo
-```
-
-```text
-Preparing upgrade to revision 2
-```
-
-Job vẫn còn vì delete policy của nó là `before-hook-creation`. Nó cũng còn lại sau `helm uninstall`:
-
-```bash
-helm uninstall web -n demo
-kubectl get jobs -n demo
-kubectl delete namespace demo
-docker container stop registry && docker container rm -v registry
+helm uninstall portal -n lab
+kubectl delete namespace lab
+docker rm -f registry
+rm -r shop portal shop-0.1.0.tgz portal-0.2.0.tgz
 ```
 
 </Solution>
@@ -293,8 +331,7 @@ docker container stop registry && docker container rm -v registry
 
 ## Tóm tắt
 
-- Subchart được khai báo trong `Chart.yaml`, tải về bằng `helm dependency update` và cấu hình từ values của chart cha dưới tên subchart. Mọi chart đều đọc được values trong `global`.
-- Hook chạy tại những thời điểm cố định của install, upgrade, rollback và uninstall. Weight quyết định thứ tự, delete policy quyết định việc dọn dẹp, còn `helm uninstall` để nguyên object của hook.
-- `helm package` và `helm push` publish chart lên OCI registry. `install`, `upgrade`, `template`, `pull` và `show` nhận đường dẫn `oci://`.
-- Helm cài CRD trong `crds/` một lần và không bao giờ upgrade hay xóa chúng.
-- Helm 4 dùng server-side apply cho release mới. Conflict về field và field immutable là hai nguyên nhân thường gặp khi upgrade thất bại.
+- Dependency trong `Chart.yaml` đưa một chart khác đi cùng chart của bạn. `helm dependency update` tải nó về, và values của nó nằm dưới tên của nó trong `values.yaml` của bạn.
+- Hook là manifest có annotation `helm.sh/hook`. Helm tạo nó vào một thời điểm cố định và chờ nó hoàn tất. `helm uninstall` không xóa nó.
+- `helm package` và `helm push` publish chart lên OCI registry. Mọi lệnh khác dùng chart qua `oci://<registry>/<path>/<name>` cùng `--version`.
+- Upgrade thường thất bại vì một field do thứ khác quản lý, hoặc vì một field không đổi được. Helm không bao giờ upgrade các CRD trong `crds/`.
