@@ -1,27 +1,23 @@
 ---
 title: "kubeadm: Chuẩn bị các node"
-description: Tạo ba máy Linux cho kubeadm. Tắt swap, đặt tham số kernel, cài container runtime, rồi cài kubeadm, kubelet và kubectl v1.37.
+description: Tạo ba máy Ubuntu cho kubeadm. Tắt swap, bật IP forwarding, cài containerd, kubeadm, kubelet và kubectl v1.37, và kiểm tra kết quả sau từng bước.
 ---
 
-kubeadm dựng cluster trên những máy bạn đã có sẵn. Nó không cài container runtime, không đổi tham số kernel và cũng không tự cài chính nó. Bài này chuẩn bị ba máy để bài sau chạy được `kubeadm init` và `kubeadm join` mà không gặp lỗi.
+kubeadm biến các máy Linux có sẵn thành một cluster. Nó không tạo máy, không cài container runtime và không sửa thiết lập của Linux. Phần đó bạn tự làm.
 
-Bạn cài Kubernetes v1.37, đúng version của kỳ thi CKA. Ở một bài sau, bạn sẽ [upgrade chính cluster này](/learn/kubernetes/cluster-setup/cluster-upgrade) lên v1.38.
+Trong bài này, bạn tạo ba máy Ubuntu rồi chuẩn bị chúng qua bảy bước ngắn. Cuối mỗi bước có một lệnh kiểm tra, nên bạn biết ngay bước đó đã xong hay chưa. Sau bài này, `cp1` sẵn sàng cho lệnh `kubeadm init` ở bài tiếp theo.
 
-## Topology của bài lab
+Các bài sau dùng cluster này để luyện [upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade), backup etcd và troubleshooting node. Bạn cài Kubernetes v1.37, đúng version của kỳ thi CKA.
 
-Các bài tiếp theo dùng chung các máy, tên và địa chỉ này. Các máy chạy Ubuntu 24.04 hoặc một bản phân phối họ RHEL như Rocky Linux 9.
+## Tạo ba máy
 
-| Host | IP address | Vai trò | Cấu hình tối thiểu |
+| Host | IP address | Vai trò | Cấu hình |
 | --- | --- | --- | --- |
 | `cp1` | `10.0.0.11` | Control plane | 2 CPU, 2 GB RAM |
 | `worker1` | `10.0.0.21` | Worker | 1 CPU, 2 GB RAM |
 | `worker2` | `10.0.0.22` | Worker | 1 CPU, 2 GB RAM |
 
-Cluster cần thêm một tên cố định cho API server: `k8s-api`. Lúc này tên đó trỏ về `cp1`. Trong bài [control plane có tính sẵn sàng cao](/learn/kubernetes/cluster-setup/high-availability-control-plane), bạn sẽ chuyển tên này sang một load balancer ở `10.0.0.10` và thêm `cp2` (`10.0.0.12`) cùng `cp3` (`10.0.0.13`).
-
-### Tạo các máy
-
-Bạn dùng máy ảo nào cũng được, trên máy tính của mình hoặc trên cloud. [Multipass](https://multipass.run) tạo máy Ubuntu trên Linux, macOS và Windows. Hãy cài nó (trên Ubuntu là `sudo snap install multipass`) rồi chạy các lệnh sau trên máy tính của bạn. Ba máy ảo cần 6 GB RAM và chiếm khoảng 11 GB ổ đĩa. `--disk 20G` là dung lượng tối đa của mỗi máy, không phải dung lượng bị chiếm ngay:
+[Multipass](https://multipass.run) tạo máy ảo Ubuntu trên Linux, macOS và Windows. Hãy cài Multipass 1.17 trở lên, ví dụ trên Ubuntu bằng `sudo snap install multipass`. Sau đó chạy các lệnh sau trên máy tính của bạn. Ba máy ảo cần tổng cộng 6 GB RAM và khoảng 11 GB ổ đĩa:
 
 ```bash
 multipass launch 24.04 --name cp1 --zone zone1 --cpus 2 --memory 2G --disk 20G
@@ -30,148 +26,128 @@ multipass launch 24.04 --name worker2 --zone zone1 --cpus 1 --memory 2G --disk 2
 multipass list
 ```
 
-- `--zone zone1` đặt mọi máy vào cùng một mạng. Tùy chọn này có từ Multipass 1.17.
-- `multipass list` in ra địa chỉ của các máy. `multipass shell cp1` mở một shell trên `cp1`. Hãy dùng lệnh này ở những chỗ bài học ghi `ssh cp1`.
-- Mỗi lần khởi động, máy Multipass ghi lại file `/etc/hosts`, và thay đổi của bạn sẽ mất. Hãy tắt việc này trên từng máy bằng `sudo touch /etc/cloud/cloud-init.disabled`.
-- Trên máy Mac dùng chip Apple, các máy ảo có bộ xử lý ARM. Hãy dùng file `arm64` ở mọi chỗ tải file trong khóa học này.
+```text
+Name                    State             IPv4             Image               Zone
+cp1                     Running           10.97.0.245      Ubuntu 24.04 LTS    zone1
+worker1                 Running           10.97.0.188      Ubuntu 24.04 LTS    zone1
+worker2                 Running           10.97.0.156      Ubuntu 24.04 LTS    zone1
+```
 
-### Khi địa chỉ của bạn khác
+`--zone zone1` đặt cả ba máy vào cùng một mạng. `--disk 20G` là dung lượng tối đa, ổ đĩa chỉ lớn dần khi có dữ liệu.
 
-Các máy của bạn thường có địa chỉ khác bảng trên. Hãy chạy `ip -4 addr` trên một máy để xem địa chỉ của nó. Dùng địa chỉ của bạn thay cho địa chỉ trong khóa học ở tất cả các chỗ sau:
+<Callout type="note" title="Địa chỉ của bạn khác với khóa học">
+Multipass tự chọn địa chỉ cho máy, như trong cột `IPv4` ở trên. Khóa học luôn viết `10.0.0.11`, `10.0.0.21` và `10.0.0.22`. Gặp một trong ba địa chỉ này trong lệnh hoặc file, bạn thay nó bằng địa chỉ máy của bạn. Tên máy thì giữ nguyên.
+</Callout>
 
-- file `/etc/hosts` trong bài này,
-- `advertiseAddress` trong bài sau,
-- file cấu hình load balancer và các lệnh join trong bài về control plane có tính sẵn sàng cao,
-- lệnh restore trong bài về etcd.
+Mở ba terminal và đăng nhập vào từng máy bằng `multipass shell cp1`, `multipass shell worker1` và `multipass shell worker2`. Các bài sau ghi `ssh cp1`, bạn dùng `multipass shell cp1` thay cho lệnh đó.
 
-Ba mạng sau không được chồng lên nhau:
-
-- mạng của node, ở đây là `10.0.0.0/24`,
-- Pod network `192.168.0.0/16`, giá trị mặc định của network plugin Calico,
-- Service network `10.96.0.0/16`.
-
-Multipass trên macOS và nhiều router gia đình dùng một mạng nằm trong `192.168.0.0/16`. Nếu các máy của bạn có địa chỉ như vậy, hãy chọn Pod network `10.244.0.0/16` và dùng nó ở mọi chỗ trong bài sau, kể cả trong file của Calico.
-
-Mỗi máy chỉ nên có một network interface. Nếu có interface thứ hai, ví dụ interface NAT của VirtualBox, kubelet có thể đăng ký sai địa chỉ, thường là `10.0.2.15` trên mọi máy. Khi đó `kubectl logs`, `kubectl exec` và mạng của Pod bị lỗi. Nếu không tránh được interface thứ hai, hãy ghi `KUBELET_EXTRA_ARGS=--node-ip=<địa chỉ của máy này>` vào `/etc/default/kubelet` (`/etc/sysconfig/kubelet` trên hệ thống họ RHEL) trước khi chạy kubeadm.
-
-Cả ba máy được chuẩn bị giống nhau:
-
-<Diagram name="prepare-every-machine" />
-
-## Yêu cầu
-
-Yêu cầu chính thức cho mỗi máy:
-
-- Một Linux host tương thích, có `glibc` (tài liệu có hướng dẫn cho các bản phân phối họ Debian và họ Red Hat).
-- Mỗi máy có từ 2 GB RAM trở lên. Trên control plane node, kubeadm dừng lại khi RAM dưới khoảng 1700 MB.
-- Máy control plane có từ 2 CPU trở lên.
-- Các máy kết nối mạng đầy đủ với nhau, qua mạng public hoặc private đều được.
-- Mỗi node có hostname, MAC address và `product_uuid` riêng. Máy ảo nhân bản thường bị trùng các giá trị này.
-- Các port bắt buộc đã được mở.
-
-kubeadm tự kiểm tra nhiều điểm trong số này trước khi thay đổi máy. Các bước kiểm tra đó gọi là **preflight check**. Bạn chạy riêng chúng bằng `sudo kubeadm init phase preflight`. Trong lab, bạn có thể biến một lỗi preflight thành cảnh báo bằng tên của nó, ví dụ `--ignore-preflight-errors=NumCPU` trên máy chỉ có một CPU. Tên này nằm trong thông báo lỗi.
-
-### Các port bắt buộc
-
-| Node | Port | Protocol | Dùng cho |
-| --- | --- | --- | --- |
-| Control plane | 6443 | TCP | Kubernetes API server, mọi thành phần đều dùng |
-| Control plane | 2379-2380 | TCP | etcd client API và peer API, do kube-apiserver và etcd dùng |
-| Control plane | 10250 | TCP | Kubelet API |
-| Control plane | 10259 | TCP | kube-scheduler (chỉ dùng cục bộ) |
-| Control plane | 10257 | TCP | kube-controller-manager (chỉ dùng cục bộ) |
-| Worker | 10250 | TCP | Kubelet API |
-| Worker | 10256 | TCP | Health check của kube-proxy |
-| Worker | 30000-32767 | TCP và UDP | NodePort Service |
-
-Network plugin cần thêm port. Ví dụ Calico dùng UDP 4789 cho VXLAN, TCP 179 cho BGP và TCP 5473 cho component Typha của nó. Hãy xem tài liệu của plugin bạn chọn.
-
-Hệ thống họ RHEL thường chạy sẵn dịch vụ firewall `firewalld`, và dịch vụ này chặn các port trên. kubeadm chỉ in cảnh báo về nó. [Yêu cầu của Calico](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) là phải tắt `firewalld`, vì nó có thể xung đột với các rule của Calico: `sudo systemctl disable --now firewalld`. Trên server thật, hãy bảo vệ các node bằng một firewall đặt phía trước chúng, ví dụ security group của cloud.
+Nếu bạn dùng máy khác, ví dụ máy trên cloud, hãy đọc phần [Yêu cầu và port](#yêu-cầu-và-port) trước.
 
 ## Chuẩn bị từng máy
 
-Chạy mọi bước trên `cp1`, `worker1` và `worker2`. Các lệnh dùng `sudo`.
+Làm cả bảy bước trên `cp1`, `worker1` và `worker2`:
+
+<Diagram name="prepare-every-machine" />
 
 <Steps>
 
-### Đặt hostname và file hosts
+### Đặt tên cho các máy
 
-Đặt cho mỗi máy một tên riêng, ví dụ trên `cp1`:
+Các node cần tìm thấy nhau qua tên. Trước tiên, đặt hostname. Lệnh này dành cho `cp1`, trên hai máy kia hãy đổi thành `worker1` và `worker2`:
 
 ```bash
 sudo hostnamectl set-hostname cp1
 ```
 
-Thêm tất cả các máy và tên API vào `/etc/hosts` trên mọi máy. Nếu có DNS server thì bạn dùng DNS cũng được.
+Sau đó ghi mọi tên vào `/etc/hosts` trên cả ba máy, với địa chỉ máy của bạn. Lệnh `touch` ngăn máy Multipass ghi lại file này mỗi lần khởi động:
 
 ```bash
+sudo touch /etc/cloud/cloud-init.disabled
 cat <<EOF | sudo tee -a /etc/hosts
 10.0.0.11 cp1
 10.0.0.21 worker1
 10.0.0.22 worker2
 10.0.0.11 k8s-api
 EOF
+getent hosts k8s-api
 ```
 
-Kiểm tra MAC address và `product_uuid` của các máy có khác nhau hay không:
+Lệnh cuối là phép kiểm tra. Nó phải in ra địa chỉ của `cp1`:
 
-```bash
-ip link
-sudo cat /sys/class/dmi/id/product_uuid
+```text
+10.0.0.11       k8s-api
 ```
+
+`k8s-api` không phải máy thứ tư. Đây là tên mà mọi node dùng để gọi API server, và lúc này nó trỏ tới `cp1`. Nhờ có tên này, sau này bạn đặt được một load balancer trước API server mà không phải dựng lại cluster.
 
 ### Tắt swap
 
-Mặc định kubelet không khởi động khi phát hiện swap trên node. Bạn có thể cấu hình kubelet chấp nhận swap (`failSwapOn: false` kèm một `swapBehavior`), nhưng cluster lab sẽ đơn giản hơn khi không có swap. Hãy tắt swap ngay bây giờ và cả sau mỗi lần khởi động lại:
+Swap là phần ổ đĩa mà Linux dùng khi thiếu RAM. Với cấu hình mặc định, kubelet không khởi động trên máy còn swap.
 
 ```bash
 sudo swapoff -a
 sudo sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+swapon --show
 ```
 
-Lệnh `sed` biến các dòng swap trong `/etc/fstab` thành comment. Một số hệ thống tạo swap theo cách khác, ví dụ bằng systemd swap unit hoặc `zram`. Hãy kiểm tra bằng `swapon --show`: không có output nghĩa là không còn swap.
+`swapoff` tắt swap ngay bây giờ. Lệnh `sed` thêm `#` vào trước dòng swap trong `/etc/fstab`, nên swap không quay lại sau khi reboot. Lệnh cuối không in gì, nghĩa là máy không còn swap.
 
-### Bật IPv4 forwarding
+### Bật IP forwarding
 
-Mặc định Linux kernel không chuyển tiếp gói IPv4 giữa các interface. Traffic của Pod cần tính năng này, và preflight check của kubeadm báo lỗi khi `/proc/sys/net/ipv4/ip_forward` khác `1`.
+Traffic của Pod đi từ network interface này sang interface khác trong node. Mặc định, Linux không chuyển tiếp gói tin như vậy. Tham số kernel `net.ipv4.ip_forward` bật tính năng này:
 
 ```bash
-cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
-net.ipv4.ip_forward = 1
-EOF
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/k8s.conf
 sudo sysctl --system
 sysctl net.ipv4.ip_forward
 ```
 
-Lệnh cuối in ra `net.ipv4.ip_forward = 1`. File trong `/etc/sysctl.d/` giữ giá trị này sau khi reboot, còn `sysctl --system` áp dụng nó ngay bây giờ. Tài liệu Kubernetes hiện tại chỉ yêu cầu tham số này. Các hướng dẫn cũ và một số task yêu cầu nhiều hơn: xem phần "Chuẩn bị một host theo danh sách yêu cầu" bên dưới.
+`sysctl --system` nạp mọi file trong `/etc/sysctl.d/` ngay bây giờ. Sau mỗi lần reboot, Linux tự nạp lại các file đó. Lệnh cuối phải in ra `net.ipv4.ip_forward = 1`.
+
+Cluster này chỉ cần một tham số. Trong kỳ thi, một task có thể cho bạn một danh sách dài hơn kèm một runtime khác. Bài [Chuẩn bị host theo danh sách yêu cầu](/learn/kubernetes/cluster-setup/prepare-host-from-requirements) luyện đúng dạng task đó.
 
 ### Cài containerd và runc
 
-Kubernetes nói chuyện với container runtime qua Container Runtime Interface (CRI). Khóa học dùng containerd. Hãy cài các binary chính thức, chúng chạy được trên cả hệ thống họ Debian lẫn họ RHEL. Xem [trang release của containerd](https://github.com/containerd/containerd/releases) và [trang release của runc](https://github.com/opencontainers/runc/releases) để tìm version mới hơn.
+Kubelet nhờ một [container runtime](/learn/kubernetes/core-concepts/node-components) chạy container. Khóa học dùng containerd. containerd lại gọi runc, một chương trình nhỏ tạo ra process của container. Bạn cài cả hai từ file release chính thức.
+
+Tải containerd, kiểm tra checksum rồi giải nén vào `/usr/local`:
 
 ```bash
-ARCH=amd64   # arm64 trên máy ARM
+ARCH=amd64   # arm64 trên máy ARM, ví dụ máy Mac dùng chip Apple
 CONTAINERD_VERSION=2.4.4
-RUNC_VERSION=1.6.1
-curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz
-curl -fsSLO https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz.sha256sum
-sha256sum -c containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz.sha256sum
-sudo tar Cxzvf /usr/local containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz
+FILE=containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz
+URL=https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}
+curl -fsSLO ${URL}/${FILE}
+curl -fsSLO ${URL}/${FILE}.sha256sum
+sha256sum -c ${FILE}.sha256sum
+sudo tar Cxzf /usr/local ${FILE}
 sudo mkdir -p /usr/local/lib/systemd/system
-sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service
-curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.${ARCH}
-curl -fsSLO https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.sha256sum
-sha256sum -c --ignore-missing runc.sha256sum
-sudo install -m 755 runc.${ARCH} /usr/local/sbin/runc
+sudo curl -fsSL -o /usr/local/lib/systemd/system/containerd.service \
+  https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service
 ```
 
-Cả hai lệnh `sha256sum` đều phải in ra `OK`. File checksum của runc được ký bằng PGP, nên lệnh thứ hai còn in thêm cảnh báo về các dòng sai định dạng.
+`sha256sum` phải in ra `OK`. File cuối cùng khai báo containerd là một systemd service. Bước sau mới start service này.
 
-Bạn không cần tự cài các binary của CNI plugin. Package `kubelet` phụ thuộc vào `kubernetes-cni`, package này đặt các binary vào `/opt/cni/bin`. Trên hệ thống họ Red Hat, bước cài kubeadm bên dưới cũng chuyển SELinux sang chế độ permissive như hướng dẫn chính thức yêu cầu.
+Cài runc rồi xem version của cả hai:
 
-### Cấu hình containerd dùng systemd cgroup driver
+```bash
+RUNC_VERSION=1.6.1
+URL=https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}
+curl -fsSLO ${URL}/runc.${ARCH}
+curl -fsSLO ${URL}/runc.sha256sum
+sha256sum -c --ignore-missing runc.sha256sum
+sudo install -m 755 runc.${ARCH} /usr/local/sbin/runc
+containerd --version
+runc --version
+```
 
-Kubelet và container runtime phải dùng cùng một cgroup driver. Trên hệ thống có systemd và cgroup v2, hãy dùng driver `systemd`. containerd dùng `cgroupfs` nếu bạn không đổi. Hãy ghi cấu hình mặc định ra file, rồi chuyển tùy chọn `SystemdCgroup` của runc sang `true`:
+Lần này `sha256sum` in `OK` kèm một cảnh báo về các dòng sai định dạng. Các dòng đó là chữ ký PGP trong file, bạn bỏ qua được.
+
+### Đặt cgroup driver cho containerd
+
+Kubelet và containerd đều dùng Linux cgroup để giới hạn CPU và memory của container. Phần tạo và quản lý các cgroup này gọi là **cgroup driver**, và hai bên phải dùng cùng một driver. Trên Ubuntu, systemd đã quản lý cgroup của cả máy, nên hãy dùng driver `systemd`. Mặc định containerd dùng driver khác, nên bạn phải đổi một dòng trong file cấu hình.
+
+Lệnh `containerd config default` in ra cấu hình mặc định. Hãy ghi nó ra file, đổi `SystemdCgroup` thành `true` rồi start containerd:
 
 ```bash
 sudo mkdir -p /etc/containerd
@@ -179,26 +155,22 @@ containerd config default | sudo tee /etc/containerd/config.toml > /dev/null
 sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
 sudo systemctl daemon-reload
 sudo systemctl enable --now containerd
+grep SystemdCgroup /etc/containerd/config.toml
+systemctl is-active containerd
 ```
 
-Trong containerd 2.x, tham số này nằm ở section sau của `config.toml`:
+Hai dòng cuối của output:
 
-```toml title="/etc/containerd/config.toml"
-[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
-  SystemdCgroup = true
+```text
+            SystemdCgroup = true
+active
 ```
 
-Bạn không cần đặt driver cho kubelet. Từ Kubernetes v1.34, kubelet hỏi runtime về cgroup driver qua CRI, và containerd 2.x trả lời được. CRI socket mặc định là `unix:///run/containerd/containerd.sock`.
-
-Kiểm tra version cgroup của máy bằng `stat -fc %T /sys/fs/cgroup/`. Output `cgroup2fs` nghĩa là cgroup v2. cgroup v1 đã bị deprecated, và mặc định kubelet không khởi động trên node dùng cgroup v1.
-
-<Callout type="note" title="Sandbox (pause) image">
-Mỗi Pod bắt đầu bằng một sandbox container nhỏ, gọi là pause image. containerd 2.4 và kubeadm v1.37 đều dùng `registry.k8s.io/pause:3.10.2`. Nếu containerd của bạn dùng tag khác, `kubeadm init` sẽ in cảnh báo. Khi đó hãy đặt key `sandbox` tại `[plugins.'io.containerd.cri.v1.images'.pinned_images]` trong `config.toml`, rồi restart containerd.
-</Callout>
+Dòng này nằm trong section của runc, `[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]`. Bạn không phải cấu hình gì cho kubelet, vì kubelet tự hỏi containerd đang dùng driver nào. Mỗi lần sửa file này, hãy chạy `sudo systemctl restart containerd`.
 
 ### Cài kubeadm, kubelet và kubectl
 
-Các package được lấy từ repository cộng đồng `pkgs.k8s.io`. Mỗi minor version của Kubernetes có repository riêng, vì vậy URL chứa `v1.37`. Các lệnh dưới đây cài patch version mới nhất của v1.37. Khóa học dùng 1.37.4. Nếu bạn nhận được một patch mới hơn, hãy ghi patch đó thay cho `1.37.4` trong các bài sau.
+kubeadm dựng cluster, kubelet chạy trên mọi node, còn kubectl là client mà bạn đã quen. Cả ba nằm trong repository `pkgs.k8s.io`. Mỗi minor version có một repository riêng, vì vậy URL chứa `v1.37`:
 
 <Tabs labels={["Debian và Ubuntu", "RHEL, Rocky và Fedora"]}>
 <Tab>
@@ -215,7 +187,7 @@ sudo apt-mark hold kubelet kubeadm kubectl
 sudo systemctl enable --now kubelet
 ```
 
-`apt-mark hold` ngăn lệnh `apt-get upgrade` thông thường thay đổi version của các package. Kubernetes cần [quy trình upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade) riêng.
+`apt-mark hold` giữ nguyên version của ba package khi bạn chạy `apt-get upgrade`. `apt-mark showhold` liệt kê các package đang được hold. Kubernetes phải được upgrade theo [quy trình riêng](/learn/kubernetes/cluster-setup/cluster-upgrade).
 
 </Tab>
 <Tab>
@@ -236,16 +208,30 @@ sudo dnf install -y kubelet kubeadm kubectl cri-tools --disableexcludes=kubernet
 sudo systemctl enable --now kubelet
 ```
 
-Dòng `exclude` ngăn lệnh `dnf update` thông thường upgrade các package này. Lệnh cài ở trên dành cho DNF4 (RHEL và Rocky 9). Trên Fedora dùng DNF5, hãy thay `--disableexcludes=kubernetes` bằng `--setopt=disable_excludes=kubernetes`. Từ RHEL 10 trở lên, hãy thêm cả `--setopt=install_weak_deps=False`.
+Hai lệnh đầu chuyển SELinux sang chế độ permissive, như hướng dẫn chính thức yêu cầu. Dòng `exclude` giữ nguyên version của các package khi bạn chạy `dnf update`.
 
 </Tab>
 </Tabs>
 
-Sau bước này, kubelet restart vài giây một lần. Đây là hành vi bình thường: kubelet chờ trong vòng crash loop cho tới khi `kubeadm init` hoặc `kubeadm join` cung cấp cấu hình.
+Kiểm tra version:
 
-### Trỏ crictl tới containerd
+```bash
+kubeadm version -o short
+kubelet --version
+```
 
-`crictl` là command-line tool cho CRI, nằm trong package `cri-tools`. Package kubeadm không tự cài nó cho bạn, vì vậy các lệnh ở trên ghi rõ `cri-tools`. Đặt endpoint một lần để `crictl` không phải thử nhiều socket:
+```text
+v1.37.4
+Kubernetes v1.37.4
+```
+
+Lệnh cài lấy patch mới nhất của v1.37. Nếu bạn nhận được patch mới hơn, hãy dùng số đó thay cho `1.37.4` trong các bài sau. Ba package phải có cùng version trên cả ba máy.
+
+Lúc này kubelet restart vài giây một lần. Đây không phải lỗi: kubelet chưa có cấu hình, và `kubeadm init` hoặc `kubeadm join` sẽ tạo cấu hình đó.
+
+### Chỉ cho crictl biết containerd ở đâu
+
+`crictl` xem container trực tiếp trên node, kể cả khi API server không trả lời. Hãy ghi socket của containerd vào file cấu hình của nó:
 
 ```bash
 cat <<EOF | sudo tee /etc/crictl.yaml
@@ -255,52 +241,154 @@ EOF
 sudo crictl info > /dev/null && echo "crictl can reach containerd"
 ```
 
+Dòng `crictl can reach containerd` cho biết bước cuối đã xong.
+
 </Steps>
 
-## Quy tắc về version cần nhớ
+## Để kubeadm kiểm tra cp1
 
-kubeadm không cài hay upgrade kubelet và kubectl thay bạn. Hãy cài cùng một minor version cho cả ba package. Kubelet được phép cũ hơn kubeadm tối đa ba minor version, nhưng không bao giờ được mới hơn API server. Version kubeadm trên node sắp join phải khớp với version đã tạo ra cluster hoặc đã upgrade cluster lần gần nhất.
-
-## Kiểm tra một node
-
-<Lab title="Xác nhận cp1 đã sẵn sàng cho kubeadm init">
-
-Dùng máy `cp1` mà bạn đã chuẩn bị trong bài này. Chứng minh từng điểm sau bằng một lệnh:
-
-1. Hostname là `cp1`, và `k8s-api` phân giải ra `10.0.0.11`.
-2. Không có swap nào đang bật, kể cả sau khi khởi động lại.
-3. IPv4 forwarding đang bật.
-4. containerd đang chạy và dùng systemd cgroup driver.
-5. kubeadm, kubelet và kubectl là v1.37 và đã được hold.
-6. Các preflight check của kubeadm đều đạt.
-
-<Solution>
+Trước khi thay đổi máy, `kubeadm init` chạy một loạt phép kiểm tra gọi là **preflight check**. Bạn chạy riêng phần này được. Hãy thử trên `cp1`:
 
 ```bash
-hostname
-getent hosts k8s-api
-swapon --show
-grep -v '^#' /etc/fstab | grep swap
-sysctl net.ipv4.ip_forward
-systemctl is-active containerd
-sudo /usr/local/bin/containerd config dump | grep SystemdCgroup
-kubeadm version -o short
-kubelet --version
-kubectl version --client
-apt-mark showhold
 sudo kubeadm init phase preflight
 ```
 
-Kết quả mong đợi:
+```text
+[preflight] Running pre-flight checks
+[preflight] Pulling images required for setting up a Kubernetes cluster
+[preflight] This might take a minute or two, depending on the speed of your internet connection
+```
 
-- `hostname` in ra `cp1`, còn `getent` in ra `10.0.0.11 k8s-api`.
-- `swapon --show` và lệnh `grep` trên `/etc/fstab` không in ra gì.
-- `sysctl` in ra `net.ipv4.ip_forward = 1`.
-- containerd ở trạng thái `active`, và config dump có dòng `SystemdCgroup = true`. Lệnh này dùng đường dẫn đầy đủ, vì `sudo` trên hệ thống họ RHEL không tìm trong `/usr/local/bin`.
-- Mọi version đều bắt đầu bằng `v1.37` (kubelet in `Kubernetes v1.37.4`). Trên hệ thống họ RHEL không có `apt-mark`. Ở đó dòng `exclude` trong `/etc/yum.repos.d/kubernetes.repo` bảo vệ các package.
-- `kubeadm init phase preflight` kết thúc mà không có dòng `[ERROR ...]`. Lệnh này có thể pull các image của control plane, mất khoảng một phút. Hãy đọc từng dòng `[WARNING ...]`. Cảnh báo về sandbox image nghĩa là containerd và kubeadm dùng hai pause image khác nhau. Trên RHEL 9 và Rocky Linux 9, lệnh cảnh báo rằng kernel 5.14 không được hỗ trợ (`unsupported`). Kernel này không nằm trong danh sách mà kubeadm kiểm tra, nhưng cluster của khóa học vẫn chạy được với nó.
+Không có dòng `[ERROR ...]` nào, vậy `cp1` đã sẵn sàng. Lệnh này còn pull sẵn các image của control plane.
 
-Trên `worker1` và `worker2`, chạy các lệnh giống vậy trừ lệnh cuối. Phase preflight ở trên kiểm tra yêu cầu của control plane, như 2 CPU và các port 6443, 10257, 10259 còn trống.
+Chỉ chạy lệnh này trên `cp1`, vì nó kiểm tra yêu cầu của control plane node. Trên `worker1` chỉ có 1 CPU, nó dừng lại với lỗi:
+
+```text
+[ERROR NumCPU]: the number of available CPUs 1 is less than the required 2
+```
+
+`NumCPU` là tên của phép kiểm tra. Nếu máy control plane của bạn chỉ có 1 CPU, tên này giúp bạn biến lỗi thành cảnh báo: `--ignore-preflight-errors=NumCPU`. `cp1` có 2 CPU nên bạn không cần flag này.
+
+## Yêu cầu và port
+
+Máy Multipass đáp ứng mọi điều kiện dưới đây. Với server hoặc máy trên cloud, hãy tự kiểm tra trước. Lệnh `ip -4 addr` cho biết địa chỉ của máy.
+
+- Mỗi máy có từ 2 GB RAM. Control plane node có từ 2 CPU.
+- Mỗi máy có hostname, MAC address và `product_uuid` riêng. Máy ảo nhân bản thường bị trùng. Xem bằng `ip link` và `sudo cat /sys/class/dmi/id/product_uuid`.
+- Máy dùng cgroup v2: `stat -fc %T /sys/fs/cgroup/` in ra `cgroup2fs`. Mặc định, kubelet không khởi động trên cgroup v1.
+- Các máy kết nối được với nhau qua các port sau:
+
+| Node | Port | Thành phần lắng nghe |
+| --- | --- | --- |
+| Control plane | TCP 6443 | kube-apiserver |
+| Control plane | TCP 2379-2380 | etcd |
+| Control plane | TCP 10257 | kube-controller-manager, chỉ dùng trong node |
+| Control plane | TCP 10259 | kube-scheduler, chỉ dùng trong node |
+| Mọi node | TCP 10250 | kubelet |
+| Mọi node | TCP 10256 | kube-proxy, cho health check |
+| Mọi node | TCP và UDP 30000-32767 | NodePort Service |
+
+Network plugin cần thêm port của nó. Calico, plugin của bài sau, dùng UDP 4789, TCP 179 và TCP 5473.
+
+### Khi mạng của bạn khác
+
+Cluster dùng ba dải địa chỉ, và chúng không được chồng lên nhau: mạng của các máy, dải địa chỉ cho Pod (**Pod network**) và dải địa chỉ cho Service (**Service network**). Bạn chọn hai dải sau khi tạo cluster ở bài tiếp theo. Khóa học dùng `192.168.0.0/16` cho Pod và `10.96.0.0/16` cho Service.
+
+Multipass trên macOS và nhiều router gia đình dùng địa chỉ `192.168.x.x`, tức là trùng với Pod network. Nếu máy của bạn có địa chỉ như vậy, ở bài sau hãy dùng Pod network `10.244.0.0/16`. Bài đó chỉ rõ chỗ cần đổi.
+
+<More title="Máy có hai network interface, ví dụ với VirtualBox">
+
+Kubelet có thể đăng ký nhầm địa chỉ của interface thứ hai. Với interface NAT của VirtualBox, mọi máy đều có địa chỉ `10.0.2.15`. Khi đó `kubectl logs`, `kubectl exec` và mạng của Pod bị lỗi.
+
+Tốt nhất là mỗi máy chỉ có một interface. Nếu không được, trước khi chạy kubeadm hãy ghi địa chỉ đúng của máy vào `/etc/default/kubelet` (trên hệ thống họ RHEL là `/etc/sysconfig/kubelet`):
+
+```ini
+KUBELET_EXTRA_ARGS=--node-ip=10.0.0.11
+```
+
+</More>
+
+<More title="RHEL, Rocky Linux và Fedora">
+
+Các bước trong bài chạy được trên Rocky Linux 9, với vài điểm khác:
+
+- `firewalld` chặn các port ở trên. [Calico yêu cầu](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) tắt nó: `sudo systemctl disable --now firewalld`.
+- `sudo` không tìm lệnh trong `/usr/local/bin`. Hãy viết đường dẫn đầy đủ, ví dụ `sudo /usr/local/bin/containerd`.
+- Fedora dùng DNF5. Hãy thay `--disableexcludes=kubernetes` bằng `--setopt=disable_excludes=kubernetes`. Từ RHEL 10, thêm cả `--setopt=install_weak_deps=False`.
+- Fedora tạo swap bằng `zram`, không qua `/etc/fstab`. Hãy chạy lại `swapon --show` sau khi reboot.
+- Trên RHEL 9 và Rocky Linux 9, preflight cảnh báo kernel 5.14 không được hỗ trợ. Cluster của khóa học vẫn chạy được trên kernel này.
+
+</More>
+
+## Thực hành
+
+<Lab title="Tìm những gì sai trên worker1">
+
+Ai đó đã thay đổi `worker1`. Chạy các lệnh sau trên `worker1` để tạo tình huống này:
+
+```bash
+sudo rm /etc/sysctl.d/k8s.conf
+sudo sysctl -w net.ipv4.ip_forward=0
+sudo sed -i 's/SystemdCgroup = true/SystemdCgroup = false/' /etc/containerd/config.toml
+sudo systemctl restart containerd
+sudo apt-mark unhold kubelet kubeadm kubectl
+```
+
+Hãy đưa `worker1` về đúng trạng thái như trong bài:
+
+1. Chạy lại phép kiểm tra của từng bước và tìm ba điểm sai.
+2. Sửa cả ba điểm. Thiết lập phải còn đúng sau khi reboot.
+3. Reboot `worker1` và chứng minh mọi thứ vẫn đúng.
+
+<Solution>
+
+Các phép kiểm tra trong bài, gom lại một chỗ:
+
+```bash
+swapon --show
+sysctl net.ipv4.ip_forward
+systemctl is-active containerd
+grep SystemdCgroup /etc/containerd/config.toml
+apt-mark showhold
+```
+
+```text
+net.ipv4.ip_forward = 0
+active
+            SystemdCgroup = false
+```
+
+Output cho thấy IP forwarding đang tắt và cgroup driver sai. `apt-mark showhold` không in gì, vậy không package nào được hold. Sửa cả ba:
+
+```bash
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/k8s.conf
+sudo sysctl --system
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sudo systemctl restart containerd
+sudo apt-mark hold kubelet kubeadm kubectl
+sudo reboot
+```
+
+Đăng nhập lại vào `worker1` và chạy lại các phép kiểm tra:
+
+```bash
+swapon --show
+sysctl net.ipv4.ip_forward
+systemctl is-active containerd
+grep SystemdCgroup /etc/containerd/config.toml
+apt-mark showhold
+```
+
+```text
+net.ipv4.ip_forward = 1
+active
+            SystemdCgroup = true
+kubeadm
+kubectl
+kubelet
+```
+
+Lỗi thường gặp là chỉ chạy `sudo sysctl -w net.ipv4.ip_forward=1`. Lệnh này sửa hệ thống đang chạy, nhưng sau khi reboot giá trị lại là `0`.
 
 </Solution>
 
@@ -308,8 +396,8 @@ Trên `worker1` và `worker2`, chạy các lệnh giống vậy trừ lệnh cu�
 
 ## Tóm tắt
 
-- Cluster của khóa học gồm các máy `cp1`, `worker1` và `worker2`. Tên `k8s-api` là endpoint cố định của API.
-- Mỗi máy cần hostname, MAC address và `product_uuid` riêng, các port đã mở, swap đã tắt và `net.ipv4.ip_forward = 1`.
-- containerd chạy với `SystemdCgroup = true`. Kubelet tự phát hiện cgroup driver từ containerd.
-- kubeadm, kubelet và kubectl được cài từ `pkgs.k8s.io/core:/stable:/v1.37/` và được hold ở version đã cài.
-- Bài tiếp theo: [tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+- Cluster của khóa học gồm `cp1`, `worker1` và `worker2`. Tên `k8s-api` trỏ tới API server, lúc này là `cp1`.
+- Mỗi máy cần hostname riêng, swap đã tắt và `net.ipv4.ip_forward = 1`. File trong `/etc/sysctl.d/` giữ giá trị này sau khi reboot.
+- containerd chạy với `SystemdCgroup = true`. Kubelet tự lấy cgroup driver từ containerd.
+- kubeadm, kubelet và kubectl đến từ repository `v1.37` của `pkgs.k8s.io` và được hold.
+- `kubeadm init phase preflight` cho biết máy đã sẵn sàng hay chưa. Bài tiếp theo: [tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).

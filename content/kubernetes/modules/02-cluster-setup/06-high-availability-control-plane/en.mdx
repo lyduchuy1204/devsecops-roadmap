@@ -1,157 +1,233 @@
 ---
 title: High Availability Control Plane
-description: Run three control plane nodes behind a load balancer with kubeadm. Compare stacked and external etcd, understand quorum, join control plane nodes, and check etcd members.
+description: Build a kind cluster with three control plane nodes, see that it survives the loss of one node but not of two, and learn how to add control plane nodes with kubeadm.
 ---
 
-The cluster from [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) has one control plane node. If the disk of `cp1` dies without an etcd backup, the cluster is lost. A highly available (HA) control plane runs the API server, the scheduler, the controller manager, and etcd on three machines, so one machine can fail.
+The cluster of [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) has only one control plane node. When `cp1` stops, the Pods on the workers keep running, but `kubectl` fails, and nothing is created or repaired any more.
 
-## Why one control plane node is not enough
+A control plane with **high availability** (HA) runs on three machines and survives the loss of one. In this lesson you build such a control plane on your own computer and break it. Then you learn the kubeadm commands that add control plane nodes to a real cluster, a job that the CKA exam can ask for.
 
-The workloads on the workers keep running when the only control plane node is down. But nothing manages them: `kubectl` fails, failed Pods are not replaced, new Pods are not scheduled, and nodes cannot join. With three control plane nodes and a load balancer, clients do not notice the loss of one node.
+## Three nodes, one address
 
-## Two topologies
+<Diagram name="ha-load-balancer" />
 
-kubeadm supports two layouts. In both, every control plane node runs `kube-apiserver`, `kube-scheduler`, and `kube-controller-manager`, and the workers reach the API servers through a load balancer.
+Read the diagram from top to bottom:
 
-<Figure
-  src="/images/kubernetes/official/kubeadm-ha-topology-stacked-etcd.svg"
-  alt="Stacked etcd topology: three control plane nodes behind a load balancer. Each node runs kube-apiserver, kube-scheduler, kube-controller-manager, and a local etcd member. Worker nodes connect to the load balancer."
-  caption="Stacked etcd: each control plane node also runs an etcd member"
-  source="Kubernetes documentation: Options for Highly Available Topology"
-  sourceUrl="https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/"
-/>
+1. kubectl and the kubelets know only one address. At this address there is a **load balancer**, and it sends every request to an API server that works.
+2. Every control plane node has an API server, a scheduler, a controller manager, and an etcd member.
+3. Every API server talks only to the etcd member on its own node. The three etcd members hold the same data.
 
-In the **stacked** topology, each control plane node runs a local etcd member. Its API server talks only to this local member. This is the kubeadm default: `kubeadm init` and `kubeadm join --control-plane` create the etcd member automatically.
+This layout is called **stacked etcd**, and it is the default of kubeadm. The other one, **external etcd**, runs etcd on separate machines:
+
+| | Stacked etcd | External etcd |
+| --- | --- | --- |
+| Minimum number of machines | 3 | 6 |
+| When one machine fails | You lose one API server and one etcd member | You lose only one of them |
+| Who builds etcd | kubeadm | You build it, then name it in the kubeadm config file |
+
+<More title="A picture of external etcd">
 
 <Figure
   src="/images/kubernetes/official/kubeadm-ha-topology-external-etcd.svg"
-  alt="External etcd topology: three control plane nodes behind a load balancer and a separate cluster of three etcd hosts. Every API server talks to the etcd cluster."
+  alt="Three control plane nodes behind a load balancer. All API servers talk to a separate cluster of three etcd hosts."
   caption="External etcd: etcd runs on its own hosts"
   source="Kubernetes documentation: Options for Highly Available Topology"
   sourceUrl="https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/"
 />
 
-In the **external** topology, etcd runs on separate hosts, and every API server talks to the etcd cluster.
+</More>
 
-| | Stacked etcd | External etcd |
-| --- | --- | --- |
-| Minimum hosts for the control plane | 3 | 6 (3 control plane + 3 etcd) |
-| Setup | Simple, kubeadm creates etcd | You set up etcd first and give kubeadm the endpoints and certificates in a config file |
-| Loss of one machine | Lose one API server and one etcd member together | Lose only one API server or one etcd member |
-| Cost and management | Fewer machines | Twice as many machines |
-| Typical use | Most clusters, including the CKA labs | Large clusters where etcd needs its own resources |
+## Why three nodes
 
-This lesson builds the stacked topology.
+etcd writes data only when the majority of its members agrees. This majority is the **quorum**. Without a quorum, etcd stops writes and also reads, and the API server cannot do anything any more.
 
-## etcd quorum
-
-etcd uses the Raft protocol. A write succeeds only when a majority of members (the quorum) agrees. If the cluster loses its quorum, etcd stops accepting writes. Normal reads fail too, because they also need the majority. The API server can then no longer do its work.
-
-| etcd members | Majority | Failures tolerated |
+| Members | Quorum | Members that may fail |
 | --- | --- | --- |
 | 1 | 1 | 0 |
-| 2 | 2 | 0 |
 | 3 | 2 | 1 |
-| 4 | 3 | 1 |
 | 5 | 3 | 2 |
 
-Use an odd number of members. A fourth member does not tolerate more failures than three, but it adds one more machine that can fail. Three members are the minimum for HA, and five members tolerate two failures. More than seven members slow down writes, because each write goes to every member.
+Use an odd number. Four members need a quorum of three, so they still survive the loss of only one member, and you pay for one more machine.
 
-## The load balancer
+## Several schedulers, one leader
 
-All nodes and clients use one address for the API: the control plane endpoint. In the course cluster this is `k8s-api:6443`. A TCP load balancer behind this name sends traffic to all healthy API servers.
+All three API servers work at the same time. The scheduler and the controller manager do not: if two schedulers worked at once, they would make every decision twice. So only one scheduler and one controller manager work. Each of them is called the **leader**, and the other copies wait.
 
-<Diagram name="ha-load-balancer" />
-
-Requirements from the official guide:
-
-- The load balancer forwards TCP and does not end TLS. The API servers handle TLS themselves.
-- It checks the health of each API server on port 6443 and sends traffic only to healthy ones.
-- It can reach all control plane nodes on port 6443 and accepts traffic on its own listening port.
-- Its address always matches the `controlPlaneEndpoint` of kubeadm.
-
-The lab uses one HAProxy host, `lb`, at `10.0.0.10`. A single load balancer is itself a single point of failure. Production setups run two or more HAProxy hosts, and **keepalived** moves a virtual IP between them. Another choice is **kube-vip**, a static Pod on each control plane node that does both jobs. In a cloud, use the TCP load balancer of the provider.
-
-This lesson needs three more machines. Create `cp2` and `cp3` like `cp1`, and prepare them in the same way as in the lesson [Prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes). For `lb`, 1 CPU and 1 GB of RAM are enough, and it needs no Kubernetes packages. All six machines need 11 GB of RAM. If your computer does not have enough, read this lesson carefully and skip the lab. The next lessons need only `cp1`, `worker1`, and `worker2`. If your addresses are different, replace `10.0.0.10` to `10.0.0.13` in every file and command of this lesson.
-
-The HAProxy configuration of `lb` is a short form of the example of the kubeadm project:
-
-```text title="/etc/haproxy/haproxy.cfg"
-global
-    log stdout format raw local0
-    daemon
-
-defaults
-    mode tcp
-    log global
-    option tcplog
-    option dontlognull
-    option redispatch
-    retries 1
-    timeout queue 20s
-    timeout connect 5s
-    timeout client 35s
-    timeout server 35s
-    timeout check 10s
-
-frontend apiserver
-    bind *:6443
-    default_backend apiserverbackend
-
-backend apiserverbackend
-    option httpchk
-    http-check connect ssl
-    http-check send meth GET uri /healthz
-    http-check expect status 200
-    balance roundrobin
-    server cp1 10.0.0.11:6443 check verify none
-    server cp2 10.0.0.12:6443 check verify none
-    server cp3 10.0.0.13:6443 check verify none
-```
-
-Only four places are important:
-
-- `mode tcp` forwards the TLS traffic and does not decrypt it.
-- `bind *:6443` is the port on which the load balancer listens.
-- The three `server` lines list the API servers. `check` turns on the health check for each one.
-- The `http-check` lines define this check: a request to `/healthz` over HTTPS must return the status 200. `/healthz` is the older endpoint that the kubeadm example still uses. You can use `/readyz` in its place.
-
-On `lb`, install HAProxy with `sudo apt-get install -y haproxy` (`sudo dnf install -y haproxy` on RHEL-based systems) and save this file. On RHEL-based systems, SELinux does not allow HAProxy to use port 6443, so run `sudo setsebool -P haproxy_connect_any 1` first. Then check the file and restart the service. `enable --now` is not enough, because Debian and Ubuntu start HAProxy with the default file during the installation:
+They agree with an object of the kind **Lease**, which is like a sign with the name of the person on duty. The leader writes its name on it and renews it every few seconds. If the leader does not renew it for 15 seconds, another copy writes its own name and takes over. The practice cluster has these Leases, too:
 
 ```bash
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-sudo systemctl enable haproxy
-sudo systemctl restart haproxy
+kubectl get leases -n kube-system
 ```
 
-The check prints `Configuration file is valid`. Then change `/etc/hosts` on every machine so that `k8s-api` points to the load balancer:
-
-```text title="/etc/hosts"
-10.0.0.10 k8s-api
-10.0.0.11 cp1
-10.0.0.12 cp2
-10.0.0.13 cp3
-10.0.0.21 worker1
-10.0.0.22 worker2
+```text
+NAME                                   HOLDER                                                                      AGE
+apiserver-c7uylvfxlbqccnk6myfkwetzze   apiserver-c7uylvfxlbqccnk6myfkwetzze_6e95bc59-2622-40a4-870e-1f1f2430316c   61s
+kube-controller-manager                kind-control-plane_bc9399d5-8a47-4682-b15a-9ad4938bb397                     59s
+kube-scheduler                         kind-control-plane_25e63978-9e5d-47c5-9698-50665355e5da                     57s
 ```
 
-Test the path through the load balancer from any node:
+The column `HOLDER` begins with the name of the node of the leader. The Lease of an API server only says that this server is there.
+
+## Ask etcd about its members
+
+Before you build the cluster with three nodes, try the command on the practice cluster. The etcd image contains `etcdctl`, the client of etcd. etcd accepts only connections with a certificate, so the command needs three files from `/etc/kubernetes/pki/etcd`:
 
 ```bash
-nc -zv -w 2 k8s-api 6443
+kubectl -n kube-system exec etcd-kind-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  member list -w table
 ```
 
-Before any API server runs, HAProxy accepts the connection and closes it, because no backend is healthy. Other load balancers can answer with `connection refused`. Both results are fine at this point. A timeout means that this node cannot reach the load balancer: check the `k8s-api` entry and the firewall.
+The table has one line, because this cluster has one member. Replace the last line of the command to ask something else:
 
-## Build a new HA cluster
+- `endpoint status --cluster -w table` shows which member is the leader of etcd, in the column `IS LEADER`. etcd elects this leader itself and does not use a Lease.
+- `endpoint health --cluster` shows which members still answer.
 
-Follow these steps when no cluster exists yet. If the cluster of the previous lesson already runs, use the next section, "Make an existing cluster HA".
+## Break a control plane on your computer
 
-<Steps>
+<Lab title="Lose one and then two control plane nodes">
 
-### Initialize the first control plane node with uploaded certificates
+This lab runs on your computer, next to the practice cluster, and needs about 2 GB of free RAM. kind puts a load balancer in front of the control plane nodes by itself.
 
-On `cp1`:
+Every kind node is a container. `docker pause` freezes all processes in a container, like a machine that hangs. `docker unpause` lets it run again. Do not use `docker stop`: after a start, the node can get another IP address, and etcd does not recognize the member any more.
+
+1. Create the cluster `ha` with three control plane nodes and one worker.
+2. Find the three API servers, the three etcd members, and the node that holds the Lease of the scheduler.
+3. Create the Deployment `web` with the image `nginx:1.29` and 2 replicas.
+4. Pause the node that holds the Lease. Prove that `kubectl` can still read and write, and that another node holds the Lease now.
+5. Pause one more control plane node. What does `kubectl` answer? Do the containers of `web` still run?
+6. Let both nodes run again, wait until the cluster has recovered, and delete it.
+
+<Solution>
+
+Create the cluster from a config file:
+
+```yaml title="kind-ha.yaml"
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ha
+nodes:
+- role: control-plane
+- role: control-plane
+- role: control-plane
+- role: worker
+```
+
+```bash
+kind create cluster --config kind-ha.yaml --wait 5m
+kubectl get nodes
+docker ps --filter name=ha-external-load-balancer
+```
+
+kind changes the current context to `kind-ha`. The container `ha-external-load-balancer` is the load balancer. Look at the API servers and the etcd members:
+
+```bash
+kubectl -n kube-system get pods -l component=kube-apiserver -o wide
+kubectl -n kube-system exec etcd-ha-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint status --cluster -w table
+kubectl get leases kube-scheduler kube-controller-manager -n kube-system
+```
+
+You see three API server Pods on three nodes, and three lines for etcd. Usually `ha-control-plane` holds both Leases, because this node started first:
+
+```text
+NAME                      HOLDER                                                  AGE
+kube-scheduler            ha-control-plane_6b4fee33-7c32-4685-9573-3ca36c7c807d   53s
+kube-controller-manager   ha-control-plane_59ed5a95-89be-454c-9320-7bcc8399d0b4   53s
+```
+
+Create the application:
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment web
+```
+
+Break the node of the leader, then try to read and to write. If your column `HOLDER` names another node, pause that node:
+
+```bash
+docker pause ha-control-plane
+sleep 30
+kubectl get nodes
+kubectl create configmap still-works
+kubectl get leases kube-scheduler kube-controller-manager -n kube-system
+```
+
+The load balancer needs about ten seconds to notice the broken API server. During this time a command can end with a timeout. After that all commands work, because two of three members are still a quorum. About one minute later, `ha-control-plane` becomes `NotReady`.
+
+Now the column `HOLDER` names another node, because a copy that was waiting there took over. You did not have to do anything. The two Leases can be on two different nodes.
+
+Break the second node:
+
+```bash
+docker pause ha-control-plane3
+kubectl get nodes --request-timeout=20s
+docker exec ha-worker crictl ps --name nginx
+```
+
+```text
+Unable to connect to the server: context deadline exceeded
+```
+
+The part after the colon can be different, but it is always about a timeout. One of three members is not a majority. etcd stops, so the last API server does not answer either. But the list on the worker still has two `nginx` containers that are `Running`. The loss of the control plane does not stop an application, there is only nothing left that manages it.
+
+Let both nodes run again:
+
+```bash
+docker unpause ha-control-plane ha-control-plane3
+sleep 20
+kubectl wait --for=condition=Ready node --all --timeout=120s
+kubectl get configmap still-works
+```
+
+The ConfigMap is still there, and the cluster works again without a repair. Delete the cluster and go back to the practice cluster:
+
+```bash
+kind delete cluster --name ha
+kubectl config use-context kind-kind
+```
+
+</Solution>
+
+</Lab>
+
+## Add a control plane node with kubeadm
+
+On real machines you add a control plane node almost like a worker. Two things are different:
+
+- The cluster must have been created with `--control-plane-endpoint`. The course cluster uses `k8s-api:6443`.
+- The new node needs the shared certificates of the control plane, for example the key of the cluster CA. kubeadm encrypts them, stores them in the Secret `kubeadm-certs`, and gives you a **certificate key** to decrypt them.
+
+You need three commands. The first two run on `cp1`:
+
+```bash
+sudo kubeadm init phase upload-certs --upload-certs
+sudo kubeadm token create --print-join-command --certificate-key <key>
+```
+
+The first command uploads the certificates and prints the certificate key. The second takes this key and prints the complete join command. Run this join command on the new node, and add the address of the node itself:
+
+```bash
+sudo kubeadm join k8s-api:6443 --token <token> \
+  --discovery-token-ca-cert-hash sha256:<hash> \
+  --control-plane --certificate-key <key> \
+  --apiserver-advertise-address=10.0.0.12
+```
+
+`--control-plane` is the difference from the join command of a worker. kubeadm creates the API server, the scheduler, and the controller manager, and it adds an etcd member. Join one node at a time, and wait until it is `Ready` before you join the next one.
+
+<Callout type="warning" title="The certificate key expires after two hours">
+After two hours the Secret `kubeadm-certs` is deleted, and a control plane join fails. Run `sudo kubeadm init phase upload-certs --upload-certs` again to get a new key. Everyone who has this key can get the key of the cluster CA, so protect it like a password.
+</Callout>
+
+If you know from the beginning that the cluster will have several control plane nodes, add `--upload-certs` to `kubeadm init`. Then the output of `init` already has both join commands, one for control plane nodes and one for workers:
 
 ```bash
 sudo kubeadm init \
@@ -163,29 +239,125 @@ sudo kubeadm init \
   --kubernetes-version=v1.37.4
 ```
 
-`--upload-certs` encrypts the certificates that all control plane nodes share (the cluster CA, the etcd CA, the front-proxy CA, and the service account keys) and stores them in the Secret `kubeadm-certs` in `kube-system`. The output prints a certificate key and two join commands:
+## The load balancer on real machines
 
-```text
-You can now join any number of control-plane nodes running the following command on each as root:
+kubeadm does not build the load balancer. You build it before you add nodes, and it must:
 
-  kubeadm join k8s-api:6443 --token <token> \
-        --discovery-token-ca-cert-hash sha256:<hash> \
-        --control-plane --certificate-key <key>
+- forward TCP as it is, without decrypting TLS,
+- send requests only to API servers that are healthy on port 6443,
+- have the address to which `controlPlaneEndpoint` points, here `k8s-api`.
 
-Please note that the certificate-key gives access to cluster sensitive data, keep it secret!
-As a safeguard, uploaded-certs will be deleted in two hours; If necessary, you can use
-"kubeadm init phase upload-certs --upload-certs" to reload certs afterward.
+This course uses HAProxy on a machine with the name `lb`. This file is a short form of the example of the kubeadm project:
+
+```text title="/etc/haproxy/haproxy.cfg" {5,12,17-20,22-24}
+global
+    daemon
+
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 35s
+    timeout server 35s
+    timeout check 10s
+
+frontend apiserver
+    bind *:6443
+    default_backend apiserverbackend
+
+backend apiserverbackend
+    balance roundrobin
+    option httpchk
+    http-check connect ssl
+    http-check send meth GET uri /healthz
+    http-check expect status 200
+
+    server cp1 10.0.0.11:6443 check verify none
+    server cp2 10.0.0.12:6443 check verify none
+    server cp3 10.0.0.13:6443 check verify none
 ```
 
-With a config file, put the key in the field `certificateKey` of `InitConfiguration` and `JoinConfiguration`. The flags `--config` and `--certificate-key` cannot be mixed.
+- `mode tcp` forwards the traffic without decrypting it.
+- `bind *:6443` is the port on which the load balancer listens.
+- The `http-check` lines ask for `/healthz` on every API server. A server that does not return 200 gets no requests.
+- Every `server` line is one API server.
 
-### Install the network plugin
+<More title="HAProxy on RHEL and Rocky Linux">
 
-Set up kubectl as in the previous lesson and install Calico with the same three `kubectl create -f` commands. Wait until `cp1` is `Ready` before you join more control plane nodes.
+Install it with `sudo dnf install -y haproxy`. SELinux does not allow HAProxy to use port 6443, so run `sudo setsebool -P haproxy_connect_any 1` before you start the service.
 
-### Join cp2 and cp3 as control plane nodes
+</More>
 
-On `cp2`, run the control plane join command as root. Add the address of this node:
+A single load balancer can fail, too. Production clusters use the load balancer of a cloud, or two HAProxy machines that share one IP address with the tool **keepalived**.
+
+## Remove a control plane node
+
+| State of `cp2` | What to do |
+| --- | --- |
+| It still boots | Run `sudo kubeadm reset` on `cp2`. This also removes its etcd member. |
+| It does not boot | Get the ID from `etcdctl member list`, then run `etcdctl member remove <id>` on a node that works. |
+
+In both cases, also run `kubectl delete node cp2`. Then join a new node as shown above. If you use the same machine again, delete its old data before the join with `sudo rm -rf /etc/cni/net.d /var/lib/etcd`, and restart containerd.
+
+`member remove` can report `context deadline exceeded` when a node has just failed. Look at `member list` again, because the member is usually removed.
+
+<Callout type="exam">
+Remember the order: `kubeadm init phase upload-certs --upload-certs`, `kubeadm token create --print-join-command --certificate-key <key>`, then the join command on the new node. The page "Creating Highly Available Clusters with kubeadm" has all these commands. Three etcd members survive one failure, five members survive two.
+</Callout>
+
+## Practice on real machines
+
+<Lab title="Add cp2 and cp3 to the kubeadm cluster">
+
+This lab needs six virtual machines with 11 GB of RAM in total. If your computer does not have enough, read the solution and go on. The next lessons need only `cp1`, `worker1`, and `worker2`.
+
+The cluster of the previous lesson runs. Add three machines: `lb` (`10.0.0.10`), `cp2` (`10.0.0.12`), and `cp3` (`10.0.0.13`).
+
+1. Set up HAProxy on `lb` with the three control plane nodes as servers.
+2. Point the name `k8s-api` to `lb` on every node.
+3. Join `cp2`, and then `cp3`, as control plane nodes.
+4. Prove that the cluster has three control plane nodes and three etcd members.
+
+<Solution>
+
+Create the three machines. Then prepare `cp2` and `cp3` with the seven steps of [Prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes):
+
+```bash
+multipass launch 24.04 --name lb --zone zone1 --cpus 1 --memory 1G --disk 10G
+multipass launch 24.04 --name cp2 --zone zone1 --cpus 2 --memory 2G --disk 20G
+multipass launch 24.04 --name cp3 --zone zone1 --cpus 2 --memory 2G --disk 20G
+```
+
+On `lb`, run `sudo apt-get update` and `sudo apt-get install -y haproxy`. Save the configuration file above to `/etc/haproxy/haproxy.cfg` with your addresses. Check the file and restart the service:
+
+```bash
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+sudo systemctl restart haproxy
+systemctl is-active haproxy
+```
+
+The first command reports no error, and the last one prints `active`. On all five nodes, change the address of `k8s-api`:
+
+```bash
+sudo sed -i 's/^.* k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
+getent hosts k8s-api
+```
+
+On `cp1`, test the way through the load balancer. Then restart kube-proxy, because its Pods read `/etc/hosts` of the node only when they start:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system rollout restart daemonset kube-proxy
+kubectl -n kube-system rollout status daemonset kube-proxy
+```
+
+Still on `cp1`, upload the certificates and print the join command:
+
+```bash
+sudo kubeadm init phase upload-certs --upload-certs
+sudo kubeadm token create --print-join-command --certificate-key <key>
+```
+
+On `cp2`, run the printed command and add the address of the node:
 
 ```bash
 sudo kubeadm join k8s-api:6443 --token <token> \
@@ -194,49 +366,11 @@ sudo kubeadm join k8s-api:6443 --token <token> \
   --apiserver-advertise-address=10.0.0.12
 ```
 
-`--control-plane` tells kubeadm to create a new control plane instance. `--certificate-key` lets it download and decrypt the shared certificates from `kubeadm-certs`. kubeadm then creates the certificates of this node, writes the static Pod manifests, and adds a local etcd member. The new member starts as a non-voting learner and becomes a voting member when it has caught up. Wait until `cp2` is `Ready`, then join `cp3` the same way with `--apiserver-advertise-address=10.0.0.13`. Join control plane nodes one at a time.
-
-### Join the workers and spread CoreDNS
-
-Join `worker1` and `worker2` with the worker join command, without `--control-plane`. The CoreDNS Pods probably all started on the first node. Spread them out:
+When `cp2` is `Ready`, do the same on `cp3` with `--apiserver-advertise-address=10.0.0.13`. Check the result on `cp1`:
 
 ```bash
-kubectl -n kube-system rollout restart deployment coredns
-kubectl get nodes
-```
-
-</Steps>
-
-## Make an existing cluster HA
-
-The cluster of the previous lesson was created with `--control-plane-endpoint=k8s-api:6443`, so you can extend it. First set up the load balancer with `cp1` as a backend and point `k8s-api` to `10.0.0.10` on every machine.
-
-Then restart kube-proxy. Its Pods use the network of the host, and the kubelet copies `/etc/hosts` into such a Pod only when the container starts. Without a restart, every kube-proxy keeps the old address of `k8s-api` and loses the API server when `cp1` fails:
-
-```bash
-kubectl -n kube-system rollout restart daemonset kube-proxy
-kubectl -n kube-system rollout status daemonset kube-proxy
-```
-
-On `cp1`, upload the certificates and print a control plane join command:
-
-```bash
-sudo kubeadm init phase upload-certs --upload-certs
-sudo kubeadm token create --print-join-command --certificate-key <key-from-the-first-command>
-```
-
-The first command prints a new certificate key. The second prints a join command with a new token and `--control-plane --certificate-key`. Run it on `cp2` and `cp3` as shown above.
-
-<Callout type="warning" title="The certificate key expires after two hours">
-The Secret `kubeadm-certs` and its decryption key are deleted after two hours. If a control plane join fails with an error about the certificate key or the `kubeadm-certs` Secret, run `sudo kubeadm init phase upload-certs --upload-certs` again on a working control plane node. It creates a new key. The key gives access to the cluster CA keys, so treat it like a password.
-</Callout>
-
-## Check etcd members and the leader
-
-`etcdctl` is the client of etcd. Run it inside the etcd container on any control plane node. The part `$(sudo crictl ps --name etcd -q)` returns the ID of this container. etcd accepts only TLS connections, so the command needs the CA (`--cacert`), a client certificate (`--cert`), and its key (`--key`):
-
-```bash
-sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
+kubectl get nodes -l node-role.kubernetes.io/control-plane
+kubectl -n kube-system exec etcd-cp1 -- etcdctl \
   --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
@@ -244,110 +378,9 @@ sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
   member list -w table
 ```
 
-The output looks similar to this. kubeadm names each member after its node:
+You see three nodes and three members with the status `started`.
 
-```text
-┌──────────────────┬─────────┬──────┬────────────────────────┬────────────────────────┬────────────┐
-│        ID        │ STATUS  │ NAME │       PEER ADDRS       │      CLIENT ADDRS      │ IS LEARNER │
-├──────────────────┼─────────┼──────┼────────────────────────┼────────────────────────┼────────────┤
-│ 2d525f28ba4fb678 │ started │  cp3 │ https://10.0.0.13:2380 │ https://10.0.0.13:2379 │      false │
-│ b7174619c4344ace │ started │  cp2 │ https://10.0.0.12:2380 │ https://10.0.0.12:2379 │      false │
-│ cebdf10928a06f3c │ started │  cp1 │ https://10.0.0.11:2380 │ https://10.0.0.11:2379 │      false │
-└──────────────────┴─────────┴──────┴────────────────────────┴────────────────────────┴────────────┘
-```
-
-To find the leader, replace `member list -w table` with `endpoint status --cluster -w table`. The command asks every member and shows the column `IS LEADER`, which is `true` for exactly one member. Use `endpoint health --cluster` to check that all members answer.
-
-The scheduler and the controller manager also run on all three nodes, but only one instance of each is active. They elect a leader with a Lease object:
-
-```bash
-kubectl -n kube-system get lease kube-scheduler kube-controller-manager
-```
-
-The `HOLDER` column shows which node holds each Lease.
-
-## When a control plane node fails
-
-Assume that `cp2` loses power:
-
-- The load balancer health check fails for `cp2`, and HAProxy sends API traffic only to `cp1` and `cp3`.
-- etcd still has two of three members, which is a quorum. Reads and writes continue. A new etcd leader is elected if `cp2` was the leader.
-- If `cp2` held the scheduler or controller manager Lease, the Lease expires, and an instance on another node takes over.
-- `cp2` becomes `NotReady`, and its Pods (not the static Pods and not the Pods of a DaemonSet) are evicted after the default toleration of five minutes. Their controllers create new Pods on other nodes.
-
-If a second control plane node fails, etcd loses its quorum. The last API server cannot read from or write to etcd, its health check fails, and HAProxy has no healthy backend left. `kubectl` does not work until a member comes back. Containers that already run on the workers keep running.
-
-To remove a broken control plane node for good, run `kubeadm reset` on it if it still boots, which also removes its etcd member. Otherwise remove the member with `etcdctl member remove <id>`. In both cases, delete the Node object with `kubectl delete node` and then join a replacement.
-
-<Callout type="exam">
-For the CKA exam, know the HA commands by heart: `kubeadm init --control-plane-endpoint ... --upload-certs`, `kubeadm join ... --control-plane --certificate-key ...`, and `kubeadm init phase upload-certs --upload-certs` when the key expired. Remember that three etcd members tolerate one failure and five tolerate two.
-</Callout>
-
-## Practice
-
-<Lab title="Add cp2 and cp3 to the existing cluster">
-
-The cluster from the previous lesson runs with `cp1`, `worker1`, and `worker2`. It was created with `--control-plane-endpoint=k8s-api:6443`. The machines `cp2` (`10.0.0.12`) and `cp3` (`10.0.0.13`) are prepared like `cp1`. HAProxy runs on `lb` (`10.0.0.10`) with all three control plane nodes as backends.
-
-Make the control plane highly available:
-
-1. Point `k8s-api` to the load balancer on all machines.
-2. Join `cp2` and then `cp3` as control plane nodes.
-3. Prove that the cluster has three control plane nodes and three etcd members.
-4. Write down how many control plane nodes may fail before etcd loses its quorum.
-
-<Solution>
-
-On every machine, change the address in the `k8s-api` line of `/etc/hosts`:
-
-```bash
-sudo sed -i 's/^.* k8s-api$/10.0.0.10 k8s-api/' /etc/hosts
-getent hosts k8s-api
-```
-
-The certificate of the API server contains the name `k8s-api`, so clients keep trusting it when the name points to the load balancer. On `cp1`, test the path through the load balancer, then restart kube-proxy so that it uses the new address too:
-
-```bash
-kubectl get nodes
-kubectl -n kube-system rollout restart daemonset kube-proxy
-kubectl -n kube-system rollout status daemonset kube-proxy
-```
-
-On `cp1`, upload the certificates and create a control plane join command:
-
-```bash
-sudo kubeadm init phase upload-certs --upload-certs
-sudo kubeadm token create --print-join-command --certificate-key <key>
-```
-
-On `cp2`, run the printed command with the node address, and wait for `Ready`:
-
-```bash
-sudo kubeadm join k8s-api:6443 --token <token> \
-  --discovery-token-ca-cert-hash sha256:<hash> \
-  --control-plane --certificate-key <key> \
-  --apiserver-advertise-address=10.0.0.12
-```
-
-Repeat on `cp3` with `--apiserver-advertise-address=10.0.0.13`. If more than two hours passed since the upload, run the two commands on `cp1` again first.
-
-Verify:
-
-```bash
-kubectl get nodes -l node-role.kubernetes.io/control-plane
-kubectl -n kube-system get pods -l component=etcd -o wide
-sudo crictl exec $(sudo crictl ps --name etcd -q) etcdctl \
-  --endpoints=https://127.0.0.1:2379 \
-  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
-  --cert=/etc/kubernetes/pki/etcd/server.crt \
-  --key=/etc/kubernetes/pki/etcd/server.key \
-  endpoint status --cluster -w table
-kubectl -n kube-system rollout restart deployment coredns
-```
-
-You see three control plane nodes, three `etcd-cp*` Pods, and three etcd endpoints with one leader. Three members have a majority of two, so the cluster tolerates the failure of one control plane node.
-
-The next lessons need only `cp1`, `worker1`, and `worker2`. To get the memory back, run `sudo kubeadm reset` on `cp3`, then on `cp2`, and delete both Node objects with `kubectl delete node cp3 cp2`. Keep `lb` running, because the name `k8s-api` points to it.
+To get the RAM back, run `sudo kubeadm reset` on `cp3`, then on `cp2`, and delete both nodes with `kubectl delete node cp3 cp2`. Keep `lb` running, because the name `k8s-api` points to it.
 
 </Solution>
 
@@ -355,8 +388,9 @@ The next lessons need only `cp1`, `worker1`, and `worker2`. To get the memory ba
 
 ## Summary
 
-- An HA control plane runs three or more control plane nodes behind a TCP load balancer at the `controlPlaneEndpoint`, here `k8s-api:6443`.
-- Stacked etcd (the kubeadm default) puts an etcd member on each control plane node. External etcd needs separate etcd hosts but separates the failures.
-- etcd needs a majority: three members tolerate one failure, five tolerate two. Use an odd number.
-- `kubeadm init --upload-certs` and `kubeadm join --control-plane --certificate-key` share the certificates. The key expires after two hours, and `kubeadm init phase upload-certs --upload-certs` creates a new one.
+- An HA control plane has three nodes behind a load balancer. All clients use only one address, the `controlPlaneEndpoint`.
+- etcd needs the majority of its members: three members survive one failure, five members survive two.
+- Without a quorum, `kubectl` does not work, but the containers on the workers keep running.
+- All API servers work at the same time. The scheduler and the controller manager have only one leader each, and a Lease in `kube-system` shows its node.
+- To add a control plane node: `upload-certs`, `token create --print-join-command --certificate-key`, then `kubeadm join --control-plane`. The certificate key expires after two hours.
 - `etcdctl member list` and `endpoint status --cluster` show the members and the leader. Next: [upgrade the cluster](/learn/kubernetes/cluster-setup/cluster-upgrade).

@@ -3,53 +3,27 @@ title: "kubeadm: Create the Cluster"
 description: Run kubeadm init on cp1, install the Calico network plugin, join two workers, and test the cluster. Join a worker with other package versions, and reset a node.
 ---
 
-The three machines from [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) have containerd, kubeadm, kubelet, and kubectl v1.37. Now `kubeadm init` turns `cp1` into a control plane node, a network plugin connects the Pods, and `kubeadm join` adds `worker1` and `worker2`.
+The three machines from [the previous lesson](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes) have containerd, kubeadm, kubelet, and kubectl v1.37. This lesson turns them into a cluster, in three parts:
 
-## How init and join work
+1. `kubeadm init` on `cp1` creates the control plane.
+2. A network plugin lets the Pods talk to each other.
+3. `kubeadm join` on `worker1` and `worker2` brings these two machines into the cluster.
 
 <Diagram name="init-and-join" />
 
-`kubeadm init` runs these phases in order. You can list them with `kubeadm init --help` and run one alone with `kubeadm init phase <name>`.
+## Build the cluster
 
-| Phase | What it does |
-| --- | --- |
-| `preflight` | Checks the machine: CPU, memory, swap, ports, `ip_forward`, container runtime. Errors stop init. |
-| `certs` | Creates the certificates in `/etc/kubernetes/pki`. The most important one is the cluster CA (certificate authority), which signs the certificates of the components. etcd and the API aggregation layer (front proxy) have their own CA. |
-| `kubeconfig` | Writes `admin.conf`, `super-admin.conf`, `kubelet.conf`, `controller-manager.conf`, and `scheduler.conf` in `/etc/kubernetes`. |
-| `etcd`, `control-plane` | Writes static Pod manifests to `/etc/kubernetes/manifests`. |
-| `kubelet-start` | Writes the kubelet configuration and starts the kubelet, which starts the static Pods. |
-| `wait-control-plane` | Waits until the kubelet, the API server, the controller manager, and the scheduler are healthy. |
-| `upload-config` | Stores the kubeadm `ClusterConfiguration` and the kubelet configuration in ConfigMaps in `kube-system`. |
-| `upload-certs` | Uploads shared certificates to a Secret, only with `--upload-certs`. Used for a control plane with several nodes. |
-| `mark-control-plane` | Adds the label `node-role.kubernetes.io/control-plane` and the taint `node-role.kubernetes.io/control-plane:NoSchedule` to the node. The taint keeps application Pods off the control plane node. |
-| `bootstrap-token` | Creates the token for `kubeadm join`. A new kubelet uses it to request its first certificate (certificate signing request, CSR), and the cluster approves this request automatically. |
-| `kubelet-finalize` | Lets the kubelet renew its client certificate before it expires. |
-| `addon` | Installs CoreDNS and kube-proxy through the API. CoreDNS stays `Pending` until a network plugin runs. |
+<Steps>
 
-## Flags and the config file
+### Write the config file on cp1
 
-The important `kubeadm init` flags:
+`kubeadm init` reads its settings from a file. On `cp1`, save this content as `kubeadm-config.yaml`:
 
-| Flag | Meaning in the course cluster |
-| --- | --- |
-| `--control-plane-endpoint` | Shared address of all control plane nodes: `k8s-api:6443`. Set it now if you may add control plane nodes later. kubeadm cannot turn a cluster created without it into an HA cluster. |
-| `--apiserver-advertise-address` | IP address that this API server announces: `10.0.0.11`. Without it, kubeadm uses the interface of the default route. |
-| `--pod-network-cidr` | Pod address range: `192.168.0.0/16`. It must match the network plugin. The controller manager gives each node a slice of it. |
-| `--service-cidr` | Service range: `10.96.0.0/16`. The default of kubeadm is the larger range `10.96.0.0/12`. |
-| `--cri-socket` | Path to the runtime socket. Needed only when kubeadm finds no runtime or more than one. |
-| `--kubernetes-version` | Version of the control plane, for example `v1.37.4`. kubeadm supports its own minor version and one older. |
-
-A config file can hold the same settings and more. kubeadm uses the API version `kubeadm.k8s.io/v1beta4`. Use one style: `--config` cannot be mixed with most of these flags.
-
-```yaml title="kubeadm-config.yaml"
+```yaml title="kubeadm-config.yaml" {4,8,9,11,12}
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 localAPIEndpoint:
   advertiseAddress: 10.0.0.11
-  bindPort: 6443
-nodeRegistration:
-  name: cp1
-  criSocket: unix:///run/containerd/containerd.sock
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
@@ -58,37 +32,28 @@ controlPlaneEndpoint: k8s-api:6443
 networking:
   podSubnet: 192.168.0.0/16
   serviceSubnet: 10.96.0.0/16
-  dnsDomain: cluster.local
 ```
 
-`InitConfiguration` holds settings for this node only. `ClusterConfiguration` holds settings for the whole cluster. `kubeadm config print init-defaults` prints all fields with their defaults, and `kubeadm config validate --config kubeadm-config.yaml` checks a file before you use it.
+`InitConfiguration` is only for this node. `ClusterConfiguration` is for the whole cluster. The five highlighted fields are your five decisions:
 
-## Build the cluster
+| Field | Meaning |
+| --- | --- |
+| `advertiseAddress` | The IP address of `cp1`. Write the address of your machine. |
+| `kubernetesVersion` | The version of the control plane, the same as the version of the kubeadm package. |
+| `controlPlaneEndpoint` | The name that all nodes use to call the API server. Set it from the beginning: without it, you cannot add control plane nodes later. |
+| `podSubnet` | The address range for Pods. If your machines have addresses such as `192.168.x.x`, write `10.244.0.0/16`. |
+| `serviceSubnet` | The address range for Services. The default `10.96.0.0/12` is larger and also contains addresses such as `10.97.0.245` of a Multipass machine, so the course uses a smaller range. |
 
-<Steps>
+### Run kubeadm init
 
-### Initialize the control plane on cp1
-
-Save the file from the section above as `kubeadm-config.yaml` on `cp1`. Check it and pull the images first. Then run init:
+Check the file, then create the control plane:
 
 ```bash
 sudo kubeadm config validate --config kubeadm-config.yaml
-sudo kubeadm config images pull --config kubeadm-config.yaml
 sudo kubeadm init --config kubeadm-config.yaml
 ```
 
-The same cluster with flags instead of a file:
-
-```bash
-sudo kubeadm init \
-  --control-plane-endpoint=k8s-api:6443 \
-  --apiserver-advertise-address=10.0.0.11 \
-  --pod-network-cidr=192.168.0.0/16 \
-  --service-cidr=10.96.0.0/16 \
-  --kubernetes-version=v1.37.4
-```
-
-After a few minutes the output ends like this. Your token and hash are different:
+The second command runs for one to a few minutes. The output must end like this, with your own token and hash:
 
 ```text
 Your Kubernetes control-plane has initialized successfully!
@@ -99,9 +64,11 @@ kubeadm join k8s-api:6443 --token abcdef.0123456789abcdef \
 	--discovery-token-ca-cert-hash sha256:<hash>
 ```
 
-Save the join command. The token is a secret: anyone who has it can add nodes to your cluster. It expires after 24 hours.
+Save the `kubeadm join` command, you need it for the two workers. The token is a secret and expires after 24 hours.
 
-### Set up kubectl for your user
+### Let kubectl use the new cluster
+
+kubeadm wrote a kubeconfig file with admin rights. Copy it to your home directory, and look at the first node:
 
 ```bash
 mkdir -p $HOME/.kube
@@ -110,20 +77,48 @@ sudo chown $(id -u):$(id -g) $HOME/.kube/config
 kubectl get nodes
 ```
 
-As root you can use `export KUBECONFIG=/etc/kubernetes/admin.conf` instead. `admin.conf` belongs to the group `kubeadm:cluster-admins`, which is bound to the `cluster-admin` ClusterRole. `super-admin.conf` uses the group `system:masters`, which skips authorization. Keep it in a safe place and do not use it every day. More about these files is in [kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
-
-At this point `cp1` is `NotReady` and the CoreDNS Pods are `Pending`. No network plugin is installed yet.
-
 ```text
 NAME   STATUS     ROLES           AGE   VERSION
 cp1    NotReady   control-plane   90s   v1.37.4
 ```
 
+`NotReady` is right at this moment. The cluster has no network plugin yet, so the node cannot take normal Pods, and the CoreDNS Pods are `Pending`.
+
 ### Install the Calico network plugin
 
-A cluster needs exactly one CNI network plugin. This course uses Calico, installed with the Tigera operator, as its documentation shows for Kubernetes 1.36 and later.
+Every cluster needs exactly one network plugin. This course uses Calico. The first file adds the kinds of Calico to the API. The second file installs an **operator**, a controller that installs and manages one application, here Calico. The third file asks the operator to set up Calico.
 
-If your nodes use NetworkManager, as RHEL-based systems do, first tell it to leave the Calico interfaces alone. Run this on every node:
+The third file contains the address range `192.168.0.0/16` for Pods, and this range must be the same as your `podSubnet`. Choose the tab with the `podSubnet` that you used. In the second tab, `sed` changes the range in the file:
+
+<Tabs labels={["192.168.0.0/16", "10.244.0.0/16"]}>
+<Tab>
+
+```bash
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml
+watch kubectl get tigerastatus
+```
+
+</Tab>
+<Tab>
+
+```bash
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
+curl -fsSL https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml | sed 's#192.168.0.0/16#10.244.0.0/16#' > custom-resources.yaml
+kubectl create -f custom-resources.yaml
+watch kubectl get tigerastatus
+```
+
+</Tab>
+</Tabs>
+
+After a few minutes every line has `True` in the column `AVAILABLE`, and `cp1` becomes `Ready`. Before that you can see an error about a webhook, which goes away by itself. Stop `watch` with Ctrl+C.
+
+<More title="Nodes with NetworkManager, for example RHEL and Rocky Linux">
+
+NetworkManager can change the interfaces of Calico. Before you install Calico, run this command on every node, so that NetworkManager leaves them alone:
 
 ```bash
 cat <<EOF | sudo tee /etc/NetworkManager/conf.d/calico.conf
@@ -133,80 +128,52 @@ EOF
 sudo systemctl reload NetworkManager
 ```
 
-Then install Calico. Run the commands where kubectl works, for example on `cp1`:
+</More>
 
-```bash
-kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
-kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/tigera-operator.yaml
-kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml
-watch kubectl get tigerastatus
-```
+### Join the two workers
 
-After a few minutes every row of `tigerastatus` shows `True` in the `AVAILABLE` column, and `cp1` becomes `Ready`. Before that, some rows can show an error about a webhook that refuses the connection. The error goes away when all Calico Pods run. Stop `watch` with Ctrl+C.
-
-The file `custom-resources.yaml` creates an IP pool with `cidr: 192.168.0.0/16`. This value must match `podSubnet` (or `--pod-network-cidr`). If you chose another Pod range, use these two commands instead of the third `kubectl create`:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/custom-resources.yaml | sed 's#192.168.0.0/16#10.244.0.0/16#' > custom-resources.yaml
-kubectl create -f custom-resources.yaml
-```
-
-### Join the workers
-
-On `worker1` and on `worker2`, run the saved command as root:
+Run the join command that you saved on `worker1`, and then on `worker2`:
 
 ```bash
 sudo kubeadm join k8s-api:6443 --token abcdef.0123456789abcdef \
   --discovery-token-ca-cert-hash sha256:<hash>
 ```
 
-The token proves to the API server that the node may join. The CA hash proves to the node that it talks to the right cluster. Then the kubelet sends its certificate signing request and gets its own client certificate.
+Both sides check each other. The token shows the cluster that the node may join. The hash shows the node that it talks to the right cluster. After that, the kubelet of the worker gets its own certificate.
 
-If the token expired or you lost the command, create a new one on `cp1`:
+If you lost the command, or the token has expired, create a new command on `cp1`:
 
 ```bash
 sudo kubeadm token create --print-join-command
-sudo kubeadm token list
 ```
 
-### Verify and label the nodes
+### Check the nodes
 
-A new worker is `NotReady` until its Calico Pod runs. This takes about a minute. Repeat the commands until all nodes are `Ready`:
+Go back to `cp1`. A worker needs about one minute until Calico runs, so repeat the command until all three nodes are `Ready`:
 
 ```bash
 kubectl get nodes -o wide
-kubectl get pods -n kube-system -o wide
 ```
 
 ```text
-NAME      STATUS   ROLES           AGE   VERSION
-cp1       Ready    control-plane   12m   v1.37.4
-worker1   Ready    <none>          2m    v1.37.4
-worker2   Ready    <none>          2m    v1.37.4
+NAME      STATUS   ROLES           AGE   VERSION   INTERNAL-IP
+cp1       Ready    control-plane   12m   v1.37.4   10.0.0.11
+worker1   Ready    <none>          2m    v1.37.4   10.0.0.21
+worker2   Ready    <none>          2m    v1.37.4   10.0.0.22
 ```
 
-The output above is shortened. With `-o wide` you also see the column `INTERNAL-IP`. Check that every node shows its own address from `10.0.0.0/24`. A different address means that the kubelet picked another network interface: see the topology section of the previous lesson.
+The output is shortened. The column `INTERNAL-IP` must be the address of each machine.
 
-The `ROLES` column shows the labels `node-role.kubernetes.io/<role>`. A kubelet may not set these labels on itself, so add them with kubectl:
+The column `ROLES` comes from labels of the node. Add a label to give both workers the role `worker`:
 
 ```bash
 kubectl label node worker1 node-role.kubernetes.io/worker=
 kubectl label node worker2 node-role.kubernetes.io/worker=
 ```
 
-The control plane node keeps its taint, so normal Pods run only on the workers:
-
-```bash
-kubectl describe node cp1 | grep Taints
-```
-
-```text
-Taints:             node-role.kubernetes.io/control-plane:NoSchedule
-```
-
-For a one-node lab you can remove the taint with `kubectl taint nodes --all node-role.kubernetes.io/control-plane-`. Taints are explained in [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations).
-
 ### Test with a Deployment
+
+The last test: three Pods, one Service, and a temporary Pod that calls this Service by its DNS name:
 
 ```bash
 kubectl create deployment web --image=nginx:1.29 --replicas=3
@@ -216,17 +183,95 @@ kubectl get pods -o wide
 kubectl run tmp --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- http://web
 ```
 
-The Pods get addresses from `192.168.0.0/16` and run on `worker1` and `worker2`.
+The last command creates the Pod `tmp`, runs `wget` in it, and deletes the Pod. It prints the welcome page of nginx. So the Pod network, the Service, and CoreDNS all work.
 
-The last command is the usual connection test. It creates a temporary Pod `tmp` and runs `wget` in it. `--restart=Never` makes the Pod run once, `-it` connects your terminal to it, and `--rm` deletes the Pod when the command ends. `web` is the DNS name of the Service. The command prints the nginx welcome page, which proves that Pod networking, the Service, and CoreDNS work.
-
-Remove the test with `kubectl delete deployment,service web`.
+Delete the test objects with `kubectl delete deployment,service web`.
 
 </Steps>
 
+## What kubeadm init did
+
+`kubeadm init` works in small steps, the **phases**. When you have to repair something, this table tells you where to look:
+
+| Phase | What it does |
+| --- | --- |
+| `preflight` | Checks the machine. Stops when there is an error. |
+| `certs` | Creates the cluster CA and the certificates in `/etc/kubernetes/pki` |
+| `kubeconfig` | Writes `admin.conf`, `kubelet.conf`, and other files to `/etc/kubernetes` |
+| `etcd`, `control-plane` | Write the static Pod manifests to `/etc/kubernetes/manifests` |
+| `kubelet-start` | Writes the kubelet configuration and starts the kubelet. The kubelet starts the static Pods. |
+| `upload-config` | Stores the configuration in the ConfigMap `kubeadm-config` in `kube-system` |
+| `mark-control-plane` | Adds a label and a `NoSchedule` taint to the control plane node |
+| `bootstrap-token` | Creates the token for `kubeadm join` |
+| `addon` | Installs CoreDNS and kube-proxy |
+
+You can see the result of the phase `mark-control-plane` on `cp1`:
+
+```bash
+kubectl describe node cp1 | grep Taints
+```
+
+```text
+Taints:             node-role.kubernetes.io/control-plane:NoSchedule
+```
+
+This taint keeps normal Pods away from `cp1`. The lesson [Taints and tolerations](/learn/kubernetes/scheduling/taints-and-tolerations) explains the details.
+
+`kubeadm init --help` lists all phases, and `kubeadm init phase <name>` runs only one phase.
+
+## Flags instead of a config file
+
+In the exam, typing flags is usually faster than writing a file. Every field above has a flag:
+
+| Field in the file | Flag of `kubeadm init` |
+| --- | --- |
+| `controlPlaneEndpoint` | `--control-plane-endpoint` |
+| `advertiseAddress` | `--apiserver-advertise-address` |
+| `podSubnet` | `--pod-network-cidr` |
+| `serviceSubnet` | `--service-cidr`, the default is `10.96.0.0/12` |
+| `kubernetesVersion` | `--kubernetes-version` |
+
+This command creates exactly the cluster of the config file. Do not run it now, because `cp1` already has a cluster:
+
+```bash
+sudo kubeadm init \
+  --control-plane-endpoint=k8s-api:6443 \
+  --apiserver-advertise-address=10.0.0.11 \
+  --pod-network-cidr=192.168.0.0/16 \
+  --service-cidr=10.96.0.0/16 \
+  --kubernetes-version=v1.37.4
+```
+
+Choose one of the two ways. kubeadm refuses `--config` together with these flags. If a task asks for a config file, `kubeadm config print init-defaults` prints an example that you can change.
+
+## Reset a node
+
+`kubeadm reset` reverts what `init` or `join` did on a machine. For now, only read this section and the next one. You run the commands in the two labs below. To remove `worker2` properly, you do three steps. The first and the last command run on `cp1`, the command in the middle runs on `worker2`:
+
+```bash
+kubectl drain worker2 --ignore-daemonsets --delete-emptydir-data --force
+sudo kubeadm reset
+kubectl delete node worker2
+```
+
+**Drain** moves the Pods to other nodes before the node goes away. Its three flags allow it to go on in three cases:
+
+- `--ignore-daemonsets`: the Pods of DaemonSets stay on the node, for example kube-proxy and Calico.
+- `--delete-emptydir-data`: the data in `emptyDir` volumes is lost. Such a volume is a temporary directory on the node, and it is deleted together with the Pod.
+- `--force`: Pods without a controller are deleted, and nothing creates them again.
+
+`kubeadm reset` does not clean up everything. Before you use the machine again, delete two things yourself:
+
+- The configuration of the network plugin: `sudo rm -rf /etc/cni/net.d`, then `sudo systemctl restart containerd`. Without the restart, `kubeadm join` can report that it finds no container runtime.
+- On `cp1`, the file `$HOME/.kube/config` of the old cluster.
+
+It also leaves the iptables rules of kube-proxy. A reboot removes them.
+
+On a control plane node, the reset takes about one minute and prints many `StopPodSandbox` errors. The reason is that the API server has stopped, but Calico needs it to remove the network of the Pods. You can ignore these lines, as long as the output ends with `The reset process does not perform cleanup of CNI plugin configuration`.
+
 ## Join a worker with another version
 
-A task can give you a worker whose packages are older or newer than the cluster. `kubeadm join` does not stop in this case: the node becomes `Ready` with the wrong version. But a kubelet that is newer than the API server is not supported, and the kubeadm version must match the cluster. So compare the versions before you join:
+A task can give you a worker whose packages are older than the cluster. `kubeadm join` does not warn you: the node becomes `Ready`, but with the wrong version. So compare the versions before you join:
 
 ```bash
 kubectl get nodes          # on cp1: the version of the cluster
@@ -234,7 +279,7 @@ kubeadm version -o short   # on the worker
 kubelet --version          # on the worker
 ```
 
-If they are different, install the version of the cluster on the worker:
+If the versions are different, install the version of the cluster on the worker, and only then join it:
 
 ```bash
 sudo sed -i -E 's#/v1\.[0-9]+/#/v1.37/#' /etc/apt/sources.list.d/kubernetes.list
@@ -246,52 +291,26 @@ sudo systemctl daemon-reload
 sudo systemctl restart kubelet
 ```
 
-The first command selects the package repository of the right minor version. Without `--allow-downgrades`, `apt-get install -y` refuses to replace a newer package with an older one. Then run the join command. If the worker already joined, do not use these commands: upgrade it as in the lesson [Upgrade a cluster](/learn/kubernetes/cluster-setup/cluster-upgrade).
-
-## Reset a node
-
-`kubeadm reset` reverts what `kubeadm init` or `kubeadm join` did on a machine. To remove a worker cleanly, **drain** it first, which means that you move its Pods to other nodes. Then reset the machine and delete the Node object:
-
-```bash
-kubectl drain worker2 --delete-emptydir-data --force --ignore-daemonsets
-sudo kubeadm reset
-kubectl delete node worker2
-```
-
-Run the first and last command where kubectl works, and `kubeadm reset` on `worker2`. The flags of `kubectl drain`:
-
-- `--ignore-daemonsets` leaves the Pods of DaemonSets on the node, for example kube-proxy and Calico. Without this flag, drain stops with an error.
-- `--delete-emptydir-data` allows drain to remove Pods that keep temporary data in an `emptyDir` volume. This data is lost.
-- `--force` also deletes Pods that no controller manages. Nothing creates them again.
-
-On a control plane node, `kubeadm reset` also removes the local etcd member. There it can print `StopPodSandbox` errors and the warning `Failed to remove containers`, because Calico cannot reach the API server any more. The reset continues, and you can run `kubeadm init` or `kubeadm join` on the machine again.
-
-The command does not clean everything:
-
-- It does not delete `/etc/cni/net.d`. Before the machine joins a cluster with another plugin, run `sudo rm -rf /etc/cni/net.d` and then `sudo systemctl restart containerd`. containerd watches this directory and stops when you delete it. Without the restart, `kubeadm join` can fail because it finds no container runtime.
-- It does not remove iptables, nftables, or IPVS rules from kube-proxy.
-- It does not remove `$HOME/.kube/config`. Delete it, because the admin credentials stay valid while the cluster exists.
+The first command selects the repository of the right minor version. `--allow-downgrades` allows apt to replace a newer package with an older one. If the worker is already in the cluster, do not use this way, [upgrade the node](/learn/kubernetes/cluster-setup/cluster-upgrade) instead.
 
 <Callout type="exam">
-In the CKA exam you may have to join a node or repair a join. Remember two commands: `kubeadm token create --print-join-command` on the control plane gives a complete, fresh join command, and `kubectl get nodes` followed by `kubectl describe node` shows why a node is `NotReady`. The pages "Creating a cluster with kubeadm" and "Adding Linux worker nodes" are allowed during the exam.
+Remember two commands. `kubeadm token create --print-join-command` on the control plane gives you a new and complete join command. `kubectl describe node <name>` tells you why a node is `NotReady`. You can open the pages "Creating a cluster with kubeadm" and "Adding Linux worker nodes" during the exam.
 </Callout>
 
 ## Practice
 
 <Lab title="Build the 3-node cluster and fix a NotReady node">
 
-If you already built the cluster in this lesson, clean the machines first. On all three, run `sudo kubeadm reset`, delete `/etc/cni/net.d`, and restart containerd. On `cp1`, also delete `$HOME/.kube/config`.
+First clean up the current cluster. On all three machines, run `sudo kubeadm reset`, delete `/etc/cni/net.d`, and restart containerd. On `cp1`, also delete `$HOME/.kube/config`.
 
-1. On `cp1`, create the cluster with `kubernetes-version` `v1.37.4`, control plane endpoint `k8s-api:6443`, and Pod network `10.244.0.0/16`. This is another range than in the lesson. Do not install a network plugin yet.
+1. Create the cluster again, with flags: version `v1.37.4`, control plane endpoint `k8s-api:6443`, Service network `10.96.0.0/16`, and this time the Pod network `10.244.0.0/16`. Do not install a network plugin yet.
 2. Join `worker1` and `worker2`.
-3. All three nodes are `NotReady`. Find the reason from the node status, then fix it.
-4. At the end, all nodes are `Ready`, both workers have the role `worker`, and all CoreDNS Pods are `Running` with an address from `10.244.0.0/16`.
+3. All three nodes are `NotReady`. Find the reason in the information of a node, then fix it.
+4. At the end all nodes are `Ready`, both workers have the role `worker`, and the CoreDNS Pods are `Running` with an address from `10.244.0.0/16`.
 
 <Solution>
 
-Steps 1 and 2 are the commands of this lesson: `kubeadm init` on `cp1` with `podSubnet: 10.244.0.0/16` in the config file or with the flag `--pod-network-cidr=10.244.0.0/16`, the kubeconfig setup, then `kubeadm join` on each worker.
-
-Look at the `Ready` condition of a node:
+Steps 1 and 2 use the commands of this lesson: `kubeadm init` with `--pod-network-cidr=10.244.0.0/16` and the other flags as in the lesson, the copy of `admin.conf`, then `kubeadm join` on each worker. After that, look at a node:
 
 ```bash
 kubectl get nodes
@@ -299,13 +318,13 @@ kubectl describe node worker1 | grep -A8 Conditions
 kubectl get pods -n kube-system -l k8s-app=kube-dns
 ```
 
-The `Ready` condition is `False`. Its message says that the container runtime network is not ready because the CNI plugin is not initialized. The CoreDNS Pods are `Pending`. On a worker, `/etc/cni/net.d` is empty:
+The condition `Ready` is `False`. Its message says that the CNI plugin is not initialized. The CoreDNS Pods are `Pending`. On the worker, the configuration directory of the plugin is empty:
 
 ```bash
 sudo ls /etc/cni/net.d
 ```
 
-Install the network plugin with the same Pod network, and wait until the nodes and all parts of Calico are ready:
+So the cluster has no network plugin. Install Calico with the right Pod network, and wait:
 
 ```bash
 kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/v3_projectcalico_org.yaml
@@ -316,7 +335,7 @@ kubectl wait --for=condition=Ready node --all --timeout=10m
 kubectl wait --for=condition=Available tigerastatus --all --timeout=10m
 ```
 
-Label the workers and check CoreDNS:
+`kubectl wait` ends when all nodes, and then all parts of Calico, are ready. Add the roles and check CoreDNS:
 
 ```bash
 kubectl label node worker1 node-role.kubernetes.io/worker=
@@ -325,7 +344,7 @@ kubectl get nodes
 kubectl get pods -n kube-system -l k8s-app=kube-dns -o wide
 ```
 
-Calico writes its configuration to `/etc/cni/net.d` on every node, the kubelets report the network as ready, and the scheduler can place the CoreDNS Pods. More node problems are covered in [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+Other reasons for `NotReady` are in [Troubleshoot nodes](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
 
 </Solution>
 
@@ -333,7 +352,7 @@ Calico writes its configuration to `/etc/cni/net.d` on every node, the kubelets 
 
 <Lab title="Join a worker with older packages">
 
-Remove `worker2` from the cluster as in "Reset a node". Then install old packages on it. These commands prepare the task:
+Remove `worker2` from the cluster as in the section "Reset a node". Then run these commands on `worker2` to install old packages:
 
 ```bash
 sudo sed -i 's#/v1.37/#/v1.36/#' /etc/apt/sources.list.d/kubernetes.list
@@ -341,22 +360,20 @@ sudo apt-get update
 sudo apt-get install -y --allow-downgrades --allow-change-held-packages kubeadm='1.36.8-*' kubelet='1.36.8-*' kubectl='1.36.8-*'
 ```
 
-Now `worker2` is a machine with old packages that is not part of the cluster.
-
-1. Install the version of the cluster on `worker2`. The packages must be held at the end.
+1. Install the version of the cluster on `worker2`. At the end the packages must be on hold.
 2. Join `worker2` to the cluster. You do not have the join command any more.
 3. `kubectl get nodes` shows `worker2` as `Ready`, with the role `worker` and the same version as `cp1`.
 
 <Solution>
 
-On `cp1`, read the version of the cluster and create a join command:
+On `cp1`, look at the version of the cluster and create a join command:
 
 ```bash
 kubectl get nodes
 sudo kubeadm token create --print-join-command
 ```
 
-On `worker2`, use the commands of the section "Join a worker with another version" to install 1.37.4, and check the result:
+On `worker2`, use the commands of the section "Join a worker with another version" to install 1.37.4, then check:
 
 ```bash
 kubeadm version -o short
@@ -364,7 +381,7 @@ kubelet --version
 apt-mark showhold
 ```
 
-Then run the printed join command with `sudo` on `worker2`. On `cp1`, add the role and check the node. It becomes `Ready` with `v1.37.4` after about a minute:
+Run the printed join command with `sudo` on `worker2`. On `cp1`, add the role and look at the node. After about one minute it is `Ready` with `v1.37.4`:
 
 ```bash
 kubectl label node worker2 node-role.kubernetes.io/worker=
@@ -377,8 +394,8 @@ kubectl get nodes
 
 ## Summary
 
-- `kubeadm init` runs phases: preflight, certs, kubeconfig, static Pod manifests, kubelet start, upload-config, control plane label and taint, bootstrap token, and the CoreDNS and kube-proxy addons.
-- Set `--control-plane-endpoint` at init time if the cluster may become HA. The config file uses `kubeadm.k8s.io/v1beta4`.
-- Nodes stay `NotReady` and CoreDNS stays `Pending` until you install one CNI plugin whose Pod CIDR matches `--pod-network-cidr`.
-- Workers join with a token and the CA cert hash. `kubeadm token create --print-join-command` creates a new command. Install the version of the cluster on a worker before it joins.
-- `kubeadm reset` reverts a node, but you clean `/etc/cni/net.d`, network rules, and `$HOME/.kube` yourself.
+- `kubeadm init` creates the control plane on `cp1`: certificates, static Pod manifests, a token, CoreDNS, and kube-proxy. It does not install a network plugin.
+- Nodes are `NotReady` and CoreDNS is `Pending` until you install a network plugin. Its address range must be the same as `podSubnet`.
+- Set `controlPlaneEndpoint` from the beginning if the cluster may need more control plane nodes.
+- Workers join with a token and the CA hash. `kubeadm token create --print-join-command` creates a new command. The packages of a worker must have the version of the cluster.
+- To remove a node: drain, `kubeadm reset`, `kubectl delete node`, then delete `/etc/cni/net.d` yourself.

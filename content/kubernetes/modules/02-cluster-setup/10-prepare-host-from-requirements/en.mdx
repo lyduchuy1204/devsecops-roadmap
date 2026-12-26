@@ -1,39 +1,73 @@
 ---
 title: Prepare a Host from a Requirements List
-description: Install a runtime from a package file, load a kernel module, and set kernel parameters so that every setting survives a reboot.
+description: Install a runtime from a package file, load a kernel module, and set kernel parameters on a host so that every setting is still there after a reboot.
 ---
 
-The machines of the course cluster are ready now. You can go on with the next lesson and come back to this section when you prepare for the exam.
+The CKA curriculum has the point "Prepare underlying infrastructure for installing a Kubernetes cluster". A task for this point usually gives you a host and a list like this:
 
-The CKA curriculum has the point "Prepare underlying infrastructure for installing a Kubernetes cluster". A task can give you a host, a package file, and a list of kernel parameters. Every setting must be active now and also after a reboot:
+- Install the package file `/tmp/cri-dockerd.deb` and run its service.
+- Set `net.ipv4.ip_forward`, `net.bridge.bridge-nf-call-iptables`, and `net.bridge.bridge-nf-call-ip6tables` to `1`.
+- All settings must still be there after a reboot.
 
-| | Active now | Active after a reboot |
+The last line is where you lose points most easily. In this lesson you do the whole list on a separate machine, and then you reboot the machine to prove the result. You do not need a cluster.
+
+## Right now is not right after a reboot
+
+The command `sudo sysctl -w net.ipv4.ip_forward=1` changes a value in the running kernel. You check it, you see `1`, and you think that you are done. But the kernel does not write this value to the disk, so after a reboot it is `0` again.
+
+So every setting has two parts:
+
+| Setting | Active now | Active after a reboot |
 | --- | --- | --- |
-| Service | `systemctl start NAME` | `systemctl enable NAME` |
 | Kernel module | `modprobe NAME` | A file in `/etc/modules-load.d/` |
 | Kernel parameter | `sysctl -w NAME=VALUE` | A file in `/etc/sysctl.d/` |
+| Service | `systemctl start NAME` | `systemctl enable NAME` |
 
-Two commands do both at once: `systemctl enable --now NAME` for a service, and `sysctl --system` after you wrote the file for a parameter.
+At every boot, Linux reads the second part in exactly this order:
 
-### Install a runtime from a package file
+<Diagram name="settings-at-boot" />
 
-The usual example is **cri-dockerd**. Docker Engine does not implement the CRI, so the kubelet cannot use it directly. The service cri-dockerd translates between them. `dpkg -i` installs a local `.deb` file:
+Two commands help you to do both parts at once. `systemctl enable --now NAME` enables a service and starts it. `sysctl --system` loads all files in `/etc/sysctl.d/` now, so you only write the file and run this command.
+
+## Work through the list
+
+Create a separate machine with the name `extra`. Do not use the nodes of the cluster, because a second runtime disturbs them:
 
 ```bash
-sudo dpkg -i ./cri-dockerd.deb
-sudo systemctl enable --now cri-docker.service
-systemctl is-active cri-docker.service
+multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G
 ```
 
-The name of the service can be different from the name of the package. `dpkg -L cri-dockerd | grep systemd` lists the unit files that the package installed.
+Log in with `multipass shell extra`. All other commands of this lesson run on this machine.
 
-### Load a module and set kernel parameters
+<Steps>
 
-The parameters `net.bridge.*` send the traffic of Linux bridges through iptables. They exist only when the kernel module `br_netfilter` is loaded. Without it, `sysctl` answers `No such file or directory`.
+### Load the kernel module
+
+Try to read one parameter of the list:
 
 ```bash
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+sysctl net.bridge.bridge-nf-call-iptables
+```
+
+```text
+sysctl: cannot stat /proc/sys/net/bridge/bridge-nf-call-iptables: No such file or directory
+```
+
+The parameter does not exist yet, because it belongs to a part of the kernel that is not loaded. This part is the **kernel module** `br_netfilter`. The module sends the traffic of Linux bridges through the iptables rules. Load it now, and write its name to a file for the next boots:
+
+```bash
 sudo modprobe br_netfilter
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+lsmod | grep br_netfilter
+```
+
+`lsmod` lists the modules that are loaded. When you see a line that starts with `br_netfilter`, this step is done.
+
+### Set the kernel parameters
+
+Write the three parameters to one file, load the file, and read the values back:
+
+```bash
 cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
 net.ipv4.ip_forward = 1
 net.bridge.bridge-nf-call-iptables = 1
@@ -43,66 +77,156 @@ sudo sysctl --system
 sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
 ```
 
-### Choose the runtime for kubeadm
+The last three lines of the output must be:
 
-The package of Docker Engine also installs containerd. Then kubeadm finds two runtimes and stops with `found multiple CRI endpoints on the host`. Name the socket of the runtime that you want:
-
-```bash
-sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock
+```text
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
 ```
 
-`kubeadm join` and `kubeadm reset` have the same flag. The nodes of the course cluster have only containerd, so they do not need it.
+### Install the runtime from a package file
 
-<Callout type="exam">
-In the CKA exam the machines are usually prepared, but a task can ask you to install or fix one piece, for example a held package, a missing kernel parameter, or a kubelet that does not start because of swap. Know where each setting lives: `/etc/sysctl.d/`, `/etc/modules-load.d/`, `/etc/fstab`, `/etc/containerd/config.toml`, and the `pkgs.k8s.io` repository file. You can open the pages "Installing kubeadm" and "Container Runtimes" on kubernetes.io during the exam.
-</Callout>
+This task uses Docker Engine as the runtime. The kubelet talks to a runtime only over the CRI, and Docker Engine has no CRI. The service **cri-dockerd** stands between them and translates.
 
-## Practice
-
-<Lab title="Prepare a host with Docker Engine and cri-dockerd">
-
-Use a separate machine, because a second runtime disturbs the nodes of your cluster. With Multipass, create it with `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`. On this machine, install Docker Engine and download the package file:
+In the exam, Docker Engine and the package file are already on the host. Here you prepare them yourself:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y docker.io
-curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_amd64.deb
+curl -fsSL -o /tmp/cri-dockerd.deb https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/cri-dockerd_0.4.11.3-0.ubuntu-noble_$(dpkg --print-architecture).deb
 ```
 
-Now prepare the host:
-
-1. Install the package file `/tmp/cri-dockerd.deb`.
-2. Its service runs now and after every reboot.
-3. `net.ipv4.ip_forward` and `net.bridge.bridge-nf-call-iptables` have the value `1`, now and after every reboot.
-4. Reboot the machine and prove points 2 and 3.
-
-<Solution>
-
-Find the name of the service with `dpkg -L`, then make every setting permanent:
+`dpkg -i` installs a `.deb` file that is already on the machine. The name of the service can be different from the name of the package, so ask `dpkg` which files the package installed for systemd:
 
 ```bash
 sudo dpkg -i /tmp/cri-dockerd.deb
 dpkg -L cri-dockerd | grep systemd
+```
+
+```text
+/lib/systemd
+/lib/systemd/system
+/lib/systemd/system/cri-docker.service
+/lib/systemd/system/cri-docker.socket
+```
+
+The name of the service is `cri-docker.service`, without a `d` at the end. Enable and start it:
+
+```bash
 sudo systemctl enable --now cri-docker.service
-echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
-sudo modprobe br_netfilter
-cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+systemctl is-enabled cri-docker.service
+systemctl is-active cri-docker.service
+```
+
+```text
+enabled
+active
+```
+
+### Reboot and prove it
+
+```bash
+sudo reboot
+```
+
+Log in again and check the whole list:
+
+```bash
+systemctl is-active cri-docker.service
+sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
+```
+
+```text
+active
 net.ipv4.ip_forward = 1
 net.bridge.bridge-nf-call-iptables = 1
-EOF
+net.bridge.bridge-nf-call-ip6tables = 1
+```
+
+You repaired nothing after the reboot, and all requirements are still fulfilled. The task is done.
+
+</Steps>
+
+## Choose the runtime for kubeadm
+
+The package `docker.io` also installs containerd, so the machine `extra` has two runtimes. kubeadm does not choose one for you. When it finds two runtimes, `kubeadm init` stops:
+
+```text
+error: found multiple CRI endpoints on the host. Please define which one do you wish to use by setting the 'criSocket' field in the kubeadm configuration file: unix:///var/run/containerd/containerd.sock, unix:///var/run/cri-dockerd.sock
+```
+
+Name the socket of the runtime that you want, for example `sudo kubeadm init --cri-socket unix:///run/cri-dockerd.sock`. `kubeadm join` and `kubeadm reset` have the same flag.
+
+The nodes of the course cluster have only containerd, so you do not need the flag there. To see the error on the machine `extra`, you have to install kubeadm as in [Prepare the nodes](/learn/kubernetes/cluster-setup/kubeadm-prepare-nodes).
+
+<Callout type="exam">
+In the exam you do not need a reboot to check your work. Look at three places: `systemctl is-enabled NAME` prints `enabled`, a file in `/etc/modules-load.d/` has the name of the module, and a file in `/etc/sysctl.d/` has all parameters. You can open the pages "Container Runtimes" and "Installing kubeadm" on kubernetes.io during the exam.
+</Callout>
+
+## Practice
+
+<Lab title="Repair a host that is right only until the next reboot">
+
+A colleague changed the machine `extra`. Run these commands to create this situation:
+
+```bash
+sudo systemctl disable cri-docker.service
+sudo rm /etc/modules-load.d/k8s.conf
+sudo sysctl -w net.ipv6.conf.all.forwarding=1
+```
+
+The first command prints a note about `cri-docker.socket`. You can ignore it. The host must fulfill these requirements, now and also after a reboot:
+
+- `cri-docker.service` runs.
+- The kernel module `br_netfilter` is loaded.
+- `net.bridge.bridge-nf-call-iptables` and `net.ipv6.conf.all.forwarding` have the value `1`.
+
+Your steps:
+
+1. Check if the host fulfills all requirements at this moment.
+2. Find three points that will be wrong after a reboot, without a reboot of the machine.
+3. Repair all three points, reboot, and prove the result.
+
+<Solution>
+
+At this moment the host looks fine. The service runs, the module is loaded, and both parameters are `1`:
+
+```bash
+systemctl is-active cri-docker.service
+lsmod | grep br_netfilter
+sysctl net.bridge.bridge-nf-call-iptables net.ipv6.conf.all.forwarding
+```
+
+Now look at the part for the next boot:
+
+```bash
+systemctl is-enabled cri-docker.service
+ls /etc/modules-load.d/
+cat /etc/sysctl.d/k8s.conf
+```
+
+The service prints `disabled`. The file `k8s.conf` is not in `/etc/modules-load.d/` any more. The file in `/etc/sysctl.d/` has no line for `net.ipv6.conf.all.forwarding`. Repair all three:
+
+```bash
+sudo systemctl enable cri-docker.service
+echo br_netfilter | sudo tee /etc/modules-load.d/k8s.conf
+echo 'net.ipv6.conf.all.forwarding = 1' | sudo tee -a /etc/sysctl.d/k8s.conf
 sudo sysctl --system
 sudo reboot
 ```
 
-Connect to the machine again and check:
+`tee -a` adds the line to the end of the file. Without `-a`, the command deletes the three parameters that are already there. Log in again and check:
 
 ```bash
-systemctl is-enabled cri-docker.service
 systemctl is-active cri-docker.service
-sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables
+lsmod | grep br_netfilter
+sysctl net.bridge.bridge-nf-call-iptables net.ipv6.conf.all.forwarding
 ```
 
-The service is `enabled` and `active`, and both parameters are `1`. Remove the machine with `multipass delete --purge extra` when you do not need it any more.
+The result is the same as before the reboot, and this time it stays.
+
+The next lesson uses the machine `extra` again. If you do not go on now, delete the machine with `multipass delete --purge extra`.
 
 </Solution>
 
@@ -110,4 +234,8 @@ The service is `enabled` and `active`, and both parameters are `1`. Remove the m
 
 ## Summary
 
-- `systemctl enable`, `/etc/modules-load.d/`, and `/etc/sysctl.d/` keep settings after a reboot. `--cri-socket` selects the runtime when a machine has two.
+- Every setting has two parts: one for the running system and one for the next boots.
+- Kernel module: `modprobe` and a file in `/etc/modules-load.d/`. The parameters `net.bridge.*` need the module `br_netfilter`.
+- Kernel parameter: write a file in `/etc/sysctl.d/`, then run `sysctl --system`.
+- Service: `systemctl enable --now`. `dpkg -L` shows the name of the service in a package.
+- When a machine has two runtimes, `--cri-socket` tells kubeadm which one to use.

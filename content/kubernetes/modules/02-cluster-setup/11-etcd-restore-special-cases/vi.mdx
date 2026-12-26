@@ -1,0 +1,240 @@
+---
+title: "Restore etcd: các trường hợp đặc biệt"
+description: Restore etcd khi nó chạy dưới dạng systemd service, khi cluster có ba etcd member, hoặc khi bạn sẽ thêm control plane node sau đó.
+---
+
+Bài [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore) restore một cluster có một control plane node, với etcd là static Pod. Đó là trường hợp thường gặp nhất. Bài này xử lý những trường hợp còn lại. Quy trình vẫn như cũ, mỗi trường hợp chỉ khác ở một chỗ.
+
+Bạn luyện trường hợp systemd service trên máy `extra` của bài trước. Các phần còn lại là để tra khi cần, bạn không phải chạy chúng.
+
+## Tìm trường hợp của bạn
+
+<Diagram name="which-restore" />
+
+| Trường hợp | Điểm khác so với restore chuẩn |
+| --- | --- |
+| etcd là systemd service | Bạn dừng service và sửa unit file, không có manifest |
+| Ba member, một member hỏng | Không restore |
+| Ba member, mất dữ liệu | Bạn restore cùng một snapshot trên cả ba node |
+| Một member, sau này có thêm control plane node | Lệnh restore cần thêm ba flag |
+
+## Khi etcd là một systemd service
+
+Một số cluster chạy etcd bên ngoài Kubernetes, trên một máy riêng, dưới dạng systemd service. Ở đó không có static Pod và không có `etcd.yaml`. Data directory nằm trong **unit file**, tức file cấu hình của service.
+
+Hãy dựng một etcd nhỏ như vậy để thử. Nếu máy `extra` không còn, hãy tạo lại bằng `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`.
+
+<Steps>
+
+### Dựng etcd trên máy extra
+
+Cài etcd và tạo user `etcd`. User này sở hữu thư mục dữ liệu:
+
+```bash
+ETCD_VER=v3.7.3
+ARCH=$(dpkg --print-architecture)
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-${ARCH}.tar.gz
+tar xzf etcd-${ETCD_VER}-linux-${ARCH}.tar.gz
+sudo install -m 0755 etcd-${ETCD_VER}-linux-${ARCH}/{etcd,etcdctl,etcdutl} /usr/local/bin/
+sudo useradd --system --shell /usr/sbin/nologin etcd
+sudo install -d -o etcd -g etcd -m 700 /var/lib/etcd
+```
+
+Tạo unit file. Chú ý hai dòng được tô sáng, vì bạn cần chúng khi restore:
+
+```bash {5,7}
+cat <<'EOF' | sudo tee /etc/systemd/system/etcd.service
+[Unit]
+Description=etcd
+[Service]
+User=etcd
+Type=notify
+ExecStart=/usr/local/bin/etcd --data-dir=/var/lib/etcd
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now etcd
+systemctl is-active etcd
+```
+
+Lệnh cuối in ra `active`. etcd này lắng nghe ở `127.0.0.1:2379` và không dùng TLS, nên `etcdctl` không cần flag nào. etcd của một cluster thật có TLS và cần đủ bốn flag như trong bài Backup và restore etcd.
+
+### Lưu snapshot rồi thay đổi dữ liệu
+
+Ghi giá trị `before`, lưu snapshot, rồi ghi đè giá trị đó:
+
+```bash
+etcdctl put color before
+etcdctl snapshot save snapshot.db
+etcdctl put color after
+etcdctl get color
+```
+
+Lúc này etcd trả về `after`. Snapshot vẫn giữ `before`.
+
+### Tìm data directory
+
+```bash
+systemctl cat etcd
+```
+
+`systemctl cat` in ra đường dẫn của unit file cùng nội dung của nó. Bạn cần ba thông tin: đường dẫn file ở dòng đầu, `User` và `--data-dir`.
+
+### Restore vào một thư mục mới
+
+Trên một cluster thật, hãy dừng các API server trước. Sau đó dừng etcd và dựng thư mục mới:
+
+```bash
+sudo systemctl stop etcd
+sudo etcdutl snapshot restore snapshot.db --data-dir /var/lib/etcd-restore \
+  --bump-revision 1000000000 --mark-compacted
+sudo chown -R etcd:etcd /var/lib/etcd-restore
+```
+
+Lệnh `chown` là điểm mới. `etcdutl` chạy bằng root nên thư mục mới thuộc về root, còn service chạy bằng user `etcd`. Nếu thiếu `chown`, etcd không đọc được dữ liệu và không start.
+
+### Đổi unit file
+
+```bash
+sudo sed -i 's#--data-dir=/var/lib/etcd$#--data-dir=/var/lib/etcd-restore#' /etc/systemd/system/etcd.service
+sudo systemctl daemon-reload
+sudo systemctl start etcd
+etcdctl get color
+```
+
+`daemon-reload` báo cho systemd đọc lại unit file. etcd trả về `before`, vậy dữ liệu của snapshot đã trở lại.
+
+</Steps>
+
+## Khi một trong ba member hỏng
+
+Đừng restore. etcd còn hai member, tức là vẫn còn quorum, và dữ liệu hiện tại vẫn đầy đủ. Nếu restore, bạn mất mọi thay đổi xảy ra sau snapshot.
+
+Hãy gỡ node hỏng rồi join một node mới. Node mới tự nhận dữ liệu từ hai member còn lại. Bài [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) có các lệnh.
+
+## Khi cả ba member mất dữ liệu
+
+Bây giờ bạn phải restore, và phải restore trên cả ba node. Nếu chỉ restore trên `cp1`, `cp1` trở thành một cluster etcd riêng với dữ liệu cũ, trong khi `cp2` và `cp3` vẫn giữ dữ liệu khác. Curriculum CKA không nêu trường hợp này.
+
+Làm theo thứ tự sau, mỗi bước trên cả ba node rồi mới sang bước tiếp theo:
+
+1. Copy **cùng một file** snapshot tới `/var/backups/etcd/snapshot.db`, và cài `etcdutl`.
+2. Mở root shell. Chuyển mọi manifest, kể cả `etcd.yaml`, sang `/root/stopped`. Chờ tới khi `crictl ps` không còn container `etcd` và `kube-apiserver`.
+3. Chạy lệnh restore ở dưới.
+4. Trong `/root/stopped/etcd.yaml`, đổi `path` của volume `etcd-data` thành `/var/lib/etcd-restore`. Chuyển riêng file này về `/etc/kubernetes/manifests`.
+5. Khi cả ba container etcd đang chạy, chuyển các file `kube-*.yaml` về và chạy `systemctl restart kubelet`.
+6. Chỉ làm một lần, trên một node: đổi `dataDir` trong ConfigMap `kubeadm-config` như ở cuối phần restore của bài Backup và restore etcd.
+
+Lệnh ở bước 3 cho `cp1`. Trên `cp2` và `cp3`, chỉ đổi hai dòng đầu:
+
+```bash
+NAME=cp1
+ADDRESS=10.0.0.11
+etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore \
+  --name $NAME --initial-advertise-peer-urls https://$ADDRESS:2380 \
+  --initial-cluster cp1=https://10.0.0.11:2380,cp2=https://10.0.0.12:2380,cp3=https://10.0.0.13:2380 \
+  --initial-cluster-token restored \
+  --bump-revision 1000000000 --mark-compacted
+```
+
+- `--name` và `--initial-advertise-peer-urls` cho biết node này là member nào.
+- `--initial-cluster` liệt kê cả ba member. Nhờ đó ba node tìm thấy nhau và hợp thành một cluster etcd mới.
+- `--initial-cluster-token` là tên của cluster mới, và phải giống nhau trên cả ba node.
+
+## Khi bạn sẽ thêm control plane node
+
+Restore chuẩn không cho member biết địa chỉ của nó. Member nhận **peer URL** mặc định là `http://localhost:2380`. Peer URL là địa chỉ mà các member khác dùng để gọi nó. Với một member thì không sao. Nhưng khi bạn join `cp2`, etcd trên `cp2` sẽ gọi `localhost`, tức là gọi chính nó. Lệnh join dừng với lỗi `the etcd member ... is not started`.
+
+Nếu bạn biết trước điều này, hãy thêm ba flag khi restore. Ba giá trị có sẵn trong `etcd.yaml`:
+
+```bash
+etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore \
+  --name cp1 \
+  --initial-cluster cp1=https://10.0.0.11:2380 \
+  --initial-advertise-peer-urls https://10.0.0.11:2380 \
+  --bump-revision 1000000000 --mark-compacted
+```
+
+Nếu bạn đã restore mà thiếu ba flag, hãy sửa peer URL trên cluster đang chạy. `member list` in ra ID của member ở cột đầu tiên, và `member update` nhận ID này. Cả hai lệnh cần bốn flag kết nối:
+
+```text
+etcdctl <connection flags> member list
+etcdctl <connection flags> member update <id> --peer-urls=https://10.0.0.11:2380
+```
+
+<More title="Restore vào đường dẫn cũ /var/lib/etcd">
+
+Cách này giữ nguyên `etcd.yaml` và ConfigMap `kubeadm-config`, nhưng cần dừng cả etcd:
+
+1. Chuyển mọi manifest ra khỏi `/etc/kubernetes/manifests`, kể cả `etcd.yaml`, và chờ container etcd dừng.
+2. Đổi tên thư mục cũ: `mv /var/lib/etcd /var/lib/etcd-old`.
+3. Restore với `--data-dir /var/lib/etcd`.
+4. Chuyển mọi manifest về chỗ cũ và restart kubelet.
+
+</More>
+
+## Thực hành
+
+<Lab title="Sửa một etcd service không start sau khi restore">
+
+Làm trên máy `extra`, sau phần systemd ở trên. Một đồng nghiệp vừa restore snapshot sang thư mục khác. Chạy các lệnh sau để tạo tình huống này:
+
+```bash
+sudo systemctl stop etcd
+sudo etcdutl snapshot restore snapshot.db --data-dir /var/lib/etcd-lab \
+  --bump-revision 1000000000 --mark-compacted
+sudo sed -i 's#--data-dir=.*#--data-dir=/var/lib/etcd-lab#' /etc/systemd/system/etcd.service
+sudo systemctl daemon-reload
+sudo systemctl start etcd
+```
+
+Lệnh cuối báo lỗi.
+
+1. Tìm nguyên nhân trong log của service.
+2. Sửa để etcd chạy với thư mục `/var/lib/etcd-lab`.
+3. Chứng minh key `color` có giá trị `before`.
+
+<Solution>
+
+Xem service và log của nó:
+
+```bash
+systemctl status etcd --no-pager
+journalctl -u etcd -n 20 --no-pager
+```
+
+Trong log có dòng `permission denied` cho `/var/lib/etcd-lab`. So chủ sở hữu của thư mục với user của service:
+
+```bash
+sudo ls -ld /var/lib/etcd-lab
+systemctl cat etcd
+```
+
+Thư mục thuộc về `root`, còn service chạy với `User=etcd`. Đổi chủ sở hữu rồi start service:
+
+```bash
+sudo chown -R etcd:etcd /var/lib/etcd-lab
+sudo systemctl start etcd
+systemctl is-active etcd
+etcdctl get color
+```
+
+```text
+active
+color
+before
+```
+
+Bạn không cần máy `extra` nữa. Hãy xóa nó trên máy tính của bạn bằng `multipass delete --purge extra`.
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- etcd dưới dạng systemd service: dừng service, restore, `chown` thư mục mới cho user của service, đổi `--data-dir` trong unit file, `daemon-reload`, start.
+- Ba member và một member hỏng: thay member đó, không restore.
+- Ba member mất dữ liệu: restore cùng một snapshot trên cả ba node, mỗi node có `--name` và peer URL riêng.
+- Muốn thêm control plane node sau khi restore, member phải có peer URL thật, không phải `localhost`.

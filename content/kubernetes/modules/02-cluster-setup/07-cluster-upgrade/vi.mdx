@@ -1,57 +1,45 @@
 ---
 title: Upgrade cluster dựng bằng kubeadm
-description: Upgrade một cluster dựng bằng kubeadm từ v1.37 lên v1.38 theo đúng thứ tự được hỗ trợ, control plane trước và worker sau, có drain và uncordon trên từng node.
+description: Upgrade một cluster dựng bằng kubeadm từ v1.37 lên v1.38 theo đúng thứ tự, control plane trước và từng worker sau, có drain và uncordon trên mỗi node.
 ---
 
-Project Kubernetes chỉ duy trì ba minor release mới nhất, và mỗi release nhận bản vá trong khoảng một năm. Một cluster không được upgrade sẽ sớm chạy một version không còn bản vá bảo mật. Bài này upgrade cluster dựng bằng kubeadm của khóa học (`cp1`, `worker1`, `worker2`) từ v1.37.4 lên v1.38.0.
+Mỗi minor release của Kubernetes chỉ nhận bản vá trong khoảng một năm. Sau đó, cluster chạy tiếp mà không còn bản vá bảo mật. Vì vậy upgrade là việc định kỳ của người quản trị, và cũng là một task thường gặp trong kỳ thi CKA.
 
-## Version và skew policy
+Trong bài này, bạn upgrade `cp1` và `worker1` của cluster kubeadm từ v1.37.4 lên v1.38.0. Trong lab, bạn tự upgrade `worker2`. Trong lúc upgrade, cluster vẫn chạy ứng dụng.
 
-Một Kubernetes version có dạng `x.y.z`, gồm major, minor và patch.
+## Node nào trước, node nào sau
 
-- **Patch upgrade** (1.38.0 lên 1.38.2) mang lại các bản sửa lỗi. Package repository giữ nguyên.
-- **Minor upgrade** (1.37 lên 1.38) mang lại tính năng mới và thay đổi về API. Bạn phải chuyển sang package repository khác.
-
-Bạn không thể bỏ qua một minor version. Muốn đi từ 1.36 lên 1.38, trước hết bạn phải upgrade lên 1.37.
-
-Trong lúc upgrade, các component chạy những version khác nhau trong một thời gian ngắn. **Version skew policy** quy định mức chênh lệch nào được hỗ trợ. Bảng dưới đây nêu các quy tắc cho một cluster có `kube-apiserver` chạy 1.38:
-
-| Component | Quy tắc | Version được hỗ trợ |
-| --- | --- | --- |
-| `kube-apiserver` (cluster HA) | Instance mới nhất và instance cũ nhất cách nhau không quá một minor version | 1.38, 1.37 |
-| `kube-controller-manager`, `kube-scheduler`, `cloud-controller-manager` | Không mới hơn `kube-apiserver`, cũ hơn tối đa một minor version | 1.38, 1.37 |
-| `kubelet` | Không mới hơn `kube-apiserver`, cũ hơn tối đa ba minor version | 1.38, 1.37, 1.36, 1.35 |
-| `kube-proxy` | Không mới hơn `kube-apiserver`, cũ hơn tối đa ba minor version | 1.38, 1.37, 1.36, 1.35 |
-| `kubectl` | Mới hơn hoặc cũ hơn `kube-apiserver` một minor version | 1.39, 1.38, 1.37 |
-
-kubeadm có quy tắc riêng: binary kubeadm dùng để upgrade một node phải có cùng minor version với kubeadm đã quản lý node đó trước đây, hoặc mới hơn một minor version.
-
-Các quy tắc này quyết định thứ tự upgrade. Kubelet không bao giờ được mới hơn API server, nên control plane đi trước. Kubelet được phép cũ hơn, nên bạn có thể upgrade các worker sau, từng node một.
-
-## Thứ tự upgrade
+Mọi thứ xoay quanh một quy tắc: **kubelet không bao giờ được mới hơn API server**. Từ đó suy ra thứ tự:
 
 <Diagram name="upgrade-order" />
 
-Hãy làm từng node một. Các bước trên mỗi node theo cùng một trình tự:
+1. Control plane node đi trước, vì API server chạy ở đó.
+2. Các worker đi sau, từng máy một. Kubelet được phép cũ hơn API server tối đa ba minor version, nên cluster vẫn hoạt động khi một số worker chưa được upgrade.
+
+Bạn không được bỏ qua minor version nào. Từ 1.36 lên 1.38, bạn phải đi qua 1.37.
+
+Các giới hạn này nằm trong **version skew policy**. Khi API server chạy 1.38, những version sau được hỗ trợ:
+
+| Component | Version được hỗ trợ |
+| --- | --- |
+| kubelet và kube-proxy | 1.38, 1.37, 1.36, 1.35 |
+| kube-controller-manager và kube-scheduler | 1.38, 1.37 |
+| kubectl | 1.39, 1.38, 1.37 |
+| API server khác trong cùng cluster HA | 1.38, 1.37 |
+
+## Sáu bước trên mỗi node
+
+Node nào cũng đi qua sáu bước giống nhau:
 
 <Diagram name="upgrade-one-node" />
 
-Binary kubeadm mới đi trước, vì nó biết cách cấu hình version mới. Package kubelet đi sau cùng, trên một node đã được drain.
+kubeadm mới đi trước, vì nó biết cách cấu hình version mới. Kubelet đi sau, khi các Pod đã rời khỏi node.
 
 ## Trước khi bắt đầu
 
-- Đọc [release note](https://git.k8s.io/kubernetes/CHANGELOG) của version mới. Chú ý các API bị gỡ bỏ và các giá trị mặc định đã thay đổi.
-- Kiểm tra mọi node đều `Ready` bằng `kubectl get nodes`. `kubeadm upgrade` cũng kiểm tra điều này, cùng với tình trạng của control plane.
-- Lưu một etcd snapshot. Bài tiếp theo, [Backup và restore etcd](/learn/kubernetes/cluster-setup/etcd-backup-restore), hướng dẫn cách làm. Với cluster lab, bản lưu trạng thái của các máy ở cuối phần này là đủ.
-- Kiểm tra container runtime trên mọi node bằng `kubectl get nodes -o wide`. containerd 1.x không báo được cgroup driver của nó cho kubelet. Kubelet v1.38 vẫn còn cơ chế dự phòng cho trường hợp này, nhưng project dự định gỡ bỏ cơ chế đó ở v1.39. Hãy chuyển sang containerd 2.x trước lúc đó.
-- `kubeadm upgrade` không đụng tới workload của bạn. Các Pod chuyển sang node khác là do bạn drain từng node. Trang upgrade chính thức ghi rằng mọi container đều restart, nhưng kubelet hiện tại chỉ restart một container khi tên hoặc image của nó thay đổi.
-- Các static Pod của control plane khởi động lại hai lần: khi kubeadm thay manifest của chúng, và khi kubelet mới start. Cả hai lần, API server của node này đều ngừng hoạt động trong một lúc ngắn.
+Kiểm tra cả ba node đều `Ready` bằng `kubectl get nodes`.
 
-<Callout type="warning" title="Mặc định bắt buộc cgroup v2">
-Từ v1.35, tùy chọn cấu hình `failCgroupV1` của kubelet mặc định là `true`, nên kubelet không start trên node Linux dùng cgroup v1. Điều này quan trọng khi bạn upgrade từ một release cũ hơn. Hãy chạy `stat -fc %T /sys/fs/cgroup/` trên từng node trước khi upgrade. Output phải là `cgroup2fs`.
-</Callout>
-
-Bạn chỉ upgrade được cluster này một lần. Để làm lại nhiều lần, hãy lưu trạng thái của các máy trước khi bắt đầu. Với Multipass, chạy các lệnh sau trên máy tính của bạn:
+Sau đó hãy lưu trạng thái của các máy. Nhờ vậy bạn làm lại bài này được nhiều lần. Với Multipass, chạy các lệnh sau trên máy tính của bạn:
 
 ```bash
 multipass stop cp1 worker1 worker2
@@ -61,164 +49,112 @@ multipass snapshot worker2 --name before-upgrade
 multipass start cp1 worker1 worker2
 ```
 
-Để quay lại, hãy stop cả ba máy, chạy `multipass restore --destructive cp1.before-upgrade` rồi chạy lệnh tương tự cho từng worker, sau đó start lại các máy. Luôn restore mọi máy của cluster cùng nhau, kể cả `cp2`, `cp3` và `lb` nếu bạn có.
+Muốn quay lại, bạn stop cả ba máy, chạy `multipass restore --destructive cp1.before-upgrade` và lệnh tương tự cho từng worker, rồi start lại. Luôn restore mọi máy của cluster cùng nhau, kể cả `cp2`, `cp3` và `lb` nếu bạn có.
 
-## Upgrade control plane node đầu tiên
+<More title="Cần kiểm tra thêm gì trên một cluster đang dùng thật">
 
-Chạy các bước này trên `cp1`. Node này có file `/etc/kubernetes/admin.conf` mà `kubeadm upgrade` cần.
+- Đọc [release note](https://git.k8s.io/kubernetes/CHANGELOG) của version mới. Tìm các API bị gỡ bỏ và các giá trị mặc định đã thay đổi.
+- Lưu một [etcd snapshot](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+- Kiểm tra network plugin có hỗ trợ version mới hay không. Calico v3.33 được test với Kubernetes 1.35, 1.36 và 1.37. Nó vẫn chạy trên v1.38 trong khóa học, nhưng với cluster thật hãy xem [yêu cầu của Calico](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) trước.
+- Kiểm tra mọi node dùng cgroup v2: `stat -fc %T /sys/fs/cgroup/` in ra `cgroup2fs`. Từ v1.35, kubelet mặc định không start trên cgroup v1.
+- Dùng containerd 2.x. Project dự định bỏ phần hỗ trợ cho containerd 1.x trong kubelet v1.39.
+
+</More>
+
+## Upgrade cp1
+
+Chạy mọi lệnh sau trên `cp1`.
 
 <Steps>
 
 ### Chuyển package repository sang v1.38
 
-Mỗi minor version có một repository riêng trên `pkgs.k8s.io`. Hãy đổi `v1.37` thành `v1.38` trong file repository, rồi liệt kê các version kubeadm có sẵn. Trên hệ thống của bạn, file này có thể mang tên khác.
-
-<Tabs labels={["Debian và Ubuntu", "RHEL và Fedora"]}>
-<Tab>
+Mỗi minor version có một repository riêng. Đổi version trong file repository, rồi xem có những patch nào:
 
 ```bash
 sudo sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
-cat /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+apt-cache madison kubeadm
 ```
 
 ```text
-deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.38/deb/ /
+   kubeadm | 1.38.0-1.1 | https://pkgs.k8s.io/core:/stable:/v1.38/deb  Packages
 ```
 
-```bash
-sudo apt update
-sudo apt-cache madison kubeadm
-```
-
-</Tab>
-<Tab>
-
-```bash
-sudo sed -i 's/v1.37/v1.38/g' /etc/yum.repos.d/kubernetes.repo
-cat /etc/yum.repos.d/kubernetes.repo
-```
-
-```ini
-[kubernetes]
-name=Kubernetes
-baseurl=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/
-enabled=1
-gpgcheck=1
-gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key
-exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
-```
-
-```bash
-sudo dnf list --showduplicates kubeadm --disableexcludes=kubernetes
-```
-
-</Tab>
-</Tabs>
-
-Danh sách hiển thị các package version như `1.38.0-1.1`. Hãy chọn patch mới nhất của 1.38. Bài này dùng 1.38.0.
-
-Trên hệ thống dùng DNF5 (Fedora 41 trở lên, RHEL 10 trở lên), hãy thay `--disableexcludes=kubernetes` bằng `--setopt=disable_excludes=kubernetes` trong mọi lệnh `dnf` của bài này.
+Bài này dùng 1.38.0. Nếu chỉ đổi patch, ví dụ từ 1.38.0 lên 1.38.2, bạn không cần đổi repository.
 
 ### Upgrade kubeadm
 
-Các package đang được hold (apt) hoặc exclude (dnf), nên một lần update hệ thống thông thường không thay đổi chúng. Hãy bỏ hold cho kubeadm, cài version mới rồi hold lại.
-
-<Tabs labels={["Debian và Ubuntu", "RHEL và Fedora"]}>
-<Tab>
+Package đang được hold, nên bạn bỏ hold, cài version mới rồi hold lại:
 
 ```bash
-sudo apt-mark unhold kubeadm && \
-sudo apt-get update && sudo apt-get install -y kubeadm='1.38.0-*' && \
+sudo apt-mark unhold kubeadm
+sudo apt-get install -y kubeadm='1.38.0-*'
 sudo apt-mark hold kubeadm
+kubeadm version -o short
 ```
 
-</Tab>
-<Tab>
+Lệnh cuối phải in ra `v1.38.0`.
 
-```bash
-sudo dnf install -y kubeadm-'1.38.0-*' --disableexcludes=kubernetes
-```
+### Xem trước và apply
 
-</Tab>
-</Tabs>
-
-Kiểm tra kết quả:
-
-```bash
-kubeadm version
-```
-
-### Kiểm tra upgrade plan
+`plan` kiểm tra cluster và cho biết những gì sẽ thay đổi. Lệnh này chưa sửa gì:
 
 ```bash
 sudo kubeadm upgrade plan
 ```
 
-Lệnh này kiểm tra cluster có upgrade được hay không và in ra các version bạn có thể upgrade lên. Ở bước này chưa có gì thay đổi. Trước khi làm tiếp, hãy sửa mọi vấn đề mà lệnh này báo.
+Output có một bảng như sau, đã được rút gọn:
 
-### Apply upgrade
+```text
+COMPONENT                 NODE      CURRENT   TARGET
+kube-apiserver            cp1       v1.37.4   v1.38.0
+kube-controller-manager   cp1       v1.37.4   v1.38.0
+kube-scheduler            cp1       v1.37.4   v1.38.0
+kube-proxy                          1.37.4    v1.38.0
+CoreDNS                             v1.14.6   v1.15.0
+etcd                      cp1       3.7.0-0   3.7.3-0
+```
+
+Nếu `plan` báo lỗi, hãy sửa lỗi đó trước. Nếu không, hãy apply và trả lời `y`:
 
 ```bash
 sudo kubeadm upgrade apply v1.38.0
 ```
 
-kubeadm hỏi xác nhận, rồi làm các việc sau:
-
-- Nó pull các image mới và lần lượt thay static Pod manifest của `etcd`, `kube-apiserver`, `kube-controller-manager` và `kube-scheduler`. Nếu một component không khởi động được, kubeadm rollback component đó. API server restart, nên `kubectl` có thể lỗi trong vài giây.
-- Nó renew các certificate mà nó quản lý trên node này.
-- Nó upgrade hai addon CoreDNS và kube-proxy.
-
-Một task có thể yêu cầu giữ nguyên etcd. Khi đó hãy thêm flag `--etcd-upgrade=false`.
-
-Lệnh kết thúc bằng các dòng sau:
+Lệnh chạy khoảng ba phút. Nó thay lần lượt static Pod của control plane, renew các certificate, rồi upgrade CoreDNS và kube-proxy. Output kết thúc bằng:
 
 ```text
 [upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.38.0".
-
-[upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
 ```
 
-Sau bước này, hãy xem tài liệu của CNI plugin bạn đang dùng. Một số plugin cần được upgrade riêng cho version Kubernetes mới. Calico v3.33 ghi Kubernetes 1.35, 1.36 và 1.37 là các version đã được test. Cluster của khóa học vẫn chạy được với bản này trên v1.38, nhưng trước khi upgrade một cluster cho công việc thật, hãy xem [Calico system requirements](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements) để tìm bản mới hơn.
+Nếu một task yêu cầu giữ nguyên etcd, hãy thêm `--etcd-upgrade=false`.
 
-### Drain node
+Lúc này `kubectl get nodes` vẫn hiển thị `v1.37.4` cho `cp1`. Cột `VERSION` là version của kubelet, và bạn chưa upgrade kubelet.
+
+### Drain cp1
 
 ```bash
 kubectl drain cp1 --ignore-daemonsets
 ```
 
-Lệnh này đánh dấu `cp1` là **unschedulable**, nên scheduler không đặt Pod mới lên node. Sau đó nó evict các Pod trên node, ví dụ CoreDNS. Các static Pod của control plane vẫn ở lại.
+**Drain** làm hai việc. Nó đánh dấu node là unschedulable, nên không có Pod mới nào tới đây. Sau đó nó evict các Pod trên node, ví dụ CoreDNS, và controller của chúng tạo Pod thay thế trên node khác. Static Pod của control plane vẫn ở lại.
 
 ### Upgrade kubelet và kubectl
 
-<Tabs labels={["Debian và Ubuntu", "RHEL và Fedora"]}>
-<Tab>
-
 ```bash
-sudo apt-mark unhold kubelet kubectl && \
-sudo apt-get update && sudo apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*' && \
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*'
 sudo apt-mark hold kubelet kubectl
-```
-
-</Tab>
-<Tab>
-
-```bash
-sudo dnf install -y kubelet-'1.38.0-*' kubectl-'1.38.0-*' --disableexcludes=kubernetes
-```
-
-</Tab>
-</Tabs>
-
-Restart kubelet:
-
-```bash
 sudo systemctl daemon-reload
 sudo systemctl restart kubelet
 ```
 
-### Uncordon node
+Hai lệnh cuối cho kubelet mới chạy. Quên chúng là lỗi thường gặp nhất trong task này.
 
-Kubelet mới tạo lại các static Pod của control plane. Cho tới khi API server chạy lại, `kubectl` báo lỗi `connection refused` hoặc `Forbidden`. Hãy chờ vài giây và lặp lại các lệnh cho tới khi cả hai chạy được:
+### Uncordon cp1
+
+`uncordon` gỡ dấu unschedulable. Kubelet mới tạo lại các static Pod, nên trong vài giây `kubectl` báo `connection refused` hoặc `Forbidden`. Lặp lại cho tới khi cả hai lệnh chạy được:
 
 ```bash
 kubectl uncordon cp1
@@ -234,213 +170,185 @@ worker2   Ready    worker          40d   v1.37.4
 
 </Steps>
 
-Cột `VERSION` hiển thị version của kubelet trên từng node, không phải version của API server. Cột này chỉ thay đổi sau khi bạn upgrade và restart kubelet.
+Nếu cluster có thêm control plane node, hãy upgrade chúng ngay sau `cp1`, từng node một. Các bước giống hệt, chỉ khác một lệnh: chạy `sudo kubeadm upgrade node` thay cho `plan` và `apply`.
 
-### Các control plane node còn lại
+## Upgrade worker1
 
-Cluster dùng [control plane có tính sẵn sàng cao](/learn/kubernetes/cluster-setup/high-availability-control-plane) có thêm các control plane node khác. Hãy upgrade chúng từng node một, sau node đầu tiên. Các bước giống hệt, chỉ khác hai điểm:
-
-- Chạy `sudo kubeadm upgrade node` thay cho `sudo kubeadm upgrade apply v1.38.0`.
-- Không chạy `kubeadm upgrade plan`, và không upgrade CNI plugin lần nữa.
-
-kubeadm chỉ upgrade CoreDNS và kube-proxy sau khi mọi control plane node đã chạy version mới.
-
-## Upgrade các worker node
-
-Hãy upgrade từng worker một, để các node còn lại chạy được những Pod bị evict. Các bước cho `worker1`:
+Vẫn là sáu bước đó, với hai điểm khác. Worker dùng `kubeadm upgrade node`. Còn `drain` và `uncordon` chạy trên `cp1`, nơi `kubectl` có quyền admin.
 
 <Steps>
 
-### Upgrade kubeadm và kubectl trên worker
-
-Trên `worker1`, hãy chuyển package repository sang v1.38 giống như trên `cp1`. Sau đó upgrade kubeadm cùng với kubectl, để `kubectl` trên node vẫn nằm trong mức skew được hỗ trợ.
-
-<Tabs labels={["Debian và Ubuntu", "RHEL và Fedora"]}>
-<Tab>
+### Trên worker1: kubeadm
 
 ```bash
-sudo apt-mark unhold kubeadm kubectl && \
-sudo apt-get update && sudo apt-get install -y kubeadm='1.38.0-*' kubectl='1.38.0-*' && \
-sudo apt-mark hold kubeadm kubectl
-```
-
-</Tab>
-<Tab>
-
-```bash
-sudo dnf install -y kubeadm-'1.38.0-*' kubectl-'1.38.0-*' --disableexcludes=kubernetes
-```
-
-</Tab>
-</Tabs>
-
-### Upgrade cấu hình kubelet
-
-```bash
+sudo sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-mark unhold kubeadm
+sudo apt-get install -y kubeadm='1.38.0-*'
+sudo apt-mark hold kubeadm
 sudo kubeadm upgrade node
 ```
 
-Trên worker, lệnh này chỉ tải cấu hình của cluster về và upgrade cấu hình kubelet tại node.
+Trên worker, `kubeadm upgrade node` chỉ cập nhật cấu hình kubelet của node này.
 
-### Drain worker
-
-Chạy lệnh này trên `cp1`, nơi `kubectl` có quyền admin:
+### Trên cp1: drain
 
 ```bash
 kubectl drain worker1 --ignore-daemonsets
 ```
 
-Nếu lệnh dừng lại và báo lỗi, phần "Drain làm gì" bên dưới giải thích bạn cần flag nào.
+Lệnh có thể mất một phút. Nếu nó in `Cannot evict pod` cho Pod `calico-typha`, bạn chỉ cần chờ, vì drain tự thử lại. Lệnh đã xong khi bạn thấy `node/worker1 drained`.
 
-### Upgrade kubelet
-
-Quay lại `worker1`:
-
-<Tabs labels={["Debian và Ubuntu", "RHEL và Fedora"]}>
-<Tab>
+### Trên worker1: kubelet
 
 ```bash
-sudo apt-mark unhold kubelet && \
-sudo apt-get update && sudo apt-get install -y kubelet='1.38.0-*' && \
-sudo apt-mark hold kubelet
-```
-
-</Tab>
-<Tab>
-
-```bash
-sudo dnf install -y kubelet-'1.38.0-*' --disableexcludes=kubernetes
-```
-
-</Tab>
-</Tabs>
-
-```bash
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*'
+sudo apt-mark hold kubelet kubectl
 sudo systemctl daemon-reload
 sudo systemctl restart kubelet
 ```
 
-### Uncordon worker
-
-Trên `cp1`:
+### Trên cp1: uncordon
 
 ```bash
 kubectl uncordon worker1
+kubectl get nodes
 ```
+
+`worker1` là `Ready` với `v1.38.0`. Các Pod đã chuyển đi không tự quay lại. Node chỉ nhận Pod mới.
 
 </Steps>
 
-Lặp lại các bước cho `worker2`. Sau đó kiểm tra mọi node đều `Ready` và hiển thị `v1.38.0`:
+<More title="Các lệnh cho RHEL, Rocky Linux và Fedora">
+
+Thứ tự vẫn như trên. Chỉ các lệnh về package là khác. Dòng `exclude` trong file repository đóng vai trò của `hold`, và `--disableexcludes` cho phép bỏ qua dòng đó một lần. Chuyển repository và upgrade kubeadm:
 
 ```bash
-kubectl get nodes
+sudo sed -i 's/v1.37/v1.38/g' /etc/yum.repos.d/kubernetes.repo
+sudo dnf list --showduplicates kubeadm --disableexcludes=kubernetes
+sudo dnf install -y kubeadm-'1.38.0-*' --disableexcludes=kubernetes
 ```
 
-## Drain làm gì
+Upgrade kubelet và kubectl sau khi drain:
 
-`kubectl drain` làm hai việc. Nó cordon node, nên scheduler không đặt Pod mới lên node đó. Sau đó nó evict các Pod, và controller của chúng tạo Pod thay thế trên những node khác. `kubectl uncordon` chỉ gỡ dấu unschedulable. Lệnh này không chuyển các Pod trở lại node.
+```bash
+sudo dnf install -y kubelet-'1.38.0-*' kubectl-'1.38.0-*' --disableexcludes=kubernetes
+```
 
-Drain dừng lại và báo lỗi khi gặp những Pod mà nó không evict an toàn được. Các flag sau cho drain biết phải làm gì:
+Trên hệ thống dùng DNF5 (Fedora 41 trở lên, RHEL 10 trở lên), hãy thay `--disableexcludes=kubernetes` bằng `--setopt=disable_excludes=kubernetes`.
 
-| Flag | Dùng khi | Tác dụng |
+</More>
+
+## Khi drain không chạy tiếp
+
+Drain dừng lại và báo lỗi khi gặp Pod mà nó không chắc bạn muốn mất. Thông báo lỗi cho biết flag cần thêm:
+
+| Drain gặp | Flag | Hậu quả |
 | --- | --- | --- |
-| `--ignore-daemonsets` | Node chạy các Pod của DaemonSet (gần như luôn có: kube-proxy, CNI) | Drain bỏ qua các Pod này. Chúng tiếp tục chạy trên node. |
-| `--delete-emptydir-data` | Pod dùng volume `emptyDir` | Drain evict các Pod đó. Dữ liệu trong `emptyDir` bị mất. |
-| `--force` | Pod không có controller (bare Pod) | Drain xóa các Pod đó. Không có gì tạo lại chúng. |
-| `--timeout` | Bạn không muốn chờ vô thời hạn | Drain ngừng thử sau khoảng thời gian này, ví dụ `--timeout=120s`. |
+| Pod của DaemonSet | `--ignore-daemonsets` | Các Pod này ở lại trên node |
+| Pod có volume `emptyDir` | `--delete-emptydir-data` | Mất dữ liệu trong `emptyDir` |
+| Pod không có controller | `--force` | Pod bị xóa, không có gì tạo lại |
 
-Drain dùng Eviction API, nên nó tôn trọng mọi **PodDisruptionBudget** (PDB). PDB là object ghi số Pod của một ứng dụng phải còn chạy trong lúc bảo trì. Nếu một lần evict làm vi phạm budget, API từ chối, và drain thử lại sau mỗi vài giây:
+Trường hợp thứ tư không có lỗi, drain chỉ lặp lại mãi một dòng:
 
 ```text
-error when evicting pods/"web-7c5ddbdf54-x8k2p" -n "demo" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+error when evicting pods/"web-7b5df79cd6-lhf5d" -n "demo" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
 ```
 
-Drain bị chặn cho tới khi budget cho phép evict. Một PDB có `minAvailable: 2` trên một Deployment có hai replica sẽ không bao giờ cho phép. Hãy liệt kê các budget bằng `kubectl get pdb -A`, rồi thêm một replica hoặc sửa lại PDB. Flag `--disable-eviction` xóa Pod và bỏ qua mọi budget, vì vậy hãy tránh dùng nó. Xem bài [Topology Spread và PodDisruptionBudget](/learn/kubernetes/scheduling/topology-spread-and-disruption-budgets) để biết về object PDB và bài [Troubleshoot node](/learn/kubernetes/troubleshooting/troubleshoot-nodes) để biết thêm các lỗi khi drain.
+Nguyên nhân là một **PodDisruptionBudget** (PDB). Object này ghi số Pod của một ứng dụng phải luôn còn chạy. Ví dụ, PDB yêu cầu 2 Pod và Deployment có đúng 2 replica. Khi đó không Pod nào được phép rời đi, và drain chờ mãi.
+
+Xem các budget bằng `kubectl get pdb -A`. Cột `ALLOWED DISRUPTIONS` là `0` ở budget đang chặn. Cách xử lý là tăng số replica, hoặc sửa PDB nếu nó đặt sai. Đừng dùng `--disable-eviction`, vì flag này bỏ qua mọi budget. Bài [Topology Spread và PodDisruptionBudget](/learn/kubernetes/scheduling/topology-spread-and-disruption-budgets) giải thích thêm về PDB.
+
+`--timeout=60s` cho drain dừng lại sau một phút thay vì chờ mãi.
 
 ## Khi upgrade thất bại
 
-- `kubeadm upgrade` có tính idempotent. Nếu lệnh dừng giữa chừng, ví dụ sau một lần reboot, hãy chạy lại đúng lệnh đó.
-- `sudo kubeadm upgrade apply v1.38.0 --force` sửa cluster đang ở state lỗi mà không đổi version. Hãy ghi đúng version mà cluster đang chạy. Nếu thiếu version, lệnh dừng lại và báo lỗi.
-- kubeadm ghi các bản backup vào `/etc/kubernetes/tmp`: thư mục `kubeadm-backup-etcd-...` chứa dữ liệu etcd của node này, còn `kubeadm-backup-manifests-...` chứa các static Pod manifest cũ. Nếu rollback tự động thất bại, hãy copy chúng về lại `/var/lib/etcd` và `/etc/kubernetes/manifests`. Sau khi upgrade thành công, bạn phải tự xóa các thư mục này.
-- Nếu kubelet không start sau khi upgrade, hãy đọc `systemctl status kubelet` và `journalctl -xeu kubelet`.
+- `kubeadm upgrade` dừng giữa chừng: chạy lại đúng lệnh đó. Lệnh chạy nhiều lần vẫn an toàn.
+- Cluster ở trạng thái lỗi dù version đã đúng: `sudo kubeadm upgrade apply v1.38.0 --force`, với version mà cluster đang chạy.
+- Kubelet không start: đọc `systemctl status kubelet` và `journalctl -u kubelet`.
+- Cần file cũ: kubeadm lưu manifest và dữ liệu etcd cũ trong `/etc/kubernetes/tmp`. Hãy tự xóa thư mục này khi upgrade đã thành công.
 
-<Lab title="Upgrade control plane node cp1 lên v1.38.0">
+<Callout type="exam">
+Task nêu tên node và version đích. Chỉ upgrade node đó, và dùng đúng version trong đề. Trang "Upgrading kubeadm clusters" trên kubernetes.io có đủ mọi lệnh, bạn được mở và copy từ đó. Hai bước hay bị quên là restart kubelet và `kubectl uncordon`.
+</Callout>
 
-Cluster đang chạy Kubernetes v1.37.4. Node `cp1` dùng package apt từ `pkgs.k8s.io`.
+## Thực hành
 
-Upgrade `cp1` lên v1.38.0:
+<Lab title="Upgrade worker2 khi drain bị chặn">
 
-- Upgrade kubeadm, rồi dùng kubeadm để upgrade các component của control plane.
-- Drain `cp1` trước khi upgrade kubelet.
-- Upgrade kubelet và kubectl, rồi restart kubelet.
-- Cuối cùng, `cp1` phải `Ready`, schedulable và hiển thị `v1.38.0`.
+`cp1` và `worker1` đã chạy v1.38.0. Chạy các lệnh sau trên `cp1` để tạo một ứng dụng có PDB:
 
-Không upgrade các worker node. Nếu bạn đã upgrade `cp1` theo các bước trong bài, trước tiên hãy quay lại snapshot của các máy.
+```bash
+kubectl create namespace demo
+kubectl -n demo create deployment web --image=nginx:1.29 --replicas=4
+kubectl -n demo rollout status deployment web
+kubectl -n demo create pdb web --selector=app=web --min-available=4
+```
+
+1. Upgrade `worker2` lên v1.38.0. Cuối cùng các package phải được hold.
+2. Drain sẽ bị chặn. Tìm nguyên nhân và xử lý, nhưng không xóa hay sửa PDB, và không dùng `--disable-eviction`.
+3. Kết quả: cả ba node `Ready`, schedulable và hiển thị `v1.38.0`. Deployment `web` luôn có ít nhất 4 Pod ready.
 
 <Solution>
 
-Kết nối vào node, chuyển sang root và cho `kubectl` dùng kubeconfig của admin. User root không có `~/.kube/config`:
+Trên `worker2`, upgrade kubeadm và cấu hình của node:
 
 ```bash
-ssh cp1
-sudo -i
-export KUBECONFIG=/etc/kubernetes/admin.conf
+sudo sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-mark unhold kubeadm
+sudo apt-get install -y kubeadm='1.38.0-*'
+sudo apt-mark hold kubeadm
+sudo kubeadm upgrade node
 ```
 
-Chuyển repository và upgrade kubeadm:
+Trên `cp1`, thử drain rồi xem budget:
 
 ```bash
-sed -i 's/v1.37/v1.38/' /etc/apt/sources.list.d/kubernetes.list
-apt-get update
-apt-cache madison kubeadm
-apt-mark unhold kubeadm
-apt-get install -y kubeadm='1.38.0-*'
-apt-mark hold kubeadm
-kubeadm version
+kubectl drain worker2 --ignore-daemonsets --timeout=60s
+kubectl -n demo get pdb web
 ```
 
-Upgrade control plane:
+Drain dừng sau một phút với lỗi về disruption budget. PDB yêu cầu 4 Pod, Deployment có đúng 4 Pod, nên `ALLOWED DISRUPTIONS` là `0`. Thêm một replica thì một Pod được phép rời đi:
 
 ```bash
-kubeadm upgrade plan
-kubeadm upgrade apply v1.38.0
+kubectl -n demo scale deployment web --replicas=5
+kubectl -n demo rollout status deployment web
+kubectl drain worker2 --ignore-daemonsets
 ```
 
-Drain node, upgrade kubelet và kubectl, rồi restart kubelet:
+Drain evict từng Pod một và chờ Pod thay thế ready, nên budget không bị vi phạm. Khi thấy `node/worker2 drained`, quay lại `worker2`:
 
 ```bash
-kubectl drain cp1 --ignore-daemonsets
-apt-mark unhold kubelet kubectl
-apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*'
-apt-mark hold kubelet kubectl
-systemctl daemon-reload
-systemctl restart kubelet
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.38.0-*' kubectl='1.38.0-*'
+sudo apt-mark hold kubelet kubectl
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
 ```
 
-Kubelet mới cũng tạo lại Pod của API server, nên `kubectl` báo lỗi trong vài giây. Đưa node về trạng thái schedulable rồi kiểm tra. Lặp lại các lệnh cho tới khi chạy được:
+Hoàn tất trên `cp1`:
 
 ```bash
-kubectl uncordon cp1
+kubectl uncordon worker2
 kubectl get nodes
-kubectl -n kube-system get pods -o wide
+kubectl -n demo get deployment web
+kubectl delete namespace demo
 ```
 
-`cp1` hiển thị `Ready` và `v1.38.0`, không còn `SchedulingDisabled`. Các worker vẫn hiển thị `v1.37.4`, và skew policy cho phép điều này.
+Nếu `worker2` vẫn hiển thị `v1.37.4`, kubelet mới chưa kịp báo cáo. Hãy chạy lại `kubectl get nodes` sau vài giây.
 
 </Solution>
 
 </Lab>
 
-Sau bài lab, hãy upgrade `worker1` và `worker2` theo các bước ở phần "Upgrade các worker node". Các bài tiếp theo dùng cluster ở v1.38.0.
-
-<Callout type="exam">
-Một task upgrade trong CKA nêu tên node và version đích chính xác. Chỉ upgrade node đó, và dùng version trong đề cho cả tên package lẫn lệnh `kubeadm upgrade apply`. Trang "Upgrading kubeadm clusters" trên kubernetes.io có đủ mọi lệnh. Hãy mở trang đó và copy từ đó. Những bước hay bị quên nhất là `systemctl daemon-reload` kèm `systemctl restart kubelet`, và `kubectl uncordon` ở cuối. Hãy chạy `kubectl drain` và `kubectl uncordon` ở nơi `kubectl` có quyền admin, không phải trên worker.
-</Callout>
+Muốn luyện lại phần control plane, hãy quay về snapshot `before-upgrade` rồi upgrade `cp1` mà không nhìn bài. Các bài tiếp theo dùng cluster ở v1.38.0.
 
 ## Tóm tắt
 
-- Upgrade từng minor version một, và không bao giờ chạy kubelet mới hơn `kube-apiserver`.
-- Thứ tự: control plane node đầu tiên (`kubeadm upgrade apply`), các control plane node còn lại (`kubeadm upgrade node`), rồi tới các worker, từng node một.
-- Trên mỗi node: chuyển repository, upgrade kubeadm, chạy `kubeadm upgrade`, drain, upgrade và restart kubelet, uncordon.
-- `kubectl drain` cần `--ignore-daemonsets` trên hầu hết mọi node, và một PodDisruptionBudget có thể chặn nó.
-- `kubeadm upgrade` renew các certificate mà nó quản lý. Xem bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates).
+- Kubelet không bao giờ được mới hơn API server. Vì vậy control plane đi trước, rồi tới từng worker một, và mỗi lần chỉ lên một minor version.
+- Sáu bước trên mỗi node: đổi repository, upgrade kubeadm, chạy `kubeadm upgrade`, drain, upgrade và restart kubelet, uncordon.
+- `cp1` dùng `kubeadm upgrade apply v1.38.0`. Mọi node khác dùng `kubeadm upgrade node`.
+- Cột `VERSION` của `kubectl get nodes` là version của kubelet.
+- PodDisruptionBudget có thể chặn drain. Tăng số replica là cách an toàn để drain chạy tiếp.
