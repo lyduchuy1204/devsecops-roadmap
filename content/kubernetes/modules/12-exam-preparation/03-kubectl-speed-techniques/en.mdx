@@ -3,26 +3,92 @@ title: kubectl Speed Techniques
 description: Generate YAML instead of typing it, change objects with one command, query with jsonpath, and verify every task fast in the CKA and CKAD exams.
 ---
 
-Both exams give you about 6 to 8 minutes for each task. You lose most of this time when you type YAML by hand, look for a field name, or fix indentation. This lesson shows the `kubectl` habits that remove that work: generate, edit, apply, verify.
+Both exams give you about 6 to 8 minutes for each task. Most of this time goes away when you type YAML by hand, look for a field name, or repair indentation. This lesson shows the `kubectl` habits that save this time: generate, edit, apply, verify. Use any practice cluster, for example the kind cluster.
 
-## The workflow
+## One task from start to finish
+
+**Task.** In the namespace `demo`, create the Pod `web` with the image `nginx:1.29` and the label `tier=front`. The container may use at most 128Mi of memory.
 
 <Diagram name="generate-edit-apply" />
 
-Simple changes skip the file: `kubectl set`, `kubectl scale`, `kubectl label`, and `kubectl patch` change a live object with one command.
+<Steps>
 
-## Set up the shell
+### Set the namespace
 
-In the exam, the task hosts already have `kubectl` with the alias `k` and Bash autocompletion. On your own machine, set them up the way the [kubectl Quick Reference](https://kubernetes.io/docs/reference/kubectl/quick-reference/) shows. The `bash-completion` package must be installed first.
+The namespace for this example does not exist yet, so create it. Then make it the default of your `kubectl`, so that you cannot forget it in a later command:
+
+```bash
+kubectl create namespace demo
+kubectl config set-context --current --namespace=demo
+```
+
+### Generate the YAML
+
+`--dry-run=client` builds the object on your machine and sends nothing to the cluster. `-o yaml` prints it, and `>` saves it to a file:
+
+```bash
+kubectl run web --image=nginx:1.29 --labels=tier=front --dry-run=client -o yaml > web.yaml
+```
+
+### Edit only what is missing
+
+`kubectl run` has no flag for the memory limit. Open the file with `vim web.yaml` and change only the line `resources: {}`:
+
+```yaml title="web.yaml" {11-13}
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    tier: front
+  name: web
+spec:
+  containers:
+  - image: nginx:1.29
+    name: web
+    resources:
+      limits:
+        memory: 128Mi
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+```
+
+### Apply and verify
+
+Check exactly the points of the task: the status, the label, and the limit:
+
+```bash
+kubectl apply -f web.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=60s
+kubectl get pod web --show-labels
+kubectl get pod web -o jsonpath='{.spec.containers[0].resources.limits.memory}{"\n"}'
+```
+
+```text
+pod/web created
+pod/web condition met
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+web    1/1     Running   0          3s    tier=front
+128Mi
+```
+
+</Steps>
+
+You typed only the two lines `limits` and `memory`. `kubectl` wrote everything else. The next sections make each step faster.
+
+## Prepare the shell
+
+In the exam, the hosts already have the alias `k` for `kubectl` and completion with the Tab key. On your own machine, install the package `bash-completion` and add both:
 
 ```bash
 source <(kubectl completion bash)
-echo "source <(kubectl completion bash)" >> ~/.bashrc
 alias k=kubectl
 complete -o default -F __start_kubectl k
 ```
 
-Then add two shell variables. They are not part of `kubectl`. They only save typing. They exist only in the current shell, so in the exam you set them again on every host after `ssh`:
+Press Tab often. It completes commands, flags, and the names of objects in the cluster, so you also make fewer typing errors.
+
+Two shell variables save more typing. They are not a part of `kubectl`, and they are for Bash, as in the exam. The default shell of macOS is zsh. It does not split `$do` into two flags, so run `bash` first there:
 
 ```bash
 export do="--dry-run=client -o yaml"
@@ -30,16 +96,26 @@ export now="--force --grace-period=0"
 ```
 
 ```bash
-k run web --image=nginx:1.29 $do > web-pod.yaml
-k apply -f web-pod.yaml
-k delete pod web $now
+k run test --image=nginx:1.29 $do > test.yaml
+k apply -f test.yaml
+k delete pod test $now
 ```
 
-Press Tab often. Completion fills in commands, flags, resource types, and the names of objects in the cluster, so you also make fewer typos.
+`$now` deletes a Pod at once, without the wait of 30 seconds. `--grace-period=0` works only together with `--force`. The container can keep running on the node for a moment, so use it only for a Pod of your own that you create again.
 
-## Generate YAML
+For YAML, `vim` must insert spaces and no tabs. In this file, Tab gives two spaces, and `>` and `<` move a marked block by two spaces:
 
-`--dry-run=client` builds the object on your machine and does not send it to the API server. With `-o yaml` you get a manifest to save, edit, and apply. `kubectl expose` and `kubectl autoscale` still read the workload from the cluster, so it must exist first.
+```bash
+echo 'set expandtab tabstop=2 shiftwidth=2' >> ~/.vimrc
+```
+
+Before you paste a manifest from the documentation, type `:set paste`, so that `vim` adds no indentation of its own. After the paste, type `:set nopaste`. While `paste` is on, `vim` switches `expandtab` off, so the Tab key inserts a real tab again.
+
+The variables and the `vim` settings exist only on the host where you set them. In the exam, set them again after each `ssh`, when the task needs YAML.
+
+## Generate: kinds with a generator
+
+This table is for lookup. Each command prints a complete manifest. Without `$do` it creates the object at once:
 
 | Resource | Generator |
 | --- | --- |
@@ -65,16 +141,18 @@ Press Tab often. Completion fills in commands, flags, resource types, and the na
 | HorizontalPodAutoscaler | `k autoscale deployment web --min=2 --max=5 --cpu=80% $do` |
 | ServiceAccount token | `k create token app-sa --duration=1h` (prints a token, creates no object) |
 
+`kubectl expose` and `kubectl autoscale` read the Deployment from the cluster, so it must exist first.
+
 Two rules save many mistakes:
 
-- **Flags before `--`.** In `kubectl create job`, `kubectl create cronjob`, and `kubectl create deployment`, everything after `--` becomes the `command` of the container. In `kubectl run` it becomes `args`, or `command` if you add the `--command` flag.
-- **Namespace in the command.** Add `-n demo` to the generator, and the manifest gets `namespace: demo` in its metadata.
+- **Flags come before `--`.** Everything after `--` is the command of the container. In `kubectl run` it becomes `args`, or `command` when you add the flag `--command`.
+- **Write the namespace into the command.** With `-n demo`, the manifest gets `namespace: demo`.
 
-## Resources without a generator
+## Copy: kinds without a generator
 
-Some kinds have no `kubectl create` subcommand. Copy a manifest from the documentation and change the names. These pages have complete examples:
+For some kinds there is no `kubectl create`. Copy a manifest from the documentation and change the names. These pages have complete examples:
 
-| Resource | Where to copy from |
+| Kind | Page |
 | --- | --- |
 | PersistentVolume, PersistentVolumeClaim | [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) |
 | StorageClass | [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) |
@@ -83,174 +161,145 @@ Some kinds have no `kubectl create` subcommand. Copy a manifest from the documen
 | Gateway, HTTPRoute | [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) and [HTTP routing](https://gateway-api.sigs.k8s.io/guides/user-guides/http-routing/) |
 | StatefulSet | [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) |
 
-A DaemonSet is close to a Deployment, so generate a Deployment and change it:
+A DaemonSet is almost a Deployment. So generate a Deployment and change the file:
 
 ```bash
 k create deployment agent --image=busybox:1.36 $do -- sleep 3600 > agent.yaml
-vim agent.yaml
 ```
 
-In the file, change `kind: Deployment` to `kind: DaemonSet`, and delete the lines `replicas`, `strategy`, and `status`. The selector and the Pod template stay as they are. See [DaemonSets](/learn/kubernetes/workloads/daemonsets).
+Change `kind: Deployment` to `kind: DaemonSet`, and delete the lines `replicas`, `strategy`, and `status`. The rest stays as it is.
 
-## Find a field fast
+## Find a field
 
-`kubectl explain` reads the schema from the API server, so it matches the cluster version. With `--recursive` it prints the whole tree, and `grep` finds the field in it:
+`kubectl explain` prints the fields of an object. It asks your cluster, so it always fits the version. `--recursive` prints the whole tree, and `grep` finds a field in it:
 
 ```bash
 k explain pod.spec.containers.securityContext
-k explain deployment.spec.strategy --recursive
-k explain pod.spec --recursive | grep -i -A3 tolerations
+k explain pod.spec --recursive | grep -A 3 tolerations
 ```
 
-Use the dotted path to go down one level at a time. The output also shows the type of each field, for example `<[]Container>` for a list, so you know whether you need a `-` in the YAML.
+The type behind a field tells you how to write it. `<[]Container>` with `[]` is a list, so each entry begins with a `-`.
 
-## Change live objects
+## Change an object without a file
 
-The examples in this section and the next ones use these objects. Create them first:
+For a small change you need no YAML. Create a Deployment to try the commands:
 
 ```bash
-k create namespace demo
-k config set-context --current --namespace=demo
 k create deployment web --image=nginx:1.28 --replicas=3
 k expose deployment web --port=80
 k create configmap app-config --from-literal=LOG_LEVEL=debug
-k create secret generic db-pass --from-literal=password=s3cret
 k create serviceaccount app-sa
 ```
 
-### Set commands
-
-`kubectl set` changes one part of a workload and, for a Deployment, starts a rollout:
+`kubectl set` changes one part of the Pod template and starts a rollout. In `nginx=nginx:1.29`, the first `nginx` is the name of the container:
 
 ```bash
 k set image deployment/web nginx=nginx:1.29
-k set resources deployment/web -c nginx --requests=cpu=100m,memory=128Mi --limits=cpu=200m,memory=256Mi
-k set env deployment/web LOG_LEVEL=debug
+k set resources deployment/web -c nginx --requests=cpu=100m,memory=128Mi --limits=memory=256Mi
 k set env deployment/web --from=configmap/app-config
 k set serviceaccount deployment web app-sa
 ```
 
-`kubectl scale --replicas=5 deployment/web` and `kubectl label pod web tier=front` are also one line each.
-
-### Patch
-
-`kubectl patch` changes a field without an editor. The default type is a strategic merge patch. The first command needs a PersistentVolume with the name `pv-data`:
+Other fields have their own commands, or you use `patch`. The JSON of `patch` has the same structure as the YAML:
 
 ```bash
-k patch pv pv-data -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-k patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"nginx:1.29"}]}}}}'
+k scale deployment/web --replicas=5
+k label deployment web team=shop
+k patch deployment web -p '{"spec":{"revisionHistoryLimit":5}}'
+k rollout status deployment/web
 ```
 
-### Edit and replace
+`kubectl edit deployment web` opens the live object in `vim` and saves it when you close the editor.
 
-`kubectl edit` opens the live object in an editor and saves it when you close the editor. Many fields of a running Pod cannot change, for example the volumes or the command. When an edit fails, `kubectl` keeps your changes in a temporary file and prints its path. Recreate the Pod from that file:
+### When a field of a Pod cannot change
+
+In a running Pod, most fields are fixed. `kubectl edit pod web` then prints an error and the path of a temporary file with your change. You do not have to start again. Create the Pod from this file:
 
 ```bash
 k replace --force -f /tmp/kubectl-edit-1234567.yaml
 ```
 
-`replace --force` deletes the object and creates it again. Use it for a bare Pod. For a Deployment, edit the Pod template instead, and the Deployment replaces the Pods for you.
+`replace --force` deletes the object and creates it again. For a Deployment you never need this: edit the Deployment, and it replaces its Pods.
 
-<Callout type="warning" title="Force deletion has a risk">
-`--grace-period=0` works only together with `--force`. Without `--force`, `kubectl` changes the value to 1 second. With both flags, the API object goes away at once, without a wait for the containers to stop. The processes can keep running on the node for some time. Use it in the exam for a bare Pod that you recreate. Do not use it on StatefulSet Pods or on Pods that write to shared storage.
-</Callout>
+## Print exactly what the task asks for
 
-## Namespace and context
-
-Set the namespace of the task once, and every command uses it:
+Many tasks want one value in a file. `-o jsonpath` prints single fields, and `-o custom-columns` prints a table:
 
 ```bash
-k config set-context --current --namespace=demo
-k config view --minify | grep namespace
-```
+# The names of all Pods in one line
+k get pods -o jsonpath='{.items[*].metadata.name}{"\n"}'
 
-Set it again at the start of the next task. A forgotten namespace from the task before is a common reason for a lost point. See [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts).
-
-## Query output
-
-`-o jsonpath` and `-o custom-columns` print exactly the fields that a task asks for. Many tasks want the answer written to a file:
-
-```bash
-# Names of all Pods in one line
-k get pods -o jsonpath='{.items[*].metadata.name}'
-
-# One Pod per line with its node
+# One line for each Pod: the name and the node
 k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}'
 
-# Internal IP of every node
-k get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
-
-# Decode one key of a Secret
-k get secret db-pass -o jsonpath='{.data.password}' | base64 -d
+# The internal IP address of every node
+k get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}{"\n"}'
 
 # A table with your own columns
-k get pods -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[*].image,NODE:.spec.nodeName'
+k get pods -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[*].image'
 
-# Sort, then write the answer to a file
+# Sort, then save the answer
 k get pods -A --sort-by=.metadata.creationTimestamp > /tmp/answer.txt
 ```
 
-The [JSONPath Support](https://kubernetes.io/docs/reference/kubectl/jsonpath/) page lists the syntax. kubectl JSONPath does not support regular expressions. Use `grep` on the output instead.
+To find the path of a field, look at one object with `-o yaml` and follow the indentation. A value of a Secret is base64, so decode it: `k get secret NAME -o jsonpath='{.data.password}' | base64 -d`.
 
-## vim for YAML
+jsonpath of `kubectl` has no regular expressions. Use `grep` on the output.
 
-Tabs break YAML. Put these settings in `~/.vimrc` on every host where you edit files:
+## Verify before you leave the host
+
+A task counts only when the result exists and works. Choose the check that fits:
+
+| The task was about | Check |
+| --- | --- |
+| A workload | `k get deployment web`, `k rollout status deployment/web` |
+| A Service | `k run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://web.demo` |
+| Rights | `k auth can-i list pods -n demo --as=system:serviceaccount:demo:app-sa` |
+| A file | `cat /tmp/answer.txt` |
+| A manifest that you wrote | `k apply -f web.yaml --dry-run=server` |
+
+The last command sends the file to the API server, which checks it but saves nothing. It finds a wrong field name before you apply the file.
+
+Then set the namespace for the next task. A namespace that stays from the task before is a common reason for a lost point. The last command of this block only cleans up the example of this lesson. In the exam, do not delete the namespace of a task, because your result is in it:
 
 ```bash
-echo 'set expandtab tabstop=2 shiftwidth=2' >> ~/.vimrc
+k config set-context --current --namespace=default
+k config view --minify | grep namespace
+k delete namespace demo
 ```
-
-With these settings, Tab inserts two spaces, and `>` and `<` in visual mode shift a block by two spaces. Before you paste a manifest from the docs, type `:set paste` so that vim does not add indentation. Type `:set nopaste` after the paste.
-
-Do not plan to use tmux. The exam instructions do not list it as a tool. Open more terminal windows on the desktop if you need them.
 
 <Callout type="exam">
-Search the documentation in the browser of the exam with the search box of kubernetes.io, and use the words of the kind and the task, for example "NetworkPolicy" or "configure liveness probe". The task pages under "Tasks" have complete manifests. Do not open search results from other sites, because the exam rules forbid it. Copy with Ctrl+C in the browser and paste with Ctrl+Shift+V in the terminal.
+Search in the browser of the exam with the search box of kubernetes.io, and use the name of the kind, for example "NetworkPolicy". The pages under "Tasks" have complete manifests. Do not open results from other sites, because the exam rules forbid it. Copy with Ctrl+C in the browser and paste with Ctrl+Shift+V in the terminal. Do not plan with tmux, because the exam instructions do not list it.
 </Callout>
 
-## Verify your work
-
-A task counts only when the result exists and works. Check before you leave the host:
-
-```bash
-k get deployment web -o wide
-k describe pod web | tail -20
-k logs deployment/web
-k auth can-i list pods -n demo --as=system:serviceaccount:demo:app-sa
-k run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://web.demo:80
-k apply -f web-pod.yaml --dry-run=server
-```
-
-The last command sends the file to the API server for validation and admission but saves nothing. It finds a wrong field name or a wrong API version before you apply.
-
-## Timed drill
+## Practice
 
 <Lab title="Eight commands in eight minutes">
 
-You need a cluster and an empty namespace `demo`. If `demo` has objects from this lesson, run `kubectl delete namespace demo` and `kubectl create namespace demo` first. Set a timer for 8 minutes. Write each command without looking at this lesson, then compare.
+Use a cluster without a namespace `demo`. Set a timer for 8 minutes. Write each command without this lesson, then compare.
 
-1. Generate the manifest of a Pod `api` with the image `nginx:1.29`, the label `tier=api`, and port 80, save it to `api.yaml`, and create the Pod from this file.
-2. Create a Deployment `web` with 3 replicas of `nginx:1.28`.
-3. Expose `web` as a ClusterIP Service on port 80.
-4. Change the image of `web` to `nginx:1.29` and wait until the rollout is done.
+1. Create the namespace `demo` and make it the default namespace of your `kubectl`.
+2. Generate the manifest of a Pod `api` with the image `nginx:1.29`, the label `tier=api`, and port 80. Save it to `api.yaml`, and create the Pod from this file.
+3. Create a Deployment `web` with 3 replicas of `nginx:1.28`, and expose it as a ClusterIP Service on port 80.
+4. Change the image of `web` to `nginx:1.29`, and wait until the rollout is done.
 5. Create a CronJob `ping` that runs `date` every minute with `busybox:1.36`.
-6. Allow the ServiceAccount `app-sa` (create it) to list Pods in `demo` and prove it.
+6. Create the ServiceAccount `app-sa`. Allow it to list Pods in `demo`, and prove it.
 7. Print the name and the node of every Pod, one Pod per line, into `/tmp/pods.txt`.
 8. Delete the Pod `api` at once, without the grace period.
 
 <Solution>
 
 ```bash
+# 1
+k create namespace demo
 k config set-context --current --namespace=demo
 
-# 1
+# 2
 k run api --image=nginx:1.29 --labels=tier=api --port=80 --dry-run=client -o yaml > api.yaml
 k apply -f api.yaml
 
-# 2
-k create deployment web --image=nginx:1.28 --replicas=3
-
 # 3
+k create deployment web --image=nginx:1.28 --replicas=3
 k expose deployment web --port=80
 
 # 4
@@ -273,9 +322,9 @@ k get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{
 k delete pod api --force --grace-period=0
 ```
 
-The container of a Deployment that `kubectl create deployment` makes is named after the image, here `nginx`. That is why step 4 uses `nginx=nginx:1.29`. Repeat the drill until you finish in less than 8 minutes.
+`kubectl create deployment` names the container after the image, here `nginx`. That is why step 4 uses `nginx=nginx:1.29`. Repeat the drill until you need less than 8 minutes.
 
-Clean up, and set the namespace of the context back to `default`. Otherwise the commands of the next lesson run in `demo`:
+Clean up, and set the namespace back to `default`. Otherwise the commands of the next lesson run in `demo`:
 
 ```bash
 k delete namespace demo
@@ -288,7 +337,8 @@ k config set-context --current --namespace=default
 
 ## Summary
 
-- Generate manifests with `--dry-run=client -o yaml` and copy kinds without a generator from kubernetes.io/docs.
-- Change live objects with `kubectl set`, `scale`, `label`, and `patch`. Use `replace --force` only to recreate a bare Pod.
-- Find fields with `kubectl explain --recursive | grep`, and query output with jsonpath and custom-columns.
-- Set the namespace at the start of every task, keep vim on spaces, and verify every result before you leave the host.
+- Work in four steps: generate with `--dry-run=client -o yaml`, edit only what is missing, apply, verify.
+- Copy kinds without a generator from kubernetes.io/docs. Make a DaemonSet from a generated Deployment.
+- Change live objects with `kubectl set`, `scale`, `label`, and `patch`. Use `replace --force` only to create a Pod again.
+- Find fields with `kubectl explain --recursive`, and print values with jsonpath or custom-columns.
+- Set the namespace at the start of every task, and prove every result before you leave the host.
