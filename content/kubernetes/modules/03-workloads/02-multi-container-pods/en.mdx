@@ -1,44 +1,29 @@
 ---
 title: Multi-container Pods
-description: Use init containers and sidecar containers, share files, network, and processes between containers, and know how their resource requests add up.
+description: Prepare work with an init container, run a sidecar next to the application, and add a sidecar to an existing Deployment.
 ---
 
-Most Pods run one container. Some applications need a helper that lives next to them: a step that prepares files before the application starts, or a process that ships logs while it runs. A multi-container Pod puts these helpers in the same Pod as the application, so they share its network and volumes.
+Most Pods run one container. Sometimes the application needs a helper in the same Pod: a step that must be finished before the application starts, or a program that works next to it. Kubernetes has one form for each case, the **init container** and the **sidecar**.
 
-## Why containers share a Pod
+In this lesson you use both. Then you add a sidecar to a Deployment that already runs, which is a typical exam task.
 
-<Figure
-  src="/images/kubernetes/official/pod.svg"
-  alt="A Pod with two containers and one volume. The File Puller container gets files from a content manager and writes them to the volume. The Web Server container reads the same volume and serves the files to consumers."
-  caption="A Pod with two containers that share one volume"
-  source="Kubernetes documentation: Pods"
-  sourceUrl="https://kubernetes.io/docs/concepts/workloads/pods/"
-/>
-
-In the diagram, the file puller writes files to a volume and the web server serves the same files. Each container does one job, and each one has its own image. They work together because both mount the same volume.
-
-Put two containers in one Pod only when they are tightly coupled: they must run on the same node, start and stop together, and scale together. Two applications that scale on their own, such as a frontend and a database, belong in separate Pods.
-
-## Types of containers in a Pod
-
-| Type | Where in the spec | Behavior |
-| --- | --- | --- |
-| App container | `spec.containers` | Runs the application. All app containers run at the same time. |
-| Init container | `spec.initContainers` | Runs before the app containers and must finish with success. |
-| Sidecar container | `spec.initContainers` with `restartPolicy: Always` | Starts before the app containers and keeps running next to them. |
-| Ephemeral container | Added to a running Pod with `kubectl debug` | For debugging only. See [Debugging Pods](/learn/kubernetes/troubleshooting/debugging-pods). |
-
-The kubelet starts the entries of `initContainers` one by one, in the order of the list. Then it starts the app containers.
+## Two kinds of helpers
 
 <Diagram name="startup-order" />
 
-## Init containers
+| Container | Written in | When it runs |
+| --- | --- | --- |
+| Init container | `initContainers` | Runs first and ends. Then the next container starts. |
+| Sidecar | `initContainers`, with `restartPolicy: Always` | Starts before the application and keeps running next to it. |
+| App container | `containers` | Runs the application. |
 
-An init container runs a task to completion before the application starts. Typical uses:
+The containers of a Pod always run on the same node. They share one IP address, so they reach each other on `localhost`. But each container has its own file system.
 
-- Wait for a dependency, such as a database Service.
-- Prepare files for the application: render a config file, download content, clone a Git repository.
-- Run a setup tool that you do not want in the application image.
+Put two containers in one Pod only when they belong together. A frontend and a database that you scale separately need two Pods.
+
+## Init container: finish something first
+
+Many applications cannot start before something else is ready. In this example the container `api` needs a database that listens on port 5432 under the name `db`. An init container waits for it:
 
 ```yaml title="pod-init.yaml" {6-9}
 apiVersion: v1
@@ -55,14 +40,7 @@ spec:
       image: nginx:1.30
 ```
 
-Rules that matter:
-
-- **Order.** Init containers run one at a time. Each one must exit with code 0 before the next one starts.
-- **Failure.** If an init container fails, the kubelet restarts it until it succeeds. With `restartPolicy: Never` on the Pod, a failed init container makes the whole Pod `Failed`.
-- **No probes.** An init container cannot have `livenessProbe`, `readinessProbe`, `startupProbe`, or `lifecycle` hooks.
-- **Run again.** Init containers can run more than once, for example when the Pod sandbox is restarted. Write them so that a second run does no harm.
-
-While init containers run, the Pod is `Pending` and the `STATUS` column starts with `Init:`.
+`nc -z db 5432` only tries to connect to port 5432 of `db` and sends no data. The loop ends when this works. Create the Pod and look at it after a few seconds:
 
 ```bash
 kubectl apply -f pod-init.yaml
@@ -71,30 +49,61 @@ kubectl get pod api
 
 ```text
 NAME   READY   STATUS     RESTARTS   AGE
-api    0/1     Init:0/1   0          12s
+api    0/1     Init:0/1   0          9s
 ```
 
-`Init:0/1` means that 0 of 1 init containers have finished. This Pod stays there, because the cluster has no Service `db`. This is the correct result: the application starts only when the dependency is there. `nc -z db 5432` only tries to open port 5432 of `db` and sends no data.
+`Init:0/1` means that 0 of 1 init containers are finished. The container `api` has not started. To see what the Pod waits for, read the log of the init container. `-c` selects the container:
 
-`Init:Error` and `Init:CrashLoopBackOff` mean that an init container fails. Read its output with `kubectl logs api -c wait-for-db`.
+```bash
+kubectl logs api -c wait-for-db --tail=2
+```
 
-## Sidecar containers
+```text
+nc: bad address 'db'
+waiting for db
+```
 
-A sidecar runs for the whole life of the Pod and supports the application: it ships logs, reloads configuration, or works as a network proxy.
+The name `db` does not exist yet. For this test, let nginx play the database. `kubectl expose` creates a Service, and the Service gives the Pod of nginx the name `db` and the port 5432. nginx itself listens on port 80, so `--target-port=80` tells the Service to send connections to that port:
 
-Kubernetes has built-in support for sidecars. The feature is stable since v1.33. You write the sidecar in `initContainers` and set `restartPolicy: Always` on that container:
+```bash
+kubectl create deployment db --image=nginx:1.30
+kubectl expose deployment db --port=5432 --target-port=80
+kubectl wait --for=condition=Ready pod/api --timeout=120s
+kubectl get pod api
+```
 
-```yaml title="pod-sidecar.yaml" {9}
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+api    1/1     Running   0          16s
+```
+
+The init container ended with exit code 0, and only then the application started. Init containers also often write a configuration file for the application or download data.
+
+Three rules are important:
+
+- **One after the other.** Several init containers run in the order of the list. Each one must end with exit code 0 before the next one starts.
+- **After an error, again.** When an init container fails, the kubelet starts it again. Only with `restartPolicy: Never` in the Pod, the whole Pod is `Failed`.
+- **No probes.** A probe is a check that the kubelet runs regularly to see whether a container works well. An init container ends, so it cannot have a readiness or liveness probe.
+
+The status `Init:Error` or `Init:CrashLoopBackOff` means that an init container fails. Read the reason with `kubectl logs POD -c NAME`.
+
+## Sidecar: run next to the application
+
+Some applications write their log to a file. `kubectl logs` shows only the standard output of a container, so you see nothing. A sidecar solves this: it reads the file and prints it to its own standard output.
+
+For this, the sidecar needs a file of another container. Both containers mount the same **volume**, a directory that belongs to the Pod:
+
+```yaml title="pod-sidecar.yaml" {9,11-13,18-20,21-23}
 apiVersion: v1
 kind: Pod
 metadata:
   name: app-with-sidecar
 spec:
   initContainers:
-    - name: log-shipper
+    - name: log-stream
       image: busybox:1.37
-      restartPolicy: Always          # this line makes the init container a sidecar
-      command: ["sh", "-c", "tail -F /var/log/app/app.log"]
+      restartPolicy: Always
+      command: ["sh", "-c", "tail -n +1 -F /var/log/app/app.log"]
       volumeMounts:
         - name: logs
           mountPath: /var/log/app
@@ -110,34 +119,82 @@ spec:
       emptyDir: {}
 ```
 
-You write a volume in two places:
+- `restartPolicy: Always` makes this init container a sidecar. Without this line, the Pod would wait for the end of `tail`, and `tail` never ends.
+- `volumes` creates the volume `logs`. `emptyDir` is a directory that is empty at the start and is deleted with the Pod.
+- `volumeMounts` in each container puts this volume at the directory `mountPath`. The `name` connects the two parts.
 
-- `volumes` in the Pod `spec` creates the volume and gives it a name, here `logs`. It is on the same level as `containers`.
-- `volumeMounts` inside each container selects the volume by this name. `mountPath` is the directory where the container sees it.
+`tail -n +1 -F` prints the file from the first line and follows it. The capital `F` also waits for a file that does not exist yet. The sidecar needs this, because it starts before the application.
 
-`emptyDir: {}` is an empty directory that lives as long as the Pod. The sidecar reads the log with `tail -F`, because it starts before the application has created the file. `tail -F` waits for the file. `tail -f` ends with an error.
+Create the Pod and read the log of the sidecar:
 
-A sidecar behaves differently from a regular init container:
+```bash
+kubectl apply -f pod-sidecar.yaml
+kubectl wait --for=condition=Ready pod/app-with-sidecar --timeout=120s
+kubectl get pod app-with-sidecar
+kubectl logs app-with-sidecar -c log-stream
+```
 
-- The kubelet does not wait for it to exit. When the sidecar has started, the kubelet goes on to the next entry of `initContainers` and then to the app containers. If the sidecar has a startup probe, this probe must succeed first.
-- It restarts when it exits, whatever the `restartPolicy` of the Pod is.
-- It can have probes. Its readiness probe counts for the readiness of the Pod.
-- When the Pod stops, the sidecars get `SIGTERM` only after the app containers have stopped, in the reverse order of the list. A log shipper can still send the last lines of the application.
-- In a Job, a sidecar does not keep the Pod alive. The Job completes when the app container finishes.
+```text
+NAME               READY   STATUS    RESTARTS   AGE
+app-with-sidecar   2/2     Running   0          1s
+tail: can't open '/var/log/app/app.log': No such file or directory
+tail: /var/log/app/app.log has appeared; following end of new file
+Sat Dec 26 08:17:37 UTC 2026
+```
 
-<Callout type="note" title="A helper in the containers list">
-You can also add a helper as a second entry in `spec.containers`. This still works, and older manifests use it. But you cannot control which container starts or stops first, and in a Job the helper keeps the Pod running after the main container ends. Use the `initContainers` form with `restartPolicy: Always` for new work.
+`READY` shows `2/2`, because a running sidecar counts as a container of the Pod. The two messages of `tail` are normal. They come from the moment when the application had not created the file yet.
+
+A sidecar differs from an init container in four points:
+
+| | Init container | Sidecar |
+| --- | --- | --- |
+| The next container starts | when this one has ended | when this one has started |
+| When it ends by itself | it is done | the kubelet starts it again |
+| Probes | not allowed | allowed |
+| When the Pod stops | it does not run any more | it stops after the application and still sees the last log lines |
+
+In a [Job](/learn/kubernetes/workloads/jobs-and-cronjobs), a sidecar does not keep the Pod alive. The Job is complete when the application is finished. Some texts call this form of a helper a native sidecar.
+
+<Callout type="note" title="Helpers in the list containers">
+Older manifests write the helper as a second entry in `containers`. This still works, but you do not control which container starts first. In a Job, such a helper also keeps the Pod running after the application has ended. For a sidecar that must start before the application, use `initContainers` with `restartPolicy: Always`.
 </Callout>
 
-### Add a sidecar to an existing Deployment
+### Choose a container in a command
 
-An application that writes its log to a file shows nothing in `kubectl logs`. A sidecar can print this file. In a Deployment, the Pod is described under `spec.template.spec`, so all changes go there. For a Deployment `shop` that writes `/var/log/shop/shop.log`, you make three changes:
+`kubectl logs` and `kubectl exec` work on one container. Use `-c` in every Pod that has more than one:
 
-1. Add an `emptyDir` volume to `volumes`.
-2. Mount this volume in the existing container, at the directory of the log file. Do not change anything else in this container.
-3. Add the sidecar to `initContainers` with `restartPolicy: Always` and mount the same volume.
+```bash
+kubectl logs app-with-sidecar -c log-stream --tail=1      # log of one container
+kubectl logs app-with-sidecar --all-containers=true       # logs of all containers
+kubectl exec app-with-sidecar -c app -- ls /var/log/app   # command in one container
+```
 
-```yaml title="shop-sidecar.yaml"
+Without `-c`, `kubectl` takes a default container, normally the first entry of `containers`. `kubectl describe pod` lists all containers with their state.
+
+Delete the examples. With `--now`, the containers get only one second to stop, so you do not wait 30 seconds:
+
+```bash
+kubectl delete pod api app-with-sidecar --now
+kubectl delete deployment,service db
+```
+
+## Add a sidecar to an existing Deployment
+
+In the exam, the application usually runs already. Here, the Deployment `shop` writes its log to a file:
+
+```bash
+kubectl create deployment shop --image=busybox:1.37 -- sh -c 'mkdir -p /var/log/shop; while true; do echo "$(date) new order" >> /var/log/shop/shop.log; sleep 5; done'
+kubectl rollout status deployment/shop
+kubectl logs deployment/shop
+```
+
+The last command prints nothing. The solution has the same three parts as the Pod above. In a Deployment, the Pod is described under `spec.template.spec`, so all three go there:
+
+1. Add an `emptyDir` volume.
+2. Mount it in the existing container, at the directory of the log file.
+3. Add the sidecar to `initContainers`, with `restartPolicy: Always` and the same volume.
+
+```yaml title="shop-sidecar.yaml" {5-12,14-17,18-20}
 spec:
   template:
     spec:
@@ -151,7 +208,7 @@ spec:
               mountPath: /var/log/shop
               readOnly: true
       containers:
-        - name: shop                   # the existing container
+        - name: busybox                # the existing container
           volumeMounts:
             - name: logs
               mountPath: /var/log/shop
@@ -160,130 +217,82 @@ spec:
           emptyDir: {}
 ```
 
-Run `kubectl edit deployment shop` and add these lines. Or save them in a file and run `kubectl patch deployment shop --patch-file shop-sidecar.yaml`. The patch finds list items by their `name`, so the image and the command of `shop` stay as they are. `tail -n +1` prints the file from the first line.
+One line is new: with `readOnly: true`, the sidecar can read the volume but not write to it.
 
-The Deployment then replaces its Pods with new ones. Read the log with `kubectl logs deployment/shop -c log-stream`. Wait until the old Pod is gone, because it has no container `log-stream`.
-
-## Design patterns
-
-The three classic patterns use the same mechanism. They differ in the job of the helper.
-
-| Pattern | Job of the helper | Example |
-| --- | --- | --- |
-| Sidecar | Adds a feature next to the application. | A log shipper that reads log files from a shared volume and sends them to a log system. |
-| Ambassador | Is a proxy for outgoing connections. The application talks to `localhost`, and the ambassador forwards the traffic to the real service. | A local proxy that connects to the right database server and adds TLS. |
-| Adapter | Changes the output of the application into a standard form. | An exporter that reads the status page of the application and serves it as metrics for Prometheus, a monitoring tool. |
-
-## What containers share
-
-### Network on localhost
-
-All containers of a Pod share one network namespace: the same IP address and the same ports. A helper reaches the application on `localhost`, and two containers cannot bind the same port.
+You can type these lines into `kubectl edit deployment shop`. Or save them in a file and send only this part to the cluster:
 
 ```bash
-kubectl apply -f pod-sidecar.yaml
-kubectl wait --for=condition=Ready pod/app-with-sidecar --timeout=120s
-kubectl exec app-with-sidecar -c log-shipper -- hostname -i
-kubectl exec app-with-sidecar -c app -- hostname -i
+kubectl patch deployment shop --patch-file shop-sidecar.yaml
+kubectl rollout status deployment/shop
+kubectl get pods -l app=shop
 ```
-
-Both commands print the same Pod IP.
-
-### Files in a shared volume
-
-Each container has its own file system from its image. Containers see the same files only in a volume that both mount. The data in an `emptyDir` volume survives a restart of a container. It is deleted with the Pod. The lesson [Volumes](/learn/kubernetes/storage/volumes) explains volume types.
-
-### Processes
-
-By default, a container sees only its own processes. Set `shareProcessNamespace: true` on the Pod to give all containers one process namespace:
-
-```yaml title="pod-share-pid.yaml" {6}
-apiVersion: v1
-kind: Pod
-metadata:
-  name: share-pid
-spec:
-  shareProcessNamespace: true
-  containers:
-    - name: web
-      image: nginx:1.30
-    - name: shell
-      image: busybox:1.37
-      command: ["sleep", "3600"]
-```
-
-```bash
-kubectl apply -f pod-share-pid.yaml
-kubectl wait --for=condition=Ready pod/share-pid --timeout=120s
-kubectl exec share-pid -c shell -- ps ax
-```
-
-The output is similar to this:
 
 ```text
-PID   USER     TIME  COMMAND
-    1 65535     0:00 /pause
-    8 root      0:00 nginx: master process nginx -g daemon off;
-   14 101       0:00 nginx: worker process
-   15 root      0:00 sleep 3600
-   21 root      0:00 ps ax
+NAME                    READY   STATUS        RESTARTS   AGE
+shop-648f97794-5j26p    2/2     Running       0          1s
+shop-7f77c6dcd4-5252m   1/1     Terminating   0          2s
 ```
 
-The `shell` container now sees the nginx processes. Process 1 is the `pause` process of the Pod sandbox, not the application. Some images expect to be process 1 and do not work in this mode.
+`kubectl patch` finds the existing container by its `name`, so its image and its command stay as they are. The Deployment creates a new Pod with two containers and deletes the old one. The old Pod has no container `log-stream`, and `kubectl logs deployment/shop` reads only one Pod, which can be the old one. Wait about 30 seconds until it is gone, then read the log:
 
-## Resource requests of init and sidecar containers
+```bash
+kubectl logs deployment/shop -c log-stream --tail=2
+kubectl delete deployment shop
+```
 
-The scheduler needs one number for each resource of the Pod: the **effective request**. It is not a simple sum, because init containers run one at a time and then exit.
+```text
+Sat Dec 26 08:18:14 UTC 2026 new order
+Sat Dec 26 08:18:19 UTC 2026 new order
+```
 
-1. **During startup:** for each init container, take its request and add the requests of the sidecars that are listed before it. Take the highest of these values.
-2. **After startup:** add the requests of all sidecars and all app containers.
-3. The effective request of the Pod is the higher of the two values.
+## CPU and memory of a Pod with several containers
 
-Example for CPU:
+Each container can ask for CPU and memory in `resources.requests`. The scheduler needs one number for the whole Pod, the **effective request**. The sum of all containers would be too high, because they do not all run at the same time. So look at each moment, and add only the containers that run then.
 
-| Container | Type | CPU request |
+Take a Pod with three containers. `initContainers` has `init-content` (`200m`) and then the sidecar `log-stream` (`100m`). The app container `web` asks for `250m`:
+
+| Moment | Containers that run | Sum |
 | --- | --- | --- |
-| `init-content` | Init container, first in the list | `200m` |
-| `log-shipper` | Sidecar, second in the list | `100m` |
-| `web` | App container | `250m` |
+| The init container works | `init-content` | `200m` |
+| The application works | `log-stream` and `web` | `100m` + `250m` = `350m` |
 
-During startup the highest value is `200m`. After startup the sum is `100m` + `250m` = `350m`. The effective request is `350m`.
+The highest sum counts, so the effective request is `350m`.
 
-If `init-content` asked for `500m`, the effective request would be `500m`. The node keeps this amount reserved for the Pod, even after the init container has exited. So keep the requests of init containers small. Limits follow the same rules. See [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+If `init-content` asked for `500m`, the Pod would need `500m`. The node reserves this amount as long as the Pod exists, even after the init container has ended. So keep the requests of init containers small.
 
-## Work with one container
+A sidecar that stands **before** an init container in the list already runs in the first moment. Then you add it there too. Limits are calculated in the same way. [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits) explains requests in detail.
 
-Commands that act on a container take `-c` with the container name. The examples use the Pods `app-with-sidecar` and `api` from above:
+## Names in other documentation
 
-```bash
-kubectl logs app-with-sidecar -c log-shipper        # logs of one container
-kubectl logs api -c wait-for-db                     # init containers too, also after they exit
-kubectl logs app-with-sidecar --all-containers=true # logs of all containers
-kubectl describe pod app-with-sidecar               # state of each container
-kubectl exec -it app-with-sidecar -c app -- sh      # shell in one container, leave it with exit
-```
+You will also read these names for the job of a helper:
 
-Without `-c`, `kubectl` picks a default container, which is normally the first app container, and prints its name. List the container names with `jsonpath`:
+- **Sidecar** adds a feature, such as the log stream in this lesson.
+- **Ambassador** is a proxy for connections that leave the Pod. The application talks to `localhost`, and the ambassador talks to the real server.
+- **Adapter** changes the output of the application into a standard format, for example into metrics for a monitoring tool.
 
-```bash
-kubectl get pod app-with-sidecar -o jsonpath='{.spec.initContainers[*].name}{"\n"}{.spec.containers[*].name}{"\n"}'
-```
+<More title="Let containers see the processes of each other">
+
+A container sees only its own processes. With `shareProcessNamespace: true` in the `spec` of the Pod, all containers see the processes of the whole Pod. A helper can then send a signal to the application, for example.
+
+In this mode, process 1 is the `pause` process of the Pod and not the application. Some images do not work without process 1. See [Share Process Namespace between Containers in a Pod](https://kubernetes.io/docs/tasks/configure-pod-container/share-process-namespace/).
+
+</More>
 
 <Callout type="exam">
-`kubectl run` creates only one container. For a multi-container task, generate a Pod with `kubectl run NAME --image=IMAGE --dry-run=client -o yaml > pod.yaml` and add the other containers and the volumes in the file. Check field names with `kubectl explain pod.spec.initContainers`. When a task asks for a sidecar, read it carefully: a sidecar that must start before the application goes in `initContainers` with `restartPolicy: Always`.
+`kubectl run` creates only one container. Generate the Pod with `--dry-run=client -o yaml > pod.yaml`, then add the other containers and the volume in the file. `kubectl explain pod.spec.initContainers` shows the names of the fields.
 </Callout>
 
 ## Practice
 
-<Lab title="Pod with an init container that prepares content and a sidecar that ships logs">
+<Lab title="Pod with an init container that prepares content and a sidecar that prints the log">
 
 Create a Pod named `web-logger` in the namespace `demo`:
 
-1. An init container `init-content` with the image `busybox:1.37` writes the text `Hello from the init container` to the file `index.html` in a shared volume.
-2. The app container `web` with the image `nginx:1.30` serves this file from `/usr/share/nginx/html` and writes its log files to a second shared volume mounted at `/var/log/nginx`.
-3. A sidecar container `log-shipper` with the image `busybox:1.37` starts before `web` and prints the nginx access log to its own standard output.
+1. The init container `init-content` with the image `busybox:1.37` writes the text `Hello from the init container` to the file `index.html` in a shared volume.
+2. The app container `web` with the image `nginx:1.30` serves this file from `/usr/share/nginx/html`. It writes its log files to a second shared volume, mounted at `/var/log/nginx`.
+3. The sidecar `log-stream` with the image `busybox:1.37` starts before `web` and prints `/var/log/nginx/access.log` to its standard output.
 
-Check that an HTTP request to the Pod returns the text, and that the request appears in the logs of the sidecar.
+Check that an HTTP request to the Pod returns the text, and that the log of the sidecar shows the request.
 
 <Solution>
 
@@ -306,18 +315,16 @@ spec:
       volumeMounts:
         - name: html
           mountPath: /work
-    - name: log-shipper
+    - name: log-stream
       image: busybox:1.37
       restartPolicy: Always
-      command: ["sh", "-c", "tail -F /var/log/nginx/access.log"]
+      command: ["sh", "-c", "tail -n +1 -F /var/log/nginx/access.log"]
       volumeMounts:
         - name: logs
           mountPath: /var/log/nginx
   containers:
     - name: web
       image: nginx:1.30
-      ports:
-        - containerPort: 80
       volumeMounts:
         - name: html
           mountPath: /usr/share/nginx/html
@@ -325,7 +332,7 @@ spec:
           mountPath: /var/log/nginx
 ```
 
-Create the namespace and the Pod:
+Two containers can mount one volume at different directories. Here it is `/work` in `init-content` and `/usr/share/nginx/html` in `web`.
 
 ```bash
 kubectl create namespace demo
@@ -334,44 +341,37 @@ kubectl wait --for=condition=Ready pod/web-logger -n demo --timeout=120s
 kubectl get pod web-logger -n demo
 ```
 
-The sidecar counts as a running container, so `READY` shows two containers:
-
 ```text
 NAME         READY   STATUS    RESTARTS   AGE
-web-logger   2/2     Running   0          20s
+web-logger   2/2     Running   0          2s
 ```
 
 Send a request from the sidecar. It reaches nginx on `localhost`, because both containers share the network of the Pod:
 
 ```bash
-kubectl exec web-logger -n demo -c log-shipper -- wget -qO- http://localhost
+kubectl exec web-logger -n demo -c log-stream -- wget -qO- http://localhost
 ```
 
 ```text
 Hello from the init container
 ```
 
-Wait a second and read the logs of the sidecar. The first two lines come from `tail`: the sidecar starts before nginx, so the log file does not exist yet. The last line is the request. The client address can be `127.0.0.1` or `::1`:
+Wait a second, then read the log of the sidecar. The last line is the request:
 
 ```bash
-kubectl logs web-logger -n demo -c log-shipper
+kubectl logs web-logger -n demo -c log-stream
 ```
 
 ```text
 tail: can't open '/var/log/nginx/access.log': No such file or directory
 tail: /var/log/nginx/access.log has appeared; following end of new file
-127.0.0.1 - - [25/Dec/2026:09:15:02 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
+127.0.0.1 - - [26/Dec/2026:08:18:26 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
 ```
 
-In the image `nginx`, `access.log` is a link to standard output. The volume `logs` hides the directory with this link, so nginx creates a real file. For this reason, `kubectl logs web-logger -n demo -c web` does not show the request.
-
-`kubectl describe pod web-logger -n demo` shows the state of each container: `init-content` is `Terminated` with the reason `Completed`, and `log-shipper` and `web` are `Running`.
-
-Clean up. The second command deletes the example Pods of this lesson in the namespace `default`. Each command takes 30 to 45 seconds, because the busybox containers do not react to `SIGTERM` and stop only after the grace period:
+Clean up. This takes about 30 seconds, because the busybox container does not react to `SIGTERM`:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 ```
 
 </Solution>
@@ -380,53 +380,22 @@ kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 
 <Lab title="Add a log sidecar to an existing Deployment">
 
-Create the start state:
-
-```yaml title="orders.yaml"
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: orders
-  namespace: demo
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: orders
-  template:
-    metadata:
-      labels:
-        app: orders
-    spec:
-      terminationGracePeriodSeconds: 2
-      containers:
-        - name: orders
-          image: busybox:1.37
-          command:
-            - sh
-            - -c
-            - |
-              mkdir -p /var/log/orders
-              while true; do
-                echo "$(date) new order" >> /var/log/orders/orders.log
-                sleep 2
-              done
-```
+Create the starting state:
 
 ```bash
 kubectl create namespace demo
-kubectl apply -f orders.yaml
+kubectl create deployment orders -n demo --image=busybox:1.37 -- sh -c 'mkdir -p /var/log/orders; while true; do echo "$(date) new order" >> /var/log/orders/orders.log; sleep 2; done'
 ```
 
 `kubectl logs deployment/orders -n demo` shows nothing, because the application writes to the file `/var/log/orders/orders.log`. Change the Deployment:
 
-1. A sidecar container `log-stream` with the image `busybox:1.37` starts before the container `orders`. It prints the log file to its standard output, from the first line on.
+1. A sidecar container `log-stream` with the image `busybox:1.37` starts before the existing container. It prints the log file to its standard output, from the first line.
 2. Both containers share the directory of the log file through a volume `logs`. The sidecar cannot write to it.
-3. The image and the command of the container `orders` stay the same.
+3. The image and the command of the existing container stay as they are.
 
 <Solution>
 
-Add these lines with `kubectl edit deployment orders -n demo`, or save them in a file and use the file as a patch:
+`kubectl create deployment` took the name of the container from the image, so it is `busybox`. Add these lines with `kubectl edit deployment orders -n demo`, or save them in a file and use it as a patch:
 
 ```yaml title="orders-sidecar.yaml"
 spec:
@@ -442,7 +411,7 @@ spec:
               mountPath: /var/log/orders
               readOnly: true
       containers:
-        - name: orders
+        - name: busybox
           volumeMounts:
             - name: logs
               mountPath: /var/log/orders
@@ -454,29 +423,23 @@ spec:
 ```bash
 kubectl patch deployment orders -n demo --patch-file orders-sidecar.yaml
 kubectl rollout status deployment/orders -n demo
-kubectl get pods -n demo
 ```
 
-The new Pod has two containers. The old Pod is still stopping:
-
-```text
-NAME                      READY   STATUS        RESTARTS   AGE
-orders-554fd5b79b-nm8b2   1/1     Terminating   0          1s
-orders-57d75b6bbd-7h8zz   2/2     Running       0          1s
-```
-
-When only the new Pod is left, read the log of the sidecar:
+Wait until the old Pod is gone, then read the log of the sidecar:
 
 ```bash
+kubectl get pods -n demo
 kubectl logs deployment/orders -n demo -c log-stream
 ```
 
 ```text
+NAME                     READY   STATUS    RESTARTS   AGE
+orders-864dbc4dc-pfzm2   2/2     Running   0          36s
 tail: can't open '/var/log/orders/orders.log': No such file or directory
-Fri Dec 25 18:52:28 UTC 2026 new order
 tail: /var/log/orders/orders.log has appeared; following end of new file
-Fri Dec 25 18:52:30 UTC 2026 new order
-Fri Dec 25 18:52:32 UTC 2026 new order
+Sat Dec 26 08:19:11 UTC 2026 new order
+Sat Dec 26 08:19:13 UTC 2026 new order
+...
 ```
 
 If the Pod stays in `Init:0/1`, the line `restartPolicy: Always` is missing. The container is then a normal init container, and `tail` never ends.
@@ -493,9 +456,9 @@ kubectl delete namespace demo
 
 ## Summary
 
-- Containers in one Pod share the IP address, `localhost`, and the volumes that they mount. Each container keeps its own file system.
-- Init containers run one by one before the application and must exit with code 0.
-- A sidecar is an entry in `initContainers` with `restartPolicy: Always`. It starts before the app containers, runs next to them, and stops after them. This is stable since v1.33.
-- In a Deployment, you add the sidecar, the volume, and both `volumeMounts` under `spec.template.spec`.
-- Sidecar, ambassador, and adapter are three jobs for a helper container: add a feature, be a proxy for outgoing traffic, or convert output.
-- The effective request of a Pod is the higher of two values: the largest need during startup, and the sum of sidecars and app containers. Use `-c` to choose the container for `kubectl logs` and `kubectl exec`.
+- An init container runs before the application and must end with exit code 0. The status `Init:0/1` means that it is not finished.
+- A sidecar is an entry in `initContainers` with `restartPolicy: Always`. It starts before the application, runs next to it, and stops after it.
+- The containers of a Pod share `localhost`. They share files only through a volume that both mount.
+- To add a sidecar to a Deployment, change three parts under `spec.template.spec`: the volume, the mount in the existing container, and the entry in `initContainers`.
+- Use `-c` to choose the container in `kubectl logs` and `kubectl exec`.
+- The effective request of a Pod is the highest sum of the containers that run at the same moment.

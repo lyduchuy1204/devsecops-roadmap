@@ -1,44 +1,29 @@
 ---
 title: Pod nhiều container
-description: Dùng init container và sidecar container, chia sẻ file, network và process giữa các container, và nắm cách cộng resource request của chúng.
+description: Chuẩn bị trước bằng init container, chạy sidecar bên cạnh ứng dụng, và thêm sidecar vào một Deployment có sẵn.
 ---
 
-Phần lớn Pod chạy một container. Một số ứng dụng cần một container phụ chạy ngay bên cạnh: một bước chuẩn bị file trước khi ứng dụng start, hoặc một process gửi log đi trong lúc ứng dụng chạy. Multi-container Pod đặt các container phụ này vào cùng Pod với ứng dụng, nhờ vậy chúng dùng chung network và volume của Pod.
+Phần lớn Pod chạy một container. Đôi khi ứng dụng cần thêm một container phụ trong cùng Pod: một bước phải xong trước khi ứng dụng start, hoặc một chương trình làm việc bên cạnh ứng dụng. Kubernetes có một dạng cho mỗi trường hợp, là **init container** và **sidecar**.
 
-## Vì sao các container dùng chung một Pod
+Trong bài này, bạn dùng cả hai. Sau đó bạn thêm sidecar vào một Deployment đang chạy, một dạng task hay gặp trong kỳ thi.
 
-<Figure
-  src="/images/kubernetes/official/pod.svg"
-  alt="Một Pod có hai container và một volume. Container File Puller lấy file từ một content manager và ghi vào volume. Container Web Server đọc cùng volume đó và phục vụ file cho người dùng."
-  caption="Một Pod có hai container dùng chung một volume"
-  source="Kubernetes documentation: Pods"
-  sourceUrl="https://kubernetes.io/docs/concepts/workloads/pods/"
-/>
-
-Trong diagram, file puller ghi file vào một volume, còn web server phục vụ chính các file đó. Mỗi container làm một việc và có image riêng. Chúng phối hợp được vì cả hai mount cùng một volume.
-
-Chỉ đặt hai container vào một Pod khi chúng gắn chặt với nhau: phải chạy trên cùng node, start và dừng cùng nhau, và scale cùng nhau. Hai ứng dụng scale độc lập, như frontend và database, nên nằm ở hai Pod riêng.
-
-## Các loại container trong một Pod
-
-| Loại | Vị trí trong spec | Hành vi |
-| --- | --- | --- |
-| App container | `spec.containers` | Chạy ứng dụng. Mọi app container chạy cùng lúc. |
-| Init container | `spec.initContainers` | Chạy trước các app container và phải kết thúc thành công. |
-| Sidecar container | `spec.initContainers` với `restartPolicy: Always` | Start trước các app container và tiếp tục chạy bên cạnh chúng. |
-| Ephemeral container | Thêm vào Pod đang chạy bằng `kubectl debug` | Chỉ dùng để debug. Xem bài [Debug Pod](/learn/kubernetes/troubleshooting/debugging-pods). |
-
-Kubelet lần lượt start từng mục trong `initContainers`, theo thứ tự của danh sách. Sau đó nó start các app container.
+## Hai loại container phụ
 
 <Diagram name="startup-order" />
 
-## Init container
+| Container | Khai báo trong | Chạy khi nào |
+| --- | --- | --- |
+| Init container | `initContainers` | Chạy trước rồi kết thúc. Sau đó container tiếp theo mới start. |
+| Sidecar | `initContainers`, có `restartPolicy: Always` | Start trước ứng dụng và tiếp tục chạy bên cạnh ứng dụng. |
+| App container | `containers` | Chạy ứng dụng. |
 
-Init container chạy xong một tác vụ trước khi ứng dụng start. Các trường hợp sử dụng điển hình:
+Các container của một Pod luôn chạy trên cùng một node. Chúng dùng chung một IP address, nên gọi được nhau qua `localhost`. Nhưng mỗi container có file system riêng.
 
-- Chờ một dependency, như Service của database.
-- Chuẩn bị file cho ứng dụng: sinh file config, tải nội dung, clone một Git repository.
-- Chạy một tool cài đặt mà bạn không muốn đưa vào image của ứng dụng.
+Chỉ đặt hai container vào một Pod khi chúng thật sự đi cùng nhau. Frontend và database mà bạn scale riêng thì cần hai Pod.
+
+## Init container: làm xong một việc trước
+
+Nhiều ứng dụng không start được khi một thứ khác chưa sẵn sàng. Trong ví dụ này, container `api` cần một database listen trên port 5432 với tên `db`. Một init container chờ database đó:
 
 ```yaml title="pod-init.yaml" {6-9}
 apiVersion: v1
@@ -55,14 +40,7 @@ spec:
       image: nginx:1.30
 ```
 
-Những quy tắc quan trọng:
-
-- **Thứ tự.** Các init container chạy lần lượt, mỗi lúc một container. Container trước phải thoát với code 0 thì container tiếp theo mới start.
-- **Lỗi.** Nếu một init container lỗi, kubelet restart nó cho tới khi thành công. Nếu Pod có `restartPolicy: Never`, một init container bị lỗi sẽ khiến cả Pod chuyển sang `Failed`.
-- **Không có probe.** Init container không được có `livenessProbe`, `readinessProbe`, `startupProbe` hay `lifecycle` hook.
-- **Có thể chạy lại.** Init container có thể chạy nhiều lần, ví dụ khi sandbox của Pod được khởi động lại. Hãy viết init container sao cho chạy lần thứ hai cũng không gây hại.
-
-Trong lúc init container chạy, Pod ở phase `Pending` và cột `STATUS` bắt đầu bằng `Init:`.
+`nc -z db 5432` chỉ thử kết nối tới port 5432 của `db`, không gửi dữ liệu. Vòng lặp kết thúc khi kết nối được. Tạo Pod rồi xem nó sau vài giây:
 
 ```bash
 kubectl apply -f pod-init.yaml
@@ -71,30 +49,61 @@ kubectl get pod api
 
 ```text
 NAME   READY   STATUS     RESTARTS   AGE
-api    0/1     Init:0/1   0          12s
+api    0/1     Init:0/1   0          9s
 ```
 
-`Init:0/1` nghĩa là 0 trên 1 init container đã xong. Pod này đứng yên ở đó, vì cluster chưa có Service `db`. Đây là kết quả đúng: ứng dụng chỉ start khi dependency đã có. `nc -z db 5432` chỉ thử mở port 5432 của `db` và không gửi dữ liệu.
+`Init:0/1` nghĩa là 0 trên 1 init container đã xong. Container `api` chưa start. Để biết Pod đang chờ gì, hãy đọc log của init container. `-c` chọn container:
 
-`Init:Error` và `Init:CrashLoopBackOff` nghĩa là một init container đang lỗi. Đọc output của nó bằng `kubectl logs api -c wait-for-db`.
+```bash
+kubectl logs api -c wait-for-db --tail=2
+```
 
-## Sidecar container
+```text
+nc: bad address 'db'
+waiting for db
+```
 
-Sidecar chạy suốt vòng đời của Pod và hỗ trợ ứng dụng: gửi log, nạp lại cấu hình, hoặc làm network proxy.
+Tên `db` chưa tồn tại. Trong lần thử này, hãy để nginx đóng vai database. `kubectl expose` tạo một Service, và Service này cho Pod nginx cái tên `db` cùng port 5432. nginx thì listen trên port 80, nên `--target-port=80` bảo Service chuyển kết nối tới port đó:
 
-Kubernetes hỗ trợ sẵn sidecar. Tính năng này ở trạng thái stable từ v1.33. Bạn khai báo sidecar trong `initContainers` và đặt `restartPolicy: Always` cho container đó:
+```bash
+kubectl create deployment db --image=nginx:1.30
+kubectl expose deployment db --port=5432 --target-port=80
+kubectl wait --for=condition=Ready pod/api --timeout=120s
+kubectl get pod api
+```
 
-```yaml title="pod-sidecar.yaml" {9}
+```text
+NAME   READY   STATUS    RESTARTS   AGE
+api    1/1     Running   0          16s
+```
+
+Init container kết thúc với exit code 0, và lúc đó ứng dụng mới start. Init container cũng hay được dùng để ghi file cấu hình cho ứng dụng hoặc tải dữ liệu về.
+
+Ba quy tắc quan trọng:
+
+- **Lần lượt.** Nhiều init container chạy theo thứ tự trong danh sách. Container trước phải kết thúc với exit code 0 thì container sau mới start.
+- **Lỗi thì chạy lại.** Khi init container bị lỗi, kubelet start lại nó. Riêng với Pod có `restartPolicy: Never`, cả Pod chuyển sang `Failed`.
+- **Không có probe.** Probe là phép kiểm tra mà kubelet chạy đều đặn để biết container có hoạt động tốt hay không. Init container chạy xong là kết thúc, nên nó không được có readiness probe hay liveness probe.
+
+Status `Init:Error` hoặc `Init:CrashLoopBackOff` nghĩa là một init container đang lỗi. Đọc lý do bằng `kubectl logs POD -c NAME`.
+
+## Sidecar: chạy bên cạnh ứng dụng
+
+Một số ứng dụng ghi log vào file. `kubectl logs` chỉ hiện standard output của container, nên bạn không thấy gì. Sidecar giải quyết việc này: nó đọc file log rồi in ra standard output của chính nó.
+
+Muốn vậy, sidecar phải thấy được file của một container khác. Cả hai container mount cùng một **volume**, tức một thư mục thuộc về Pod:
+
+```yaml title="pod-sidecar.yaml" {9,11-13,18-20,21-23}
 apiVersion: v1
 kind: Pod
 metadata:
   name: app-with-sidecar
 spec:
   initContainers:
-    - name: log-shipper
+    - name: log-stream
       image: busybox:1.37
-      restartPolicy: Always          # dòng này biến init container thành sidecar
-      command: ["sh", "-c", "tail -F /var/log/app/app.log"]
+      restartPolicy: Always
+      command: ["sh", "-c", "tail -n +1 -F /var/log/app/app.log"]
       volumeMounts:
         - name: logs
           mountPath: /var/log/app
@@ -110,34 +119,82 @@ spec:
       emptyDir: {}
 ```
 
-Bạn khai báo một volume ở hai chỗ:
+- `restartPolicy: Always` biến init container này thành sidecar. Nếu thiếu dòng này, Pod sẽ chờ `tail` kết thúc, mà `tail` thì không bao giờ kết thúc.
+- `volumes` tạo volume `logs`. `emptyDir` là một thư mục trống lúc đầu và bị xóa cùng Pod.
+- `volumeMounts` trong mỗi container đặt volume này vào thư mục `mountPath`. `name` nối hai phần này với nhau.
 
-- `volumes` trong `spec` của Pod tạo volume và đặt tên cho nó, ở đây là `logs`. Field này nằm ngang cấp với `containers`.
-- `volumeMounts` trong từng container chọn volume theo đúng tên đó. `mountPath` là thư mục mà container thấy volume.
+`tail -n +1 -F` in file từ dòng đầu tiên rồi theo dõi tiếp. Chữ `F` hoa còn cho phép nó chờ một file chưa tồn tại. Sidecar cần điều này, vì nó start trước ứng dụng.
 
-`emptyDir: {}` là một thư mục trống, tồn tại cùng với Pod. Sidecar đọc log bằng `tail -F`, vì nó start trước khi ứng dụng tạo file. `tail -F` chờ tới khi có file. `tail -f` thì báo lỗi rồi thoát.
+Tạo Pod rồi đọc log của sidecar:
 
-Sidecar hoạt động khác với một init container thông thường:
+```bash
+kubectl apply -f pod-sidecar.yaml
+kubectl wait --for=condition=Ready pod/app-with-sidecar --timeout=120s
+kubectl get pod app-with-sidecar
+kubectl logs app-with-sidecar -c log-stream
+```
 
-- Kubelet không chờ nó thoát. Khi sidecar đã start, kubelet chuyển sang mục tiếp theo của `initContainers` rồi tới các app container. Nếu sidecar có startup probe, probe này phải thành công trước.
-- Nó restart mỗi khi thoát, bất kể `restartPolicy` của Pod là gì.
-- Nó có thể có probe. Readiness probe của nó được tính vào readiness của Pod.
-- Khi Pod dừng, sidecar chỉ nhận `SIGTERM` sau khi các app container đã dừng, theo thứ tự ngược với danh sách. Nhờ vậy log shipper vẫn gửi được những dòng log cuối của ứng dụng.
-- Trong Job, sidecar không giữ Pod chạy tiếp. Job hoàn tất khi app container chạy xong.
+```text
+NAME               READY   STATUS    RESTARTS   AGE
+app-with-sidecar   2/2     Running   0          1s
+tail: can't open '/var/log/app/app.log': No such file or directory
+tail: /var/log/app/app.log has appeared; following end of new file
+Sat Dec 26 08:17:37 UTC 2026
+```
+
+`READY` hiện `2/2`, vì sidecar đang chạy cũng được tính là một container của Pod. Hai thông báo của `tail` là bình thường. Chúng xuất hiện khi ứng dụng chưa kịp tạo file.
+
+Sidecar khác init container ở bốn điểm:
+
+| | Init container | Sidecar |
+| --- | --- | --- |
+| Container tiếp theo start | khi container này đã kết thúc | khi container này đã start |
+| Khi tự kết thúc | coi như xong việc | kubelet start lại nó |
+| Probe | không được có | được có |
+| Khi Pod dừng | không còn chạy nữa | dừng sau ứng dụng, nên vẫn thấy những dòng log cuối |
+
+Trong [Job](/learn/kubernetes/workloads/jobs-and-cronjobs), sidecar không giữ Pod chạy tiếp. Job hoàn tất khi ứng dụng chạy xong. Một số tài liệu gọi container phụ dạng này là native sidecar.
 
 <Callout type="note" title="Container phụ trong danh sách containers">
-Bạn vẫn có thể thêm container phụ thành mục thứ hai trong `spec.containers`. Cách này vẫn dùng được, và các manifest cũ hay dùng nó. Nhưng bạn không kiểm soát được container nào start hoặc dừng trước, và trong Job, container phụ giữ Pod chạy tiếp sau khi container chính đã kết thúc. Với manifest mới, hãy dùng dạng `initContainers` có `restartPolicy: Always`.
+Các manifest cũ viết container phụ thành mục thứ hai trong `containers`. Cách này vẫn chạy được, nhưng bạn không kiểm soát được container nào start trước. Trong Job, container phụ kiểu này còn giữ Pod chạy tiếp sau khi ứng dụng đã kết thúc. Sidecar nào phải start trước ứng dụng thì dùng `initContainers` với `restartPolicy: Always`.
 </Callout>
 
-### Thêm sidecar vào một Deployment có sẵn
+### Chọn container trong lệnh
 
-Khi ứng dụng ghi log vào một file, `kubectl logs` không hiện gì. Một sidecar có thể in file này ra. Trong Deployment, phần mô tả Pod nằm dưới `spec.template.spec`, nên mọi thay đổi đều nằm ở đó. Với Deployment `shop` ghi log vào `/var/log/shop/shop.log`, bạn cần ba thay đổi:
+`kubectl logs` và `kubectl exec` làm việc với một container. Hãy dùng `-c` với mọi Pod có nhiều hơn một container:
 
-1. Thêm một volume `emptyDir` vào `volumes`.
-2. Mount volume này vào container có sẵn, tại thư mục chứa file log. Đừng sửa phần nào khác của container này.
-3. Thêm sidecar vào `initContainers` với `restartPolicy: Always` và mount cùng volume đó.
+```bash
+kubectl logs app-with-sidecar -c log-stream --tail=1      # log của một container
+kubectl logs app-with-sidecar --all-containers=true       # log của mọi container
+kubectl exec app-with-sidecar -c app -- ls /var/log/app   # chạy lệnh trong một container
+```
 
-```yaml title="shop-sidecar.yaml"
+Nếu không có `-c`, `kubectl` dùng container mặc định, thường là mục đầu tiên trong `containers`. `kubectl describe pod` liệt kê mọi container cùng state của chúng.
+
+Xóa các ví dụ. Với `--now`, các container chỉ có một giây để dừng, nên bạn không phải chờ 30 giây:
+
+```bash
+kubectl delete pod api app-with-sidecar --now
+kubectl delete deployment,service db
+```
+
+## Thêm sidecar vào một Deployment có sẵn
+
+Trong kỳ thi, ứng dụng thường đã chạy sẵn. Ở đây, Deployment `shop` ghi log vào một file:
+
+```bash
+kubectl create deployment shop --image=busybox:1.37 -- sh -c 'mkdir -p /var/log/shop; while true; do echo "$(date) new order" >> /var/log/shop/shop.log; sleep 5; done'
+kubectl rollout status deployment/shop
+kubectl logs deployment/shop
+```
+
+Lệnh cuối không in ra gì. Lời giải có đúng ba phần như trong Pod ở trên. Trong Deployment, phần mô tả Pod nằm dưới `spec.template.spec`, nên cả ba phần đặt ở đó:
+
+1. Thêm một volume `emptyDir`.
+2. Mount volume này vào container có sẵn, tại thư mục chứa file log.
+3. Thêm sidecar vào `initContainers`, có `restartPolicy: Always` và cùng volume đó.
+
+```yaml title="shop-sidecar.yaml" {5-12,14-17,18-20}
 spec:
   template:
     spec:
@@ -151,7 +208,7 @@ spec:
               mountPath: /var/log/shop
               readOnly: true
       containers:
-        - name: shop                   # container có sẵn
+        - name: busybox                # container có sẵn
           volumeMounts:
             - name: logs
               mountPath: /var/log/shop
@@ -160,130 +217,82 @@ spec:
           emptyDir: {}
 ```
 
-Chạy `kubectl edit deployment shop` rồi thêm các dòng này. Hoặc lưu chúng vào một file và chạy `kubectl patch deployment shop --patch-file shop-sidecar.yaml`. Patch tìm các mục trong list theo `name`, nên image và command của `shop` được giữ nguyên. `tail -n +1` in file từ dòng đầu tiên.
+Có một dòng mới: với `readOnly: true`, sidecar đọc được volume nhưng không ghi được vào đó.
 
-Sau đó Deployment thay các Pod của nó bằng Pod mới. Đọc log bằng `kubectl logs deployment/shop -c log-stream`. Hãy chờ tới khi Pod cũ biến mất, vì Pod đó không có container `log-stream`.
-
-## Design pattern
-
-Ba pattern kinh điển dùng cùng một cơ chế. Chúng khác nhau ở nhiệm vụ của container phụ.
-
-| Pattern | Nhiệm vụ của container phụ | Ví dụ |
-| --- | --- | --- |
-| Sidecar | Thêm một tính năng bên cạnh ứng dụng. | Log shipper đọc file log từ volume dùng chung rồi gửi tới hệ thống log. |
-| Ambassador | Làm proxy cho kết nối đi ra. Ứng dụng kết nối tới `localhost`, còn ambassador chuyển tiếp traffic tới service thật. | Proxy cục bộ kết nối tới đúng database server và thêm TLS. |
-| Adapter | Đổi output của ứng dụng sang một dạng chuẩn. | Exporter đọc trang trạng thái của ứng dụng và cung cấp dữ liệu đó theo định dạng metric của Prometheus, một tool monitoring. |
-
-## Các container dùng chung những gì
-
-### Network qua localhost
-
-Mọi container của một Pod dùng chung một network namespace: chung IP address và chung các port. Container phụ gọi ứng dụng qua `localhost`, và hai container không thể bind cùng một port.
+Bạn có thể gõ các dòng này trong `kubectl edit deployment shop`. Hoặc lưu chúng vào một file rồi chỉ gửi phần này lên cluster:
 
 ```bash
-kubectl apply -f pod-sidecar.yaml
-kubectl wait --for=condition=Ready pod/app-with-sidecar --timeout=120s
-kubectl exec app-with-sidecar -c log-shipper -- hostname -i
-kubectl exec app-with-sidecar -c app -- hostname -i
+kubectl patch deployment shop --patch-file shop-sidecar.yaml
+kubectl rollout status deployment/shop
+kubectl get pods -l app=shop
 ```
-
-Cả hai lệnh in ra cùng một Pod IP.
-
-### File trong volume dùng chung
-
-Mỗi container có file system riêng lấy từ image của nó. Các container chỉ thấy chung những file nằm trong một volume mà cả hai cùng mount. Dữ liệu trong volume `emptyDir` vẫn còn khi một container restart, và bị xóa cùng Pod. Bài [Volume](/learn/kubernetes/storage/volumes) giải thích các loại volume.
-
-### Process
-
-Mặc định, một container chỉ thấy process của chính nó. Đặt `shareProcessNamespace: true` cho Pod để mọi container dùng chung một process namespace:
-
-```yaml title="pod-share-pid.yaml" {6}
-apiVersion: v1
-kind: Pod
-metadata:
-  name: share-pid
-spec:
-  shareProcessNamespace: true
-  containers:
-    - name: web
-      image: nginx:1.30
-    - name: shell
-      image: busybox:1.37
-      command: ["sleep", "3600"]
-```
-
-```bash
-kubectl apply -f pod-share-pid.yaml
-kubectl wait --for=condition=Ready pod/share-pid --timeout=120s
-kubectl exec share-pid -c shell -- ps ax
-```
-
-Output tương tự như sau:
 
 ```text
-PID   USER     TIME  COMMAND
-    1 65535     0:00 /pause
-    8 root      0:00 nginx: master process nginx -g daemon off;
-   14 101       0:00 nginx: worker process
-   15 root      0:00 sleep 3600
-   21 root      0:00 ps ax
+NAME                    READY   STATUS        RESTARTS   AGE
+shop-648f97794-5j26p    2/2     Running       0          1s
+shop-7f77c6dcd4-5252m   1/1     Terminating   0          2s
 ```
 
-Lúc này container `shell` thấy các process của nginx. Process 1 là process `pause` của Pod sandbox, không phải ứng dụng. Một số image cần chạy làm process 1 và không hoạt động ở chế độ này.
+`kubectl patch` tìm container có sẵn theo `name`, nên image và command của nó giữ nguyên. Deployment tạo một Pod mới có hai container và xóa Pod cũ. Pod cũ không có container `log-stream`, mà `kubectl logs deployment/shop` chỉ đọc một Pod và có thể chọn đúng Pod cũ này. Hãy chờ khoảng 30 giây cho nó biến mất rồi đọc log:
 
-## Resource request của init container và sidecar
+```bash
+kubectl logs deployment/shop -c log-stream --tail=2
+kubectl delete deployment shop
+```
 
-Scheduler cần một con số cho mỗi resource của Pod: **effective request**. Con số này không đơn thuần là tổng các request, vì init container chạy lần lượt rồi thoát.
+```text
+Sat Dec 26 08:18:14 UTC 2026 new order
+Sat Dec 26 08:18:19 UTC 2026 new order
+```
 
-1. **Trong lúc khởi động:** với mỗi init container, lấy request của nó cộng với request của các sidecar đứng trước nó trong danh sách. Lấy giá trị lớn nhất.
-2. **Sau khi khởi động:** cộng request của mọi sidecar và mọi app container.
-3. Effective request của Pod là giá trị lớn hơn trong hai giá trị trên.
+## CPU và memory của Pod nhiều container
 
-Ví dụ với CPU:
+Mỗi container có thể yêu cầu CPU và memory trong `resources.requests`. Scheduler cần một con số cho cả Pod, gọi là **effective request**. Nếu cộng mọi container lại thì con số sẽ quá cao, vì chúng không chạy cùng lúc. Vì vậy hãy xét từng thời điểm, và chỉ cộng những container đang chạy lúc đó.
 
-| Container | Loại | CPU request |
+Lấy ví dụ một Pod có ba container. `initContainers` gồm `init-content` (`200m`) rồi tới sidecar `log-stream` (`100m`). App container `web` yêu cầu `250m`:
+
+| Thời điểm | Container đang chạy | Tổng |
 | --- | --- | --- |
-| `init-content` | Init container, đứng đầu danh sách | `200m` |
-| `log-shipper` | Sidecar, đứng thứ hai | `100m` |
-| `web` | App container | `250m` |
+| Init container làm việc | `init-content` | `200m` |
+| Ứng dụng làm việc | `log-stream` và `web` | `100m` + `250m` = `350m` |
 
-Trong lúc khởi động, giá trị lớn nhất là `200m`. Sau khi khởi động, tổng là `100m` + `250m` = `350m`. Effective request là `350m`.
+Kubernetes lấy tổng cao nhất, nên effective request là `350m`.
 
-Nếu `init-content` yêu cầu `500m`, effective request sẽ là `500m`. Node giữ lượng này cho Pod, kể cả sau khi init container đã thoát. Vì vậy, hãy giữ request của init container ở mức nhỏ. Limit cũng được tính theo các quy tắc này. Xem bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits).
+Nếu `init-content` yêu cầu `500m`, Pod sẽ cần `500m`. Node giữ chỗ lượng này chừng nào Pod còn tồn tại, kể cả khi init container đã kết thúc. Vì vậy, hãy để request của init container ở mức nhỏ.
 
-## Làm việc với một container
+Sidecar đứng **trước** một init container trong danh sách thì đã chạy từ thời điểm đầu tiên. Khi đó bạn cộng cả nó vào dòng đầu. Limit cũng được tính theo cách này. Bài [Resource Request và Limit](/learn/kubernetes/configuration/resource-requests-and-limits) giải thích kỹ về request.
 
-Các lệnh tác động lên container nhận `-c` kèm tên container. Các ví dụ dùng hai Pod `app-with-sidecar` và `api` ở trên:
+## Những tên gọi trong tài liệu khác
 
-```bash
-kubectl logs app-with-sidecar -c log-shipper        # log của một container
-kubectl logs api -c wait-for-db                     # cả init container, kể cả sau khi đã thoát
-kubectl logs app-with-sidecar --all-containers=true # log của mọi container
-kubectl describe pod app-with-sidecar               # state của từng container
-kubectl exec -it app-with-sidecar -c app -- sh      # shell trong một container, thoát bằng exit
-```
+Bạn sẽ còn gặp các tên sau cho nhiệm vụ của container phụ:
 
-Nếu không có `-c`, `kubectl` chọn một container mặc định, thường là app container đầu tiên, và in ra tên của nó. Liệt kê tên các container bằng `jsonpath`:
+- **Sidecar** thêm một tính năng, như phần in log trong bài này.
+- **Ambassador** là proxy cho các kết nối đi ra khỏi Pod. Ứng dụng gọi `localhost`, còn ambassador kết nối tới server thật.
+- **Adapter** đổi output của ứng dụng sang một định dạng chuẩn, ví dụ thành metric cho tool monitoring.
 
-```bash
-kubectl get pod app-with-sidecar -o jsonpath='{.spec.initContainers[*].name}{"\n"}{.spec.containers[*].name}{"\n"}'
-```
+<More title="Cho các container thấy process của nhau">
+
+Mỗi container chỉ thấy process của chính nó. Khi `spec` của Pod có `shareProcessNamespace: true`, mọi container thấy process của cả Pod. Nhờ vậy, một container phụ có thể gửi signal tới ứng dụng.
+
+Ở chế độ này, process 1 là process `pause` của Pod chứ không phải ứng dụng. Một số image không chạy được nếu nó không phải là process 1. Xem [Share Process Namespace between Containers in a Pod](https://kubernetes.io/docs/tasks/configure-pod-container/share-process-namespace/).
+
+</More>
 
 <Callout type="exam">
-`kubectl run` chỉ tạo một container. Với task nhiều container, hãy sinh Pod bằng `kubectl run NAME --image=IMAGE --dry-run=client -o yaml > pod.yaml` rồi thêm các container khác và volume vào file. Kiểm tra tên field bằng `kubectl explain pod.spec.initContainers`. Khi task yêu cầu sidecar, hãy đọc kỹ: sidecar phải start trước ứng dụng thì đặt trong `initContainers` với `restartPolicy: Always`.
+`kubectl run` chỉ tạo một container. Hãy sinh Pod bằng `--dry-run=client -o yaml > pod.yaml`, rồi thêm các container khác và volume vào file. `kubectl explain pod.spec.initContainers` cho bạn xem tên các field.
 </Callout>
 
 ## Thực hành
 
-<Lab title="Pod có init container chuẩn bị nội dung và sidecar gửi log">
+<Lab title="Pod có init container chuẩn bị nội dung và sidecar in log">
 
 Tạo Pod tên `web-logger` trong namespace `demo`:
 
 1. Init container `init-content` dùng image `busybox:1.37`, ghi dòng chữ `Hello from the init container` vào file `index.html` trong một volume dùng chung.
-2. App container `web` dùng image `nginx:1.30`, phục vụ file này từ `/usr/share/nginx/html` và ghi file log vào volume dùng chung thứ hai, mount tại `/var/log/nginx`.
-3. Sidecar container `log-shipper` dùng image `busybox:1.37`, start trước `web` và in access log của nginx ra standard output của chính nó.
+2. App container `web` dùng image `nginx:1.30`, phục vụ file này từ `/usr/share/nginx/html`. Nó ghi các file log vào volume dùng chung thứ hai, mount tại `/var/log/nginx`.
+3. Sidecar `log-stream` dùng image `busybox:1.37`, start trước `web` và in `/var/log/nginx/access.log` ra standard output của nó.
 
-Kiểm tra rằng một HTTP request tới Pod nhận về dòng chữ trên, và request đó xuất hiện trong log của sidecar.
+Kiểm tra rằng một HTTP request tới Pod nhận về dòng chữ trên, và log của sidecar có request đó.
 
 <Solution>
 
@@ -306,18 +315,16 @@ spec:
       volumeMounts:
         - name: html
           mountPath: /work
-    - name: log-shipper
+    - name: log-stream
       image: busybox:1.37
       restartPolicy: Always
-      command: ["sh", "-c", "tail -F /var/log/nginx/access.log"]
+      command: ["sh", "-c", "tail -n +1 -F /var/log/nginx/access.log"]
       volumeMounts:
         - name: logs
           mountPath: /var/log/nginx
   containers:
     - name: web
       image: nginx:1.30
-      ports:
-        - containerPort: 80
       volumeMounts:
         - name: html
           mountPath: /usr/share/nginx/html
@@ -325,7 +332,7 @@ spec:
           mountPath: /var/log/nginx
 ```
 
-Tạo namespace và Pod:
+Hai container có thể mount cùng một volume tại hai thư mục khác nhau. Ở đây là `/work` trong `init-content` và `/usr/share/nginx/html` trong `web`.
 
 ```bash
 kubectl create namespace demo
@@ -334,44 +341,37 @@ kubectl wait --for=condition=Ready pod/web-logger -n demo --timeout=120s
 kubectl get pod web-logger -n demo
 ```
 
-Sidecar được tính là một container đang chạy, nên `READY` hiện hai container:
-
 ```text
 NAME         READY   STATUS    RESTARTS   AGE
-web-logger   2/2     Running   0          20s
+web-logger   2/2     Running   0          2s
 ```
 
 Gửi một request từ sidecar. Request tới được nginx qua `localhost`, vì hai container dùng chung network của Pod:
 
 ```bash
-kubectl exec web-logger -n demo -c log-shipper -- wget -qO- http://localhost
+kubectl exec web-logger -n demo -c log-stream -- wget -qO- http://localhost
 ```
 
 ```text
 Hello from the init container
 ```
 
-Chờ một giây rồi đọc log của sidecar. Hai dòng đầu là của `tail`: sidecar start trước nginx nên lúc đó file log chưa tồn tại. Dòng cuối là request. Địa chỉ client có thể là `127.0.0.1` hoặc `::1`:
+Chờ một giây rồi đọc log của sidecar. Dòng cuối là request vừa gửi:
 
 ```bash
-kubectl logs web-logger -n demo -c log-shipper
+kubectl logs web-logger -n demo -c log-stream
 ```
 
 ```text
 tail: can't open '/var/log/nginx/access.log': No such file or directory
 tail: /var/log/nginx/access.log has appeared; following end of new file
-127.0.0.1 - - [25/Dec/2026:09:15:02 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
+127.0.0.1 - - [26/Dec/2026:08:18:26 +0000] "GET / HTTP/1.1" 200 30 "-" "Wget" "-"
 ```
 
-Trong image `nginx`, `access.log` là một link trỏ tới standard output. Volume `logs` che thư mục chứa link này, nên nginx tạo một file thật. Vì vậy `kubectl logs web-logger -n demo -c web` không hiện request này.
-
-`kubectl describe pod web-logger -n demo` cho thấy state của từng container: `init-content` ở `Terminated` với lý do `Completed`, còn `log-shipper` và `web` ở `Running`.
-
-Dọn dẹp. Lệnh thứ hai xóa các Pod ví dụ của bài này trong namespace `default`. Mỗi lệnh mất 30 đến 45 giây, vì các container busybox không phản ứng với `SIGTERM` và chỉ dừng khi hết grace period:
+Dọn dẹp. Lệnh này mất khoảng 30 giây, vì container busybox không phản ứng với `SIGTERM`:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 ```
 
 </Solution>
@@ -382,51 +382,20 @@ kubectl delete pod api app-with-sidecar share-pid --ignore-not-found
 
 Tạo trạng thái ban đầu:
 
-```yaml title="orders.yaml"
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: orders
-  namespace: demo
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: orders
-  template:
-    metadata:
-      labels:
-        app: orders
-    spec:
-      terminationGracePeriodSeconds: 2
-      containers:
-        - name: orders
-          image: busybox:1.37
-          command:
-            - sh
-            - -c
-            - |
-              mkdir -p /var/log/orders
-              while true; do
-                echo "$(date) new order" >> /var/log/orders/orders.log
-                sleep 2
-              done
-```
-
 ```bash
 kubectl create namespace demo
-kubectl apply -f orders.yaml
+kubectl create deployment orders -n demo --image=busybox:1.37 -- sh -c 'mkdir -p /var/log/orders; while true; do echo "$(date) new order" >> /var/log/orders/orders.log; sleep 2; done'
 ```
 
 `kubectl logs deployment/orders -n demo` không hiện gì, vì ứng dụng ghi vào file `/var/log/orders/orders.log`. Hãy sửa Deployment:
 
-1. Sidecar container `log-stream` dùng image `busybox:1.37` và start trước container `orders`. Nó in file log ra standard output của mình, từ dòng đầu tiên.
+1. Sidecar container `log-stream` dùng image `busybox:1.37` và start trước container có sẵn. Nó in file log ra standard output của mình, từ dòng đầu tiên.
 2. Hai container dùng chung thư mục chứa file log qua volume `logs`. Sidecar không ghi được vào volume này.
-3. Image và command của container `orders` giữ nguyên.
+3. Image và command của container có sẵn giữ nguyên.
 
 <Solution>
 
-Thêm các dòng sau bằng `kubectl edit deployment orders -n demo`, hoặc lưu chúng vào một file rồi dùng file đó làm patch:
+`kubectl create deployment` đặt tên container theo image, nên container có sẵn tên là `busybox`. Thêm các dòng sau bằng `kubectl edit deployment orders -n demo`, hoặc lưu chúng vào một file rồi dùng file đó làm patch:
 
 ```yaml title="orders-sidecar.yaml"
 spec:
@@ -442,7 +411,7 @@ spec:
               mountPath: /var/log/orders
               readOnly: true
       containers:
-        - name: orders
+        - name: busybox
           volumeMounts:
             - name: logs
               mountPath: /var/log/orders
@@ -454,29 +423,23 @@ spec:
 ```bash
 kubectl patch deployment orders -n demo --patch-file orders-sidecar.yaml
 kubectl rollout status deployment/orders -n demo
-kubectl get pods -n demo
 ```
 
-Pod mới có hai container. Pod cũ vẫn đang dừng:
-
-```text
-NAME                      READY   STATUS        RESTARTS   AGE
-orders-554fd5b79b-nm8b2   1/1     Terminating   0          1s
-orders-57d75b6bbd-7h8zz   2/2     Running       0          1s
-```
-
-Khi chỉ còn Pod mới, đọc log của sidecar:
+Chờ Pod cũ biến mất, rồi đọc log của sidecar:
 
 ```bash
+kubectl get pods -n demo
 kubectl logs deployment/orders -n demo -c log-stream
 ```
 
 ```text
+NAME                     READY   STATUS    RESTARTS   AGE
+orders-864dbc4dc-pfzm2   2/2     Running   0          36s
 tail: can't open '/var/log/orders/orders.log': No such file or directory
-Fri Dec 25 18:52:28 UTC 2026 new order
 tail: /var/log/orders/orders.log has appeared; following end of new file
-Fri Dec 25 18:52:30 UTC 2026 new order
-Fri Dec 25 18:52:32 UTC 2026 new order
+Sat Dec 26 08:19:11 UTC 2026 new order
+Sat Dec 26 08:19:13 UTC 2026 new order
+...
 ```
 
 Nếu Pod đứng yên ở `Init:0/1`, bạn đã thiếu dòng `restartPolicy: Always`. Khi đó container này là một init container thông thường, và `tail` không bao giờ kết thúc.
@@ -493,9 +456,9 @@ kubectl delete namespace demo
 
 ## Tóm tắt
 
-- Các container trong một Pod dùng chung IP address, `localhost` và các volume mà chúng mount. Mỗi container giữ file system riêng.
-- Init container chạy lần lượt trước ứng dụng và phải thoát với code 0.
-- Sidecar là một mục trong `initContainers` có `restartPolicy: Always`. Nó start trước các app container, chạy bên cạnh chúng và dừng sau chúng. Tính năng này stable từ v1.33.
-- Trong Deployment, bạn thêm sidecar, volume và cả hai `volumeMounts` dưới `spec.template.spec`.
-- Sidecar, ambassador và adapter là ba nhiệm vụ của container phụ: thêm tính năng, làm proxy cho traffic đi ra, hoặc chuyển đổi output.
-- Effective request của Pod là giá trị lớn hơn giữa nhu cầu cao nhất lúc khởi động và tổng của sidecar với app container. Dùng `-c` để chọn container cho `kubectl logs` và `kubectl exec`.
+- Init container chạy trước ứng dụng và phải kết thúc với exit code 0. Status `Init:0/1` nghĩa là nó chưa xong.
+- Sidecar là một mục trong `initContainers` có `restartPolicy: Always`. Nó start trước ứng dụng, chạy bên cạnh ứng dụng và dừng sau ứng dụng.
+- Các container trong một Pod dùng chung `localhost`. Chúng chỉ chung file qua volume mà cả hai cùng mount.
+- Để thêm sidecar vào một Deployment, sửa ba phần dưới `spec.template.spec`: volume, mount trong container có sẵn, và mục mới trong `initContainers`.
+- Dùng `-c` để chọn container trong `kubectl logs` và `kubectl exec`.
+- Effective request của Pod là tổng cao nhất của các container chạy cùng một thời điểm.
