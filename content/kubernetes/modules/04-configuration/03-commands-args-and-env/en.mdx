@@ -1,33 +1,17 @@
 ---
 title: Commands, Args, and Environment Variables
-description: Replace the default command of an image with command and args, and set environment variables from literals, ConfigMaps, Secrets, and the Downward API.
+description: Replace the default command of an image with command and args, set environment variables, change them with kubectl set env, and repair a wrong command.
 ---
 
-An image defines a default command and default environment variables. A Pod can replace the command, pass other arguments, and add variables, all without a new image. This lesson shows the fields for this and where each value comes from.
+An image has a default command that starts when the container starts. Often you need the same image with another command, other arguments, or other settings. You can set all of this in the Pod and do not have to build a new image.
 
-## command and args
+In this lesson you do it for a Pod and for a Deployment, and you repair a Deployment with a wrong command.
 
-A Dockerfile has two instructions that define what a container runs. A container in a Pod has one field for each (see [Container images](/learn/kubernetes/workloads/container-images) for the Dockerfile side):
+## Set the command
 
-| Dockerfile | Pod field | Meaning |
-| --- | --- | --- |
-| `ENTRYPOINT` | `command` | The program to run |
-| `CMD` | `args` | The arguments for the program |
+The image `busybox` starts a shell by default. This Pod starts the program `printenv` instead, which prints environment variables:
 
-The names are confusing: the Kubernetes `command` is the Docker `ENTRYPOINT`, not the Docker `CMD`.
-
-Take an image with `ENTRYPOINT ["/app"]` and `CMD ["--port=8080"]`. The four cases are:
-
-| `command` in the Pod | `args` in the Pod | What runs |
-| --- | --- | --- |
-| not set | not set | `/app --port=8080` (the image defaults) |
-| not set | `["--port=9090"]` | `/app --port=9090` |
-| `["/tool"]` | not set | `/tool` (the image `CMD` is ignored) |
-| `["/tool"]` | `["--check"]` | `/tool --check` |
-
-The rule: `args` replaces `CMD`. `command` replaces `ENTRYPOINT` and also drops the image `CMD`.
-
-```yaml title="cmd-demo.yaml"
+```yaml title="cmd-demo.yaml" {10-11}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -41,6 +25,11 @@ spec:
     args: ["HOSTNAME", "HOME"]
 ```
 
+- `command` is the program to start.
+- `args` are the arguments for this program. Here `printenv` gets the names of two variables.
+
+`restartPolicy: Never` is there because `printenv` ends at once. Wait for this end and read the output:
+
 ```bash
 kubectl apply -f cmd-demo.yaml
 kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/cmd-demo --timeout=120s
@@ -52,17 +41,42 @@ cmd-demo
 /root
 ```
 
-`kubectl wait --for=jsonpath=...` waits until a field of the object has the value that you write. Here the field `status.phase` becomes `Succeeded` when the command is done.
+You cannot change `command` and `args` of a Pod that exists. Change the file, and run `kubectl replace --force -f cmd-demo.yaml`.
 
-`command` and `args` are both lists of strings. Each item is one argument. `command: ["sleep 3600"]` is wrong, because the runtime looks for a program with the name `sleep 3600`. Write `command: ["sleep", "3600"]`. You can also write the list in block style, one `- item` on each line.
+### One item for each word
 
-You cannot change `command` and `args` after the Pod is created.
+Both fields are lists. Each word of the command is one item:
 
-### Run a command in a shell
+- Right: `command: ["sleep", "3600"]` has two items.
+- Wrong: `command: ["sleep 3600"]` has one item.
 
-The command does not run in a shell. Pipes, `&&`, redirects, and `$VAR` do not work in a plain `command`. When you need them, start a shell and give it the script as one argument:
+With the wrong form, the container looks for a program whose name is `sleep 3600`, with the space. It does not start, and the message ends with `executable file not found in $PATH`.
 
-```yaml title="shell-demo.yaml"
+### What happens to the command of the image
+
+The default command comes from two instructions in the Dockerfile. Each field of the Pod replaces one of them:
+
+| Dockerfile | Pod |
+| --- | --- |
+| `ENTRYPOINT` | `command` |
+| `CMD` | `args` |
+
+Take an image with `ENTRYPOINT ["/app"]` and `CMD ["--port=8080"]`:
+
+| The Pod sets | What runs |
+| --- | --- |
+| nothing | `/app --port=8080` |
+| `args: ["--port=9090"]` | `/app --port=9090` |
+| `command: ["/tool"]` | `/tool` |
+| `command: ["/tool"]` and `args: ["--check"]` | `/tool --check` |
+
+Look at the third row. When you set `command`, the `CMD` of the image is not used any more, because its arguments belong to the old program.
+
+### Use a shell when you need one
+
+Kubernetes starts the program directly, without a shell. So `;`, `&&`, pipes, and `$NAME` do not work in a plain `command`. When you need them, start a shell and give it the script as **one** item:
+
+```yaml title="shell-demo.yaml" {9-10}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -75,54 +89,40 @@ spec:
     args: ["echo started on $HOSTNAME; while true; do date; sleep 10; done"]
 ```
 
-Here the shell inside the container replaces `$HOSTNAME`, not Kubernetes.
-
-### kubectl run
-
-`kubectl run` puts everything after `--` into the container. Without other flags, it fills `args`. With `--command`, it fills `command`.
-
 ```bash
-# Sets args: the ENTRYPOINT of the image stays
-kubectl run args-demo --image=busybox:1.36 -- sleep 3600
-
-# Sets command: the ENTRYPOINT of the image is replaced
-kubectl run command-demo --image=busybox:1.36 --command -- sleep 3600
-
-# Generate a manifest with a shell command
-kubectl run shell-demo --image=busybox:1.36 --dry-run=client -o yaml --command -- sh -c "echo hello; sleep 3600" > shell-demo.yaml
+kubectl apply -f shell-demo.yaml
+kubectl wait --for=condition=Ready pod/shell-demo --timeout=120s
+kubectl logs shell-demo
 ```
 
-Put all `kubectl` flags before `--`. Everything after `--` goes to the container.
+```text
+started on shell-demo
+Sat Dec 26 08:24:04 UTC 2026
+```
 
-## Environment variables
+### The short way with kubectl run
 
-The environment of a container has several sources. The kubelet joins them when it starts the container.
+Everything after `--` goes into the container. Without a flag it becomes `args`. With `--command` it becomes `command`:
 
-<Diagram name="command-and-env-sources" />
+```bash
+kubectl run args-demo --image=busybox:1.36 -- sleep 3600
+kubectl run command-demo --image=busybox:1.36 --command -- sleep 3600
+kubectl get pod args-demo command-demo -o custom-columns='NAME:.metadata.name,COMMAND:.spec.containers[0].command,ARGS:.spec.containers[0].args'
+```
 
-| Source | Field in the container |
-| --- | --- |
-| Literal value | `env[].value` |
-| One key of a ConfigMap | `env[].valueFrom.configMapKeyRef` |
-| One key of a Secret | `env[].valueFrom.secretKeyRef` |
-| All keys of a ConfigMap or Secret | `envFrom[].configMapRef`, `envFrom[].secretRef` |
-| A field of the Pod | `env[].valueFrom.fieldRef` |
-| A request or limit of a container | `env[].valueFrom.resourceFieldRef` |
+```text
+NAME           COMMAND        ARGS
+args-demo      <none>         [sleep 3600]
+command-demo   [sleep 3600]   <none>
+```
 
-The [ConfigMaps](/learn/kubernetes/configuration/configmaps) and [Secrets](/learn/kubernetes/configuration/secrets) lessons explain their rows. Two more sources need no field in the manifest:
+This output shows lists without commas and quotes, so `[sleep 3600]` here has two items. All flags of `kubectl` must stand before `--`.
 
-- The `ENV` instructions of the image.
-- Service variables. For each Service that exists in the namespace when the container starts, the kubelet adds variables such as `WEB_SERVICE_HOST` and `WEB_SERVICE_PORT`. Set `enableServiceLinks: false` in the Pod spec to turn this off. DNS is the better way to find a Service, see [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns).
+## Set environment variables
 
-When the same name comes from several sources, `env` wins over `envFrom`, and both win over the image. A value is always a string, so quote numbers and booleans: `value: "8080"`.
+The list `env` has a `name` and a `value` for each variable. This Pod builds an address from two other variables:
 
-Kubernetes v1.38 can also read a variable from a file that an init container wrote to an `emptyDir` volume, with `env[].valueFrom.fileKeyRef`. This feature is beta (feature gate `EnvFiles`, on by default).
-
-### Dependent variables with $(VAR)
-
-Kubernetes replaces `$(VAR_NAME)` with the value of that variable. This works in `env[].value`, `command`, `args`, and `volumeMounts[].subPathExpr`.
-
-```yaml title="env-demo.yaml"
+```yaml title="env-demo.yaml" {10-16}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -153,43 +153,75 @@ kubectl logs env-demo
 Calling http://api.demo.svc:8080/v1
 ```
 
-The rules:
+- A value is always text. Put numbers and `true` or `false` in quotes: `value: "8080"`.
+- `$(NAME)` with **round brackets** is replaced by Kubernetes, before the container starts. It works in `value`, `command`, and `args`, and it needs no shell.
+- A variable can only use variables that stand **above** it in the list. A name that Kubernetes does not know stays as the text `$(NAME)`, and the container still starts.
 
-- Order matters. A variable can only use variables that are **above** it in the `env` list. Variables from `envFrom` are always available.
-- If the variable is not defined, the text stays as it is: `$(API_HOST)`. The container still starts.
-- `$$(VAR_NAME)` is an escape. It gives the literal text `$(VAR_NAME)`.
-
-<Callout type="warning" title="$(VAR) and $VAR are different">
-`$(VAR)` is replaced by Kubernetes before the container starts. `$VAR` and `${VAR}` are replaced by a shell inside the container, so they need `sh -c`. Be careful with `$(...)` in a shell script: when Kubernetes does not know the name, it leaves the text, and the shell then runs it as a command.
+<Callout type="warning" title="$(NAME) is not $NAME">
+Kubernetes replaces `$(NAME)`. A shell in the container replaces `$NAME`, so this form needs `sh -c`. In a shell script, `$(...)` also has another meaning: the shell runs the text in the brackets as a command. Check that Kubernetes knows the name when you use `$(NAME)` in a script.
 </Callout>
 
-## Downward API
+### Values from other places
 
-The CKA curriculum does not name this part. If you take only the CKA, you can read it later.
+A variable can also get its value from another object. You know the first two rows from the lessons [ConfigMaps](/learn/kubernetes/configuration/configmaps) and [Secrets](/learn/kubernetes/configuration/secrets):
 
-A container sometimes needs facts about itself: the Pod name for a log line, the node name, its memory limit. The **Downward API** gives these values to the container without a call to the API server. It has two forms: environment variables and files in a `downwardAPI` volume.
+| Source | Field |
+| --- | --- |
+| One key of a ConfigMap or a Secret | `env[].valueFrom.configMapKeyRef`, `env[].valueFrom.secretKeyRef` |
+| All keys of a ConfigMap or a Secret | `envFrom[].configMapRef`, `envFrom[].secretRef` |
+| A field of the Pod, such as its name | `env[].valueFrom.fieldRef` |
+| A CPU or memory setting of the container | `env[].valueFrom.resourceFieldRef` |
 
-`fieldRef` reads a field of the Pod:
+<Diagram name="command-and-env-sources" />
 
-| `fieldPath` | Value | Environment variable | Volume file |
-| --- | --- | --- | --- |
-| `metadata.name`, `metadata.namespace`, `metadata.uid` | Name, namespace, UID of the Pod | Yes | Yes |
-| `metadata.labels['KEY']`, `metadata.annotations['KEY']` | One label or annotation | Yes | Yes |
-| `metadata.labels`, `metadata.annotations` | All labels or annotations, one on each line | No | Yes |
-| `spec.nodeName`, `spec.serviceAccountName` | Node and ServiceAccount of the Pod | Yes | No |
-| `status.podIP`, `status.podIPs`, `status.hostIP`, `status.hostIPs` | IP addresses of the Pod and the node | Yes | No |
+Two sources need no field in the manifest: the `ENV` instructions of the image, and the addresses of the Services in the namespace, for example `KUBERNETES_SERVICE_HOST`. When the same name comes from several sources, `env` wins over `envFrom`, and both win over the image.
 
-`resourceFieldRef` reads a request or a limit of a container: `requests.cpu`, `limits.cpu`, `requests.memory`, `limits.memory`, and the same for `ephemeral-storage` and `hugepages-*`.
+## Change variables of a Deployment
 
-- `containerName` is optional in an environment variable (the default is the container itself) and required in a volume.
-- `divisor` sets the unit. The default is `1`: whole cores for CPU and bytes for memory. A CPU limit of `250m` with the divisor `1` gives `1`, because the value is rounded up. Use `divisor: 1m` to get `250`, and `divisor: 1Mi` to get memory in mebibytes.
-- If the container has no CPU or memory limit, the kubelet gives the allocatable amount of the node.
+`kubectl set env` changes the variables of a Deployment without an editor. Create something to test it with:
 
-Requests and limits are the topic of [Resource requests and limits](/learn/kubernetes/configuration/resource-requests-and-limits).
+```bash
+kubectl create deployment web --image=nginx:1.29
+kubectl create configmap web-config --from-literal=APP_MODE=production
+```
 
-This Pod uses both references as variables, and a volume with one file:
+```bash
+kubectl set env deployment/web APP_COLOR=green                    # add or change
+kubectl set env deployment/web --from=configmap/web-config        # all keys of a ConfigMap or Secret
+kubectl set env deployment/web --list                             # show
+kubectl set env deployment/web APP_COLOR-                         # remove: name with a minus
+```
 
-```yaml title="downward-demo.yaml"
+```text
+deployment.apps/web env updated
+deployment.apps/web env updated
+# Deployment web, container nginx
+APP_COLOR=green
+# APP_MODE from configmap web-config, key APP_MODE
+deployment.apps/web env updated
+```
+
+With `--from`, `kubectl` writes the names in capital letters: the key `username` becomes `USERNAME`. The flag `--prefix=DB_` makes it `DB_USERNAME`.
+
+Each change edits the Pod template, so the Deployment replaces its Pods. Delete the examples:
+
+```bash
+kubectl delete deployment web
+kubectl delete configmap web-config
+kubectl delete pod cmd-demo shell-demo args-demo command-demo env-demo --now
+```
+
+<Callout type="exam">
+Generate the Pod with its command and its variables: `kubectl run NAME --image=IMAGE --env=KEY=value --dry-run=client -o yaml --command -- sh -c "..." > pod.yaml`. Then add `valueFrom` in the file. `kubectl explain pod.spec.containers.env.valueFrom --recursive` prints the names of all fields. Check the result with `kubectl exec POD -- printenv` or `kubectl logs POD`.
+</Callout>
+
+## Values about the Pod itself
+
+The CKA curriculum does not name this part. If you prepare only for the CKA, go on with the first lab.
+
+Sometimes a program must know its own Pod name or its node, for example for its log. The **Downward API** gives it these values, and the program does not have to ask the API server. The values arrive as variables or as files:
+
+```yaml title="downward-demo.yaml" {15-24,28-34}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -200,15 +232,15 @@ spec:
   containers:
   - name: main
     image: busybox:1.36
-    command: ["sh", "-c", "echo ip=$POD_IP cpu=$CPU_REQUEST; cat /etc/info/app; echo; sleep 3600"]
+    command: ["sh", "-c", "echo node=$NODE_NAME cpu=$CPU_REQUEST; cat /etc/info/labels; echo; sleep 3600"]
     resources:
       requests:
         cpu: 100m
     env:
-    - name: POD_IP
+    - name: NODE_NAME
       valueFrom:
         fieldRef:
-          fieldPath: status.podIP
+          fieldPath: spec.nodeName
     - name: CPU_REQUEST
       valueFrom:
         resourceFieldRef:
@@ -221,66 +253,43 @@ spec:
   - name: info
     downwardAPI:
       items:
-      - path: app
+      - path: labels
         fieldRef:
-          fieldPath: metadata.labels['app']
+          fieldPath: metadata.labels
 ```
 
 ```bash
 kubectl apply -f downward-demo.yaml
 kubectl wait --for=condition=Ready pod/downward-demo --timeout=120s
 kubectl logs downward-demo
+kubectl delete pod downward-demo --now
 ```
 
 ```text
-ip=10.244.1.7 cpu=100
-demo
+node=kind-worker2 cpu=100
+app="demo"
 ```
 
-Under `valueFrom`, a variable has a `fieldRef` or a `resourceFieldRef`. In the volume, each item creates one file: `path` is the file name, and `fieldRef` gives the content.
+- `fieldRef` reads a field of the Pod. `fieldPath` is the path that you also use in `jsonpath`.
+- `resourceFieldRef` reads a request or a limit of the container. `divisor` is the unit: `1m` gives `100` for `100m` CPU, and `1Mi` gives memory in mebibytes.
+- In the volume, `path` is the name of the file.
 
-Files in a `downwardAPI` volume follow changes, for example when you add a label to the Pod. Environment variables keep the value from the start of the container.
+A file follows when you change a label. A variable keeps its first value.
 
-## Change variables with kubectl set env
+Not every field works in both places:
 
-`kubectl set env` changes the `env` list of a workload without an editor. Create a Deployment, a ConfigMap, and a Secret to try it:
-
-```bash
-kubectl create deployment web --image=nginx:1.29
-kubectl create configmap web-config --from-literal=APP_MODE=production
-kubectl create secret generic db-cred --from-literal=username=app --from-literal=password='demo-password'
-```
-
-Change the variables of the Deployment:
-
-```bash
-# Add or change a variable
-kubectl set env deployment/web APP_COLOR=green
-
-# List the variables
-kubectl set env deployment/web --list
-
-# Remove a variable: the name with a minus sign
-kubectl set env deployment/web APP_COLOR-
-
-# Import all keys of a ConfigMap or a Secret
-kubectl set env deployment/web --from=configmap/web-config
-kubectl set env deployment/web --from=secret/db-cred --prefix=DB_
-```
-
-With `--from`, the names are written in upper case and get the prefix: `username` becomes `DB_USERNAME`. kubectl prints a warning for each name that it changes.
-
-The command changes the Pod template of the Deployment, so it starts a rollout (see [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets)). The environment of a Pod that already exists cannot be changed. For a Pod without a controller, change the manifest and recreate the Pod with `kubectl replace --force -f pod.yaml`.
-
-<Callout type="exam">
-Generate the Pod with `kubectl run NAME --image=IMAGE --dry-run=client -o yaml --command -- sh -c "..."` and add `--env=KEY=value` for literal variables. Then add the `valueFrom` parts in the file. If you forget a field name, `kubectl explain pod.spec.containers.env.valueFrom --recursive` prints all of them. Check the result with `kubectl exec POD -- printenv` or `kubectl logs POD`.
-</Callout>
+| `fieldPath` | Variable | File |
+| --- | --- | --- |
+| `metadata.name`, `metadata.namespace`, `metadata.uid` | yes | yes |
+| `metadata.labels['KEY']`, `metadata.annotations['KEY']` | yes | yes |
+| `metadata.labels`, `metadata.annotations` (all of them) | no | yes |
+| `spec.nodeName`, `spec.serviceAccountName`, `status.podIP`, `status.hostIP` | yes | no |
 
 ## Practice
 
 <Lab title="Repair the command of an existing Deployment">
 
-Create the start state:
+Create the starting state:
 
 ```yaml title="worker.yaml"
 apiVersion: apps/v1
@@ -310,7 +319,7 @@ kubectl apply -f worker.yaml
 The Pod of the Deployment `worker` does not run.
 
 1. Find the reason.
-2. Repair the Deployment, so that the container runs the loop.
+2. Change the Deployment so that the container runs the loop.
 3. The container must print `hello` every 5 seconds. Set the variable for this without an editor.
 
 <Solution>
@@ -324,12 +333,12 @@ kubectl describe pod -l app=worker
 
 ```text
 NAME                      READY   STATUS              RESTARTS     AGE
-worker-66f7679668-tjqcw   0/1     RunContainerError   2 (3s ago)   15s
+worker-66f7679668-xf2vb   0/1     RunContainerError   2 (3s ago)   15s
 ...
 exec: "while true; do echo $GREETING; sleep 5; done": executable file not found in $PATH
 ```
 
-The whole script is one item of `command`, so the runtime looks for a program with this name. The script also needs a shell for `while` and `$GREETING`. Set the variable, then open the Deployment:
+The full script is one item of `command`, so the container looks for a program with this name. The script also needs a shell for `while` and `$GREETING`. Set the variable, then open the Deployment:
 
 ```bash
 kubectl set env deployment/worker GREETING=hello
@@ -339,11 +348,13 @@ kubectl set env deployment/worker GREETING=hello
 kubectl edit deployment worker
 ```
 
+Replace the list under `command` with this line:
+
 ```yaml
 command: ["sh", "-c", "while true; do echo $GREETING; sleep 5; done"]
 ```
 
-In the editor, the list is in block style, one `- item` on each line. Replace the whole list with the line above, or write the three items in block style. Then check the result:
+The editor shows the old list with one `- item` on each line. Both ways to write a list are correct. Check the result:
 
 ```bash
 kubectl rollout status deployment/worker
@@ -354,14 +365,10 @@ kubectl logs deployment/worker
 hello
 ```
 
-Clean up. The commands from the second one on delete the examples of this lesson:
+As long as the old Pod is there, `kubectl logs` also prints which Pod it reads. Clean up:
 
 ```bash
 kubectl delete deployment worker
-kubectl delete pod cmd-demo env-demo args-demo command-demo shell-demo downward-demo --ignore-not-found
-kubectl delete deployment web --ignore-not-found
-kubectl delete configmap web-config --ignore-not-found
-kubectl delete secret db-cred --ignore-not-found
 ```
 
 </Solution>
@@ -370,14 +377,14 @@ kubectl delete secret db-cred --ignore-not-found
 
 <Lab title="A Pod that prints its own name, node, and limits">
 
-This lab uses the Downward API. If you prepare only for the CKA and did not read that section yet, you can do this lab later.
+This lab uses the Downward API, which the CKA curriculum does not name.
 
-Create a Pod `whoami` in the `default` namespace:
+Create a Pod `whoami` in the namespace `default`:
 
 1. The image is `busybox:1.36`. The container has a CPU limit of `250m` and a memory limit of `64Mi`.
 2. The Pod has the labels `app=whoami` and `tier=demo`.
 3. The container has four environment variables: `POD_NAME`, `NODE_NAME`, `CPU_LIMIT_M` (the CPU limit in millicores), and `MEM_LIMIT_MI` (the memory limit in mebibytes).
-4. At the start, the container prints one line in the form `pod=NAME node=NODE cpu=250m mem=64Mi` and then sleeps for one hour.
+4. At the start, the container prints one line like `pod=NAME node=NODE cpu=250m mem=64Mi`, and then sleeps for one hour.
 5. All labels of the Pod are in the file `/etc/podinfo/labels` inside the container.
 
 <Solution>
@@ -400,9 +407,6 @@ spec:
       echo "pod=$(POD_NAME) node=$(NODE_NAME) cpu=$(CPU_LIMIT_M)m mem=$(MEM_LIMIT_MI)Mi"
       sleep 3600
     resources:
-      requests:
-        cpu: 100m
-        memory: 32Mi
       limits:
         cpu: 250m
         memory: 64Mi
@@ -437,47 +441,30 @@ spec:
           fieldPath: metadata.labels
 ```
 
-Kubernetes replaces the four `$(...)` references in `args` before the shell starts, because all four names are in the `env` list of the container.
-
-Create the Pod and read the output:
+Kubernetes replaces the four `$(...)` references before the shell starts, because all four names are in the `env` list. Create the Pod and read the output:
 
 ```bash
 kubectl apply -f whoami.yaml
 kubectl wait --for=condition=Ready pod/whoami --timeout=120s
 kubectl logs whoami
-```
-
-```text
-pod=whoami node=kind-worker cpu=250m mem=64Mi
-```
-
-The node name can be different on your cluster. Check the labels file:
-
-```bash
 kubectl exec whoami -- cat /etc/podinfo/labels
 ```
 
 ```text
+pod=whoami node=kind-worker2 cpu=250m mem=64Mi
 app="whoami"
 tier="demo"
 ```
 
-Add a label:
+Add a label, wait about a minute, and read the file again. It has the new label:
 
 ```bash
 kubectl label pod whoami version=v1
 ```
 
-Wait about a minute and read the file again. The file has the new label, but a variable from `fieldRef` would still have its old value:
-
 ```bash
 kubectl exec whoami -- cat /etc/podinfo/labels
-```
-
-Clean up:
-
-```bash
-kubectl delete pod whoami
+kubectl delete pod whoami --now
 ```
 
 </Solution>
@@ -486,8 +473,9 @@ kubectl delete pod whoami
 
 ## Summary
 
-- `command` replaces the image `ENTRYPOINT`, and `args` replaces the image `CMD`. If you set only `command`, the image `CMD` is ignored.
-- The command does not run in a shell. Use `command: ["sh", "-c"]` for pipes, loops, and `$VAR`.
-- `kubectl run ... -- ARGS` sets `args`. `kubectl run ... --command -- CMD ARGS` sets `command`.
-- A variable gets its value from a literal, a ConfigMap, a Secret, or the Downward API (`fieldRef`, `resourceFieldRef`). `$(VAR)` uses a variable that is defined above it.
-- `kubectl set env` changes variables of a workload and starts a rollout. The environment of a running Pod cannot be changed.
+- `command` replaces the `ENTRYPOINT` of the image, and `args` replaces its `CMD`. When you set `command`, the `CMD` of the image is not used.
+- Each word is one item of the list. For pipes, loops, and `$NAME`, start a shell with `sh -c`.
+- With `kubectl run`, the text after `--` becomes `args`, or `command` with the flag `--command`.
+- Kubernetes replaces `$(NAME)`, when the variable is defined above. The shell in the container replaces `$NAME`.
+- `kubectl set env` adds, lists, and removes variables of a Deployment. This starts a rollout.
+- `fieldRef` and `resourceFieldRef` give a container values about its own Pod.
