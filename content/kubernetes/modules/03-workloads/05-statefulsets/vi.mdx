@@ -1,56 +1,47 @@
 ---
 title: StatefulSet
-description: Chạy các Pod cần tên cố định, storage riêng và thao tác theo thứ tự, dùng headless Service cùng volumeClaimTemplates.
+description: Chạy các Pod giữ nguyên tên, DNS name và storage riêng bằng StatefulSet, headless Service và volumeClaimTemplates.
 ---
 
-Deployment coi các Pod của nó là như nhau và thay thế được cho nhau. Pod thay thế nhận tên mới, IP address mới và một ổ đĩa trống. Database hay message queue không chạy được theo cách đó. **StatefulSet** cấp cho mỗi Pod một danh tính cố định: tên, DNS name và storage riêng. Danh tính này giữ nguyên khi Pod được schedule lại sang node khác.
+Các Pod của Deployment đều như nhau. Pod thay thế nhận tên mới, IP address mới và một ổ đĩa trống. Với database thì cách này không dùng được: mỗi replica có dữ liệu riêng, và các replica khác phải tìm được nó theo một tên cố định. **StatefulSet** cho mỗi Pod một cái tên và storage không đổi khi Pod bị thay.
 
-## Khi nào dùng StatefulSet
+Trong bài này, bạn chạy một StatefulSet có ba Pod, xóa một Pod rồi thấy lại dữ liệu của nó.
 
-Hãy dùng StatefulSet khi ứng dụng cần ít nhất một trong các điều sau:
+## Ứng dụng nào cần StatefulSet
 
-- **Network identity ổn định**: các Pod khác phải gọi được đúng một replica cụ thể theo tên, ví dụ primary của một database.
-- **Storage ổn định**: mỗi replica giữ dữ liệu riêng và nhận lại đúng dữ liệu đó sau khi restart.
-- **Thao tác theo thứ tự**: các replica phải start, dừng và cập nhật lần lượt theo một thứ tự biết trước.
-
-Workload điển hình là database (PostgreSQL, MySQL), etcd, Kafka và ZooKeeper. Nếu ứng dụng không cần điều nào ở trên, hãy dùng [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets). Deployment đơn giản hơn và rollout nhanh hơn.
+Hãy dùng StatefulSet cho ứng dụng giữ dữ liệu trên nhiều replica, như PostgreSQL, MySQL, etcd hay Kafka. Với những ứng dụng khác, [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets) đơn giản và nhanh hơn.
 
 | | Deployment | StatefulSet |
 | --- | --- | --- |
-| Tên Pod | Hậu tố ngẫu nhiên, ví dụ `web-7d4b9c-x2k8p` | Số thứ tự (ordinal): `web-0`, `web-1`, `web-2` |
-| Storage | Mọi Pod dùng chung các volume khai báo trong template | Mỗi Pod có một PersistentVolumeClaim riêng |
-| DNS name cho từng Pod | Không | Có, thông qua headless Service |
-| Tạo và scale | Mọi Pod cùng lúc | Từng Pod một, theo thứ tự |
+| Tên Pod | ngẫu nhiên, ví dụ `web-c5748c689-2b4p6` | đánh số: `web-0`, `web-1`, `web-2` |
+| Storage | không có ổ đĩa riêng cho từng Pod: hoặc mất cùng Pod, hoặc mọi Pod dùng chung | mỗi Pod một ổ đĩa riêng, còn lại khi Pod bị thay |
+| Start | mọi Pod cùng lúc | lần lượt từng Pod |
+| DNS name cho từng Pod | không | có |
 
-Ba từ về storage xuất hiện nhiều lần trong bài này:
+## Ba từ về storage
 
-- **PersistentVolume** (PV) là một phần storage nằm ngoài Pod, nên dữ liệu còn lại khi Pod bị xóa.
-- **PersistentVolumeClaim** (PVC) là yêu cầu xin một PV: cần bao nhiêu dung lượng và mount theo cách nào. Pod mount PVC như mount một volume. Access mode `ReadWriteOnce` nghĩa là mỗi lúc chỉ một node mount được volume.
-- **StorageClass** cho cluster biết cách tạo PV cho một PVC mới. Việc tự tạo PV này gọi là dynamic provisioning. `kubectl get storageclass` cho thấy class nào là mặc định.
+File trong container mất đi khi Pod mất. Dữ liệu cần giữ lại phải nằm ở storage ngoài Pod. Kubernetes có ba object cho việc này:
 
-Module Storage giải thích kỹ các từ này trong bài [PersistentVolume và PersistentVolumeClaim](/learn/kubernetes/storage/persistent-volumes-and-claims) và [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+- **PersistentVolumeClaim** (PVC) là tờ đơn đặt hàng: "Tôi cần một ổ đĩa 1 GiB." Pod mount PVC như mount một volume.
+- **PersistentVolume** (PV) là ổ đĩa mà Pod nhận được.
+- **StorageClass** là nhà cung cấp. Nó tạo một PV cho mỗi PVC mới.
 
-## Cách hoạt động
+Trong bài này, cluster của bạn cần có StorageClass mặc định. kind và minikube đều có sẵn:
 
-<Diagram name="stable-identity" />
+```bash
+kubectl get storageclass
+```
 
-Danh tính của một Pod thuộc StatefulSet gồm ba phần:
+```text
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  5m12s
+```
 
-- **Ordinal index**. Với N replica, các Pod được đánh số từ 0 đến N-1. Tên Pod có dạng `<tên statefulset>-<ordinal>`. Controller còn gắn thêm hai label `apps.kubernetes.io/pod-index` và `statefulset.kubernetes.io/pod-name` vào mỗi Pod.
-- **Network identity**. Hostname của Pod chính là tên Pod. Headless Service cấp cho mỗi Pod một DNS record riêng.
-- **Storage**. Với mỗi phần tử trong `volumeClaimTemplates`, controller tạo một PVC cho từng Pod. Tên PVC có dạng `<tên template>-<tên pod>`.
+Module Storage giải thích kỹ phần này. Lúc này, ba câu trên là đủ.
 
-Khi `web-1` bị xóa, controller tạo một Pod mới vẫn mang tên `web-1`. Pod mới mount lại đúng PVC `www-web-1` nên thấy lại dữ liệu cũ.
+## Tạo StatefulSet
 
-Khi node hỏng thì khác. Pod trên node đó nằm ở `Terminating`, và controller không tạo `web-1` mới, vì hai Pod có cùng danh tính có thể làm hỏng dữ liệu. Pod mới chỉ xuất hiện trong các trường hợp sau:
-
-- Node hoạt động trở lại.
-- Bạn xóa Node object.
-- Bạn xóa Pod với `--grace-period=0 --force`. Chỉ làm như vậy khi bạn chắc chắn node cũ đã tắt. Xem [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
-
-## Manifest
-
-StatefulSet cần một headless Service nhưng không tự tạo ra nó. Bạn tự tạo Service rồi ghi tên của nó vào `serviceName`.
+StatefulSet cần một Service để các Pod có DNS name. File sau có cả hai object:
 
 ```yaml title="web-statefulset.yaml" {8,20,40-47}
 apiVersion: v1
@@ -102,15 +93,15 @@ spec:
           storage: 1Gi
 ```
 
-Các field quan trọng:
+Có ba phần mới, còn lại giống Deployment:
 
-- `clusterIP: None` biến Service thành headless Service. Service này không có virtual IP. DNS trả về thẳng IP address của các Pod. Xem bài [Service](/learn/kubernetes/services-networking/services).
-- `serviceName` là tên của headless Service cấp DNS name cho các Pod.
-- `selector` phải khớp với các label trong `template.metadata.labels`, giống Deployment.
-- `volumeClaimTemplates` là danh sách các PVC template. `name` của template (`www`) chính là tên volume bạn dùng trong `volumeMounts`. Đừng khai báo thêm mục `volumes` cho nó.
-- Template không có `storageClassName` nên các PVC dùng StorageClass mặc định. Nếu cluster không có StorageClass mặc định, quản trị viên phải tạo sẵn các PersistentVolume phù hợp.
+- `clusterIP: None` biến Service này thành **headless Service**. Bạn sẽ thấy tác dụng của nó ở phần dưới.
+- `serviceName` là tên của Service đó. StatefulSet không tự tạo Service, nên bạn phải tạo.
+- `volumeClaimTemplates` là khuôn mẫu cho các PVC. Mỗi Pod nhận một PVC riêng 1 GiB.
 
-Tạo các object rồi theo dõi các Pod start:
+Tên `www` nối PVC với `volumeMounts`. `ReadWriteOnce` nghĩa là mỗi lúc chỉ một node dùng được ổ đĩa.
+
+Tạo hai object rồi theo dõi các Pod start:
 
 ```bash
 kubectl apply -f web-statefulset.yaml
@@ -120,100 +111,108 @@ kubectl get pods -l app=web -w   # dừng bằng Ctrl+C
 ```text
 NAME    READY   STATUS              RESTARTS   AGE
 web-0   0/1     Pending             0          0s
-web-0   0/1     ContainerCreating   0          2s
+web-0   0/1     ContainerCreating   0          4s
 web-0   1/1     Running             0          6s
 web-1   0/1     Pending             0          0s
-web-1   1/1     Running             0          5s
+web-1   0/1     ContainerCreating   0          4s
+web-1   1/1     Running             0          7s
 web-2   0/1     Pending             0          0s
-web-2   1/1     Running             0          5s
+web-2   0/1     ContainerCreating   0          4s
+web-2   1/1     Running             0          4s
 ```
 
-Liệt kê các claim mà controller đã tạo:
+Các Pod start lần lượt. `web-1` chỉ xuất hiện khi `web-0` đã ready. Bây giờ xem các PVC:
 
 ```bash
-kubectl get pvc -o name
+kubectl rollout status statefulset/web
+kubectl get pvc
 ```
 
 ```text
-persistentvolumeclaim/www-web-0
-persistentvolumeclaim/www-web-1
-persistentvolumeclaim/www-web-2
+partitioned roll out complete: 3 new pods have been updated...
+NAME        STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+www-web-0   Bound    pvc-5af6f800-2d3c-4088-bbe2-2a9da2505b17   1Gi        RWO            standard       <unset>                 45s
+www-web-1   Bound    pvc-78c8afab-9a2b-4efe-bb3a-c040875f963c   1Gi        RWO            standard       <unset>                 39s
+www-web-2   Bound    pvc-7669d55b-3ebe-45c9-a010-5c15ec46e454   1Gi        RWO            standard       <unset>                 32s
 ```
 
-<Callout type="exam">
-`kubectl create` không có generator cho StatefulSet. Hãy copy ví dụ ở trang StatefulSet trong tài liệu Kubernetes, hoặc sinh một Deployment bằng `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` rồi sửa lại: đổi thành `kind: StatefulSet`, thêm `serviceName`, bỏ `strategy`. Luôn kiểm tra headless Service đã tồn tại và tên của nó trùng với `serviceName`. Cách nhanh nhất để tạo nó là `kubectl create service clusterip web --clusterip=None --tcp=80`. Service này có selector `app=web`.
-</Callout>
+Dòng đầu là của `kubectl rollout status`. Nó chỉ cho biết cả ba Pod đã ready.
 
-## DNS name ổn định
+`Bound` nghĩa là PVC đã có ổ đĩa. Tên PVC gồm tên của template cộng với tên Pod.
 
-Headless Service tạo một DNS record cho mỗi Pod:
+<Diagram name="stable-identity" />
+
+## Xóa một Pod rồi thấy lại dữ liệu
+
+Ghi một trang vào storage của `web-1`, rồi xóa Pod này:
+
+```bash
+kubectl exec web-1 -- sh -c 'echo "data of web-1" > /usr/share/nginx/html/index.html'
+kubectl delete pod web-1
+kubectl rollout status statefulset/web
+kubectl exec web-1 -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+data of web-1
+```
+
+Đây là một Pod mới, nhưng tên vẫn như cũ. Nó cũng nhận lại đúng PVC `www-web-1`, nên file vẫn còn.
+
+## DNS name cho từng Pod
+
+Service thông thường có một địa chỉ chung cho mọi Pod, và bạn không biết Pod nào sẽ trả lời. Headless Service không có địa chỉ riêng. Thay vào đó, mỗi Pod có một DNS name:
 
 ```text
 <pod name>.<service name>.<namespace>.svc.cluster.local
 ```
 
-Với ví dụ trên trong namespace `default`, các tên là `web-0.web.default.svc.cluster.local`, `web-1.web.default.svc.cluster.local` và `web-2.web.default.svc.cluster.local`. Trong cùng namespace, bạn chỉ cần tên ngắn `web-0.web`.
-
-Thử phân giải một tên từ một Pod tạm:
+Gọi `web-1` theo tên từ một Pod tạm:
 
 ```bash
-kubectl run dns-test --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-0.web.default.svc.cluster.local
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-1.web.default.svc.cluster.local
 ```
 
-Khi tra tên của Service là `web.default.svc.cluster.local`, DNS trả về IP address của mọi Pod đang Ready. IP address của Pod thay đổi mỗi lần Pod được tạo lại, còn DNS name thì không. Vì vậy client phải dùng tên chứ không dùng IP address. Bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) giải thích kỹ các record này.
-
-## Thao tác theo thứ tự
-
-Với cấu hình mặc định, controller xử lý từng Pod một:
-
-- **Tạo và scale up**: các Pod được tạo theo thứ tự 0, 1, 2. Controller chỉ tạo Pod tiếp theo khi mọi Pod đứng trước đã Running và Ready.
-- **Scale down**: các Pod bị xóa theo thứ tự ngược lại, ordinal lớn nhất trước. Controller chờ một Pod dừng hẳn rồi mới xóa Pod kế tiếp.
-- **Xóa StatefulSet**: không có bảo đảm nào về thứ tự. Nếu các Pod phải dừng theo thứ tự, hãy scale về 0 trước.
-
-```bash
-kubectl scale statefulset web --replicas=5
-kubectl scale statefulset web --replicas=3
+```text
+data of web-1
 ```
 
-Một Pod chưa Ready sẽ chặn các Pod còn lại. Nếu `web-0` không qua được readiness probe, controller không tạo `web-1`. Khi một StatefulSet dừng lại ở số replica thấp, hãy kiểm tra Pod bằng `kubectl describe pod web-0`.
+Trong cùng namespace, tên ngắn `web-1.web` là đủ. IP address thay đổi theo mỗi Pod mới, còn tên thì không. Vì vậy client phải dùng tên. Bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) giải thích các record này.
 
-### Pod management policy
+## Lần lượt từng Pod
 
-Field `spec.podManagementPolicy` điều khiển thứ tự này:
+Số ở cuối tên Pod gọi là **ordinal**. Controller làm theo thứ tự của số này:
 
-- `OrderedReady` (mặc định): hành vi vừa mô tả ở trên.
-- `Parallel`: controller tạo hoặc xóa mọi Pod cùng lúc và không chờ Pod nào Ready. Dùng giá trị này khi các replica không phụ thuộc vào thứ tự start.
+- **Tạo và scale up**: 0, 1, 2. Pod tiếp theo chỉ start khi mọi Pod đứng trước đã ready.
+- **Scale down**: từ số lớn nhất, mỗi lần một Pod.
 
-Với cả hai giá trị, các Pod vẫn giữ tên và storage của mình. Bạn không đổi được field này sau khi đã tạo StatefulSet.
+Một Pod không bao giờ ready sẽ chặn các Pod còn lại. Vì vậy, khi StatefulSet dừng ở một số Pod thấp, hãy xem Pod cuối cùng bằng `kubectl describe pod`.
 
-## Update strategy
+Field `podManagementPolicy` điều khiển thứ tự này, với giá trị mặc định là `OrderedReady`. Nếu ứng dụng không cần thứ tự, hãy đặt nó thành `Parallel` lúc tạo StatefulSet. Khi đó mọi Pod start và dừng cùng lúc. Chúng vẫn giữ tên và storage của mình.
 
-Thay đổi trong `spec.template` sẽ khởi động một rollout, giống Deployment. Field `spec.updateStrategy.type` quyết định cách thay Pod:
+## Cập nhật image
 
-| Type | Hành vi |
-| --- | --- |
-| `RollingUpdate` (mặc định) | Controller xóa và tạo lại từng Pod một, từ ordinal lớn nhất đến nhỏ nhất. Nó chờ Pod mới Running và Ready rồi mới cập nhật Pod kế tiếp. |
-| `OnDelete` | Controller không thay Pod. Pod chỉ nhận template mới khi bạn tự xóa nó. |
-| `Recreate` | Controller xóa mọi Pod rồi mới tạo Pod mới. Type này đang ở mức beta và bật mặc định trong v1.38. Ở v1.37 nó là alpha và tắt mặc định. |
-
-Các lệnh rollout giống hệt như với Deployment:
+Khi cập nhật, controller đi từ số lớn nhất tới số nhỏ nhất. Pod mới phải ready thì Pod kế tiếp mới bị thay. Các lệnh giống hệt như với Deployment:
 
 ```bash
 kubectl set image statefulset/web nginx=nginx:1.31
 kubectl rollout status statefulset/web
-kubectl rollout history statefulset/web
 kubectl rollout undo statefulset/web
 kubectl rollout status statefulset/web
 ```
 
-`undo` in ra một cảnh báo ở đây, vì StatefulSet được tạo bằng `kubectl apply`. Bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets) giải thích cảnh báo này.
+`undo` in ra một cảnh báo, vì bạn tạo StatefulSet bằng `kubectl apply`. Bài [Deployment và ReplicaSet](/learn/kubernetes/workloads/deployments-and-replicasets) giải thích cảnh báo này.
 
-### Rolling update theo partition
+<Callout type="warning" title="Cập nhật bị hỏng thì chỉ undo là chưa đủ">
+Với image sai, quá trình cập nhật dừng ngay ở Pod có số lớn nhất, vì Pod này được thay trước tiên và không bao giờ ready. `kubectl rollout undo` sửa lại template, nhưng controller vẫn chờ Pod hỏng. Hãy xóa cả Pod đó. Controller sẽ tạo lại nó từ template đã sửa.
+</Callout>
 
-Khi đặt `rollingUpdate.partition`, chỉ những Pod có ordinal **lớn hơn hoặc bằng** partition mới nhận template mới. Pod có ordinal nhỏ hơn giữ phiên bản cũ, kể cả khi bị xóa và được tạo lại. Hãy dùng cách này để thử phiên bản mới trên một replica trước.
+### Thử phiên bản mới trên một Pod trước
+
+Field `partition` giới hạn lần cập nhật ở các số lớn. Với `partition: 2`, chỉ những Pod có số từ 2 trở lên nhận phiên bản mới:
 
 ```bash
-kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":2}}}}'
 kubectl set image statefulset/web nginx=nginx:1.31
 kubectl rollout status statefulset/web
 kubectl get pods -l app=web -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[0].image'
@@ -226,55 +225,76 @@ web-1   nginx:1.30
 web-2   nginx:1.31
 ```
 
-Đặt partition về 0 để cập nhật các Pod còn lại.
+Khi `web-2` chạy tốt, đặt `partition` về 0, và các Pod còn lại sẽ được cập nhật theo.
 
-<Callout type="warning" title="Rollout hỏng không tự phục hồi">
-Với `OrderedReady`, rolling update dừng lại khi một Pod đã cập nhật không bao giờ Ready, ví dụ vì sai tag image. Chỉ rollback template thì chưa đủ, vì controller vẫn chờ Pod hỏng đó. Hãy chạy `kubectl rollout undo statefulset/web` rồi xóa Pod hỏng. Controller sẽ tạo lại Pod từ template đúng.
-</Callout>
+<More title="Các thiết lập cập nhật khác">
 
-Field `rollingUpdate.maxUnavailable` cho phép controller cập nhật nhiều Pod cùng lúc. Field này đang ở mức beta trong v1.38 và có giá trị mặc định là 1.
+Các field này nằm dưới `spec.updateStrategy`:
 
-## Các PVC sẽ ra sao
+| Field | Ý nghĩa |
+| --- | --- |
+| `type: RollingUpdate` | Giá trị mặc định, như ở trên. |
+| `type: OnDelete` | Pod chỉ nhận phiên bản mới sau khi bạn tự xóa nó. |
+| `type: Recreate` | Mọi Pod bị xóa trước, sau đó các Pod mới start. Beta và bật mặc định trong v1.38, alpha và tắt trong v1.37. |
+| `rollingUpdate.maxUnavailable` | Mỗi lần cập nhật bao nhiêu Pod, mặc định là 1. Beta trong v1.38. |
 
-Mặc định, controller không bao giờ xóa các PVC mà nó đã tạo:
+</More>
 
-- Khi bạn scale down từ 3 xuống 2, Pod `web-2` bị xóa nhưng `www-web-2` vẫn còn. Khi bạn scale up trở lại, `web-2` mới nhận lại dữ liệu cũ.
-- Khi bạn xóa StatefulSet, mọi PVC vẫn còn. Bạn phải tự xóa chúng để giải phóng storage.
+## Storage vẫn còn lại
 
-Field `spec.persistentVolumeClaimRetentionPolicy` thay đổi hành vi này. Field này đã stable từ v1.32:
+StatefulSet không xóa PVC, để bạn không mất dữ liệu vì nhầm lẫn:
 
-| Field | Áp dụng khi | Giá trị |
-| --- | --- | --- |
-| `whenDeleted` | StatefulSet bị xóa | `Retain` (mặc định) hoặc `Delete` |
-| `whenScaled` | Số replica giảm | `Retain` (mặc định) hoặc `Delete` |
+- Sau `kubectl scale statefulset web --replicas=2`, Pod `web-2` mất nhưng `www-web-2` vẫn còn. Khi bạn scale up trở lại, Pod `web-2` được tạo lại và nhận dữ liệu cũ.
+- Sau khi bạn xóa StatefulSet, mọi PVC vẫn còn. Bạn phải tự xóa chúng.
 
-Policy này không áp dụng khi một Pod được thay thế sau sự cố. Pod mới luôn nhận lại PVC đang có.
+Muốn PVC tự động bị xóa, hãy đặt `whenDeleted: Delete` hoặc `whenScaled: Delete` trong field `persistentVolumeClaimRetentionPolicy`.
 
-Bạn không sửa được `volumeClaimTemplates` sau khi StatefulSet đã tồn tại. `selector` và `serviceName` cũng vậy. Muốn đổi các field này, bạn phải xóa StatefulSet rồi tạo lại. Các PVC vẫn còn nếu retention policy là `Retain`.
+Bạn không đổi được `volumeClaimTemplates`, `serviceName` và `selector` của một StatefulSet đang có. Hãy xóa StatefulSet rồi tạo lại. Các PVC và dữ liệu trong đó vẫn còn.
+
+Xóa ví dụ, kể cả các PVC. StatefulSet đã gắn cho chúng label `app=web`, lấy từ `selector` của nó:
+
+```bash
+kubectl delete -f web-statefulset.yaml
+kubectl delete pvc -l app=web
+```
+
+<More title="Khi node của một Pod bị hỏng">
+
+Khi một node dừng, Pod trên đó nằm ở `Terminating`. Controller không tạo `web-1` thứ hai, vì hai Pod dùng cùng dữ liệu có thể làm hỏng dữ liệu đó. Pod mới chỉ xuất hiện trong các trường hợp sau:
+
+- Node hoạt động trở lại.
+- Bạn xóa Node object.
+- Bạn xóa Pod với `--grace-period=0 --force`. Chỉ làm như vậy khi bạn chắc chắn node cũ đã tắt. Xem [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
+
+</More>
 
 ## Những việc StatefulSet không làm
 
-StatefulSet cung cấp tên, storage và thứ tự ổn định. Nó không biết gì về ứng dụng chạy bên trong Pod:
+StatefulSet không biết gì về ứng dụng chạy trong Pod:
 
-- Nó không cấu hình replication giữa các replica, không chọn primary và không thêm member mới vào database cluster. Ứng dụng, một init container hoặc một [Operator](/learn/kubernetes/extending-kubernetes/operators) phải làm việc đó.
-- Nó không backup dữ liệu và không copy dữ liệu giữa các replica. Mỗi Pod có một volume tách biệt.
-- Nó không tạo headless Service và cũng không tạo storage. Bạn phải cung cấp cả hai.
+- Nó không copy dữ liệu từ replica này sang replica khác. Ba Pod của một database là ba database tách biệt, cho tới khi chính ứng dụng thiết lập replication. [Operator](/learn/kubernetes/extending-kubernetes/operators) thường làm giúp phần này.
+- Nó không backup.
+- Nó không tạo headless Service.
+
+<Callout type="exam">
+`kubectl create` không sinh được StatefulSet. Hãy copy ví dụ trong trang StatefulSets của tài liệu. Hoặc sinh một Deployment, đổi `kind`, thêm `serviceName` và xóa `strategy`. Với Service, `kubectl create service clusterip web --clusterip=None --tcp=80` tạo một headless Service có selector `app=web`.
+</Callout>
 
 ## Thực hành
 
-<Lab title="Chạy StatefulSet 3 replica và kiểm tra dữ liệu còn nguyên">
+<Lab title="Chạy StatefulSet và chứng minh mỗi Pod giữ được dữ liệu">
 
-Cluster cần có StorageClass mặc định. Kiểm tra bằng `kubectl get storageclass`. kind và minikube đều có sẵn. Hãy làm việc trong namespace `demo`.
+Làm việc trong namespace `demo`.
 
-1. Tạo headless Service `web` và StatefulSet `web` gồm 3 replica chạy `nginx:1.30`. Mỗi Pod có một volume 1Gi riêng, mount tại `/usr/share/nginx/html`.
+1. Tạo headless Service `web` và StatefulSet `web` với 3 replica của `nginx:1.30`. Mỗi Pod có một volume 1Gi riêng, mount tại `/usr/share/nginx/html`.
 2. Trong từng Pod, ghi hostname của Pod vào `/usr/share/nginx/html/index.html`.
-3. Từ một Pod tạm, phân giải DNS name của `web-1` rồi gọi trang của nó.
-4. Xóa Pod `web-1`. Chứng minh `web-1` mới vẫn trả về đúng trang cũ.
-5. Scale StatefulSet xuống 2 replica. Lúc này còn những PVC nào?
+3. Từ một Pod tạm, gọi trang của `web-2` bằng DNS name của nó.
+4. Scale StatefulSet xuống 2 replica. Lúc này còn những PVC nào?
+5. Scale trở lại 3. Chứng minh `web-2` mới vẫn có trang của nó.
 
 <Solution>
 
-Tạo namespace rồi apply manifest của bài này (`web-statefulset.yaml`) vào đó:
+Tạo namespace rồi apply manifest của bài này (`web-statefulset.yaml`):
 
 ```bash
 kubectl create namespace demo
@@ -282,49 +302,42 @@ kubectl apply -n demo -f web-statefulset.yaml
 kubectl rollout status statefulset/web -n demo
 ```
 
-Ghi vào mỗi Pod một trang khác nhau:
+Ghi vào mỗi Pod một trang khác nhau, rồi gọi `web-2`:
 
 ```bash
 for i in 0 1 2; do
   kubectl exec -n demo web-$i -- sh -c 'echo $HOSTNAME > /usr/share/nginx/html/index.html'
 done
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-2.web.demo.svc.cluster.local
 ```
 
-Phân giải tên của `web-1` rồi gọi trang của nó:
-
-```bash
-kubectl run dns-test -n demo --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-1.web.demo.svc.cluster.local
-kubectl run http-test -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-1.web.demo.svc.cluster.local
+```text
+web-2
 ```
 
-Lệnh thứ hai in ra `web-1`.
-
-Xóa Pod rồi chờ Pod mới:
-
-```bash
-kubectl delete pod web-1 -n demo
-kubectl rollout status statefulset/web -n demo
-kubectl get pods -n demo -l app=web -o wide
-kubectl exec -n demo web-1 -- cat /usr/share/nginx/html/index.html
-```
-
-Pod mới có cùng tên và thường có IP address mới. File vẫn chứa `web-1`, vì Pod mới đã mount lại PVC `www-web-1`.
-
-Scale down rồi liệt kê các claim:
+Scale down, rồi liệt kê Pod và PVC:
 
 ```bash
 kubectl scale statefulset web -n demo --replicas=2
 kubectl get pods,pvc -n demo
 ```
 
-Pod `web-2` chuyển sang `Terminating` rồi biến mất. Cả ba PVC vẫn tồn tại, vì retention policy mặc định là `Retain`.
+Pod `web-2` đang `Terminating` hoặc đã biến mất. Cả ba PVC vẫn còn, kể cả `www-web-2`. Scale up trở lại rồi đọc trang:
 
-Dọn dẹp. Khi xóa namespace, các PVC trong đó cũng bị xóa. Hai lệnh cuối xóa các ví dụ của bài này trong namespace `default`:
+```bash
+kubectl scale statefulset web -n demo --replicas=3
+kubectl rollout status statefulset/web -n demo
+kubectl exec -n demo web-2 -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+web-2
+```
+
+Dọn dẹp. Các PVC bị xóa cùng namespace:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete -f web-statefulset.yaml --ignore-not-found
-kubectl delete pvc -l app=web --ignore-not-found
 ```
 
 </Solution>
@@ -333,8 +346,8 @@ kubectl delete pvc -l app=web --ignore-not-found
 
 ## Tóm tắt
 
-- StatefulSet cấp cho mỗi Pod một tên cố định (`web-0`), một DNS name thông qua headless Service và một PVC riêng tạo từ `volumeClaimTemplates`.
-- Các Pod được tạo theo thứ tự và bị xóa theo thứ tự ngược lại. `podManagementPolicy: Parallel` bỏ bước chờ này.
-- `RollingUpdate` thay Pod từ ordinal lớn nhất đến nhỏ nhất. `partition` giới hạn việc cập nhật ở các ordinal lớn nhất. `OnDelete` chờ bạn tự xóa Pod.
-- Các PVC vẫn còn sau khi scale down hoặc sau khi xóa StatefulSet, trừ khi `persistentVolumeClaimRetentionPolicy` đặt là `Delete`.
-- StatefulSet không thiết lập replication hay clustering cho ứng dụng.
+- StatefulSet cho mỗi Pod một tên cố định (`web-0`), một DNS name và một PVC riêng. Pod thay thế nhận lại cả ba.
+- Nó cần một headless Service (`clusterIP: None`) do bạn tạo. Tên của Service ghi vào `serviceName`.
+- Các Pod start theo thứ tự 0, 1, 2, còn khi dừng và cập nhật thì theo thứ tự ngược lại. Một Pod chưa ready sẽ chặn các Pod còn lại.
+- PVC vẫn còn khi bạn scale down hoặc xóa StatefulSet. Bạn phải tự xóa chúng.
+- StatefulSet không copy dữ liệu giữa các replica. Ứng dụng phải tự làm việc này.

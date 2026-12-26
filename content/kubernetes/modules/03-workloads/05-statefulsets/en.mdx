@@ -1,56 +1,47 @@
 ---
 title: StatefulSets
-description: Run Pods that need a fixed name, their own persistent storage, and ordered operations, with a headless Service and volumeClaimTemplates.
+description: Run Pods that keep their name, their DNS name, and their own storage with a StatefulSet, a headless Service, and volumeClaimTemplates.
 ---
 
-A Deployment treats its Pods as interchangeable. A replacement Pod gets a new name, a new IP address, and an empty disk. A database or a message queue cannot work like this. A **StatefulSet** gives each Pod a fixed identity: a name, a DNS name, and its own storage. The identity stays the same when the Pod is rescheduled to another node.
+The Pods of a Deployment are all the same. A replacement gets a new name, a new IP address, and an empty disk. For a database this does not work: each replica has its own data, and the others must find it under a fixed name. A **StatefulSet** gives each Pod a name and storage that stay the same when the Pod is replaced.
 
-## When to use a StatefulSet
+In this lesson you run one with three Pods, delete a Pod, and find its data again.
 
-Use a StatefulSet when the application needs one or more of these:
+## Which applications need it
 
-- **Stable network identity**: other Pods must reach one specific replica by name, for example the primary of a database.
-- **Stable storage**: each replica keeps its own data and gets the same data back after a restart.
-- **Ordered operations**: replicas must start, stop, and update one after the other in a known order.
-
-Typical workloads are databases (PostgreSQL, MySQL), etcd, Kafka, and ZooKeeper. If the application needs none of these, use a [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets). It is simpler and its rollouts are faster.
+Use a StatefulSet for applications that keep data in several replicas, such as PostgreSQL, MySQL, etcd, or Kafka. For everything else, a [Deployment](/learn/kubernetes/workloads/deployments-and-replicasets) is simpler and faster.
 
 | | Deployment | StatefulSet |
 | --- | --- | --- |
-| Pod names | Random suffix, for example `web-7d4b9c-x2k8p` | Ordinal index: `web-0`, `web-1`, `web-2` |
-| Storage | All Pods share the volumes of the template | One PersistentVolumeClaim for each Pod |
-| DNS name for one Pod | No | Yes, through a headless Service |
-| Create and scale | All Pods at the same time | One Pod at a time, in order |
+| Pod names | random, for example `web-c5748c689-2b4p6` | numbers: `web-0`, `web-1`, `web-2` |
+| Storage | no disk of its own for a Pod: it is lost with the Pod, or all Pods share it | one disk for each Pod, which stays when the Pod is replaced |
+| Start | all Pods together | one after the other |
+| DNS name for one Pod | no | yes |
 
-Three storage words appear many times in this lesson:
+## Three words about storage
 
-- A **PersistentVolume** (PV) is a piece of storage outside the Pod, so the data stays when the Pod is deleted.
-- A **PersistentVolumeClaim** (PVC) is a request for a PV: how much space, and how it is mounted. A Pod mounts a PVC like a volume. The access mode `ReadWriteOnce` means that only one node at a time can mount the volume.
-- A **StorageClass** tells the cluster how to create a PV for a new PVC. This is called dynamic provisioning. `kubectl get storageclass` shows which class is the default.
+The files in a container are gone when the Pod is gone. Data that must stay needs storage outside the Pod. Kubernetes has three objects for this:
 
-The module Storage explains them in [Persistent volumes and claims](/learn/kubernetes/storage/persistent-volumes-and-claims) and [Storage classes](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+- A **PersistentVolumeClaim** (PVC) is an order form: "I need a disk with 1 GiB." A Pod mounts the PVC like a volume.
+- A **PersistentVolume** (PV) is the disk that the Pod gets.
+- A **StorageClass** is the supplier. It creates a PV for each new PVC.
 
-## How it works
+Your cluster needs a default StorageClass for this lesson. kind and minikube have one:
 
-<Diagram name="stable-identity" />
+```bash
+kubectl get storageclass
+```
 
-The identity of a StatefulSet Pod has three parts:
+```text
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  5m12s
+```
 
-- **Ordinal index**. With N replicas, the Pods get the numbers 0 to N-1. The Pod name is `<statefulset name>-<ordinal>`. The controller also adds the labels `apps.kubernetes.io/pod-index` and `statefulset.kubernetes.io/pod-name` to each Pod.
-- **Network identity**. The hostname of the Pod is the Pod name. A headless Service gives each Pod its own DNS record.
-- **Storage**. For each entry in `volumeClaimTemplates`, the controller creates one PVC for each Pod. The PVC name is `<template name>-<pod name>`.
+The module Storage explains all of this in detail. For now, these three sentences are enough.
 
-When `web-1` is deleted, the controller creates a new Pod with the same name `web-1`. The new Pod mounts the same PVC `www-web-1`, so it sees the same data.
+## Create a StatefulSet
 
-A failed node is different. The Pod on it stays in `Terminating`, and the controller does not create a new `web-1`, because two Pods with the same identity could damage the data. The new Pod comes in one of these cases:
-
-- The node is back.
-- You delete the Node object.
-- You delete the Pod with `--grace-period=0 --force`. Do this only when you are sure that the old node is off. See [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
-
-## Manifest
-
-A StatefulSet needs a headless Service. The StatefulSet does not create it. You create the Service yourself and put its name in `serviceName`.
+A StatefulSet needs a Service for the DNS names of its Pods. This file has both objects:
 
 ```yaml title="web-statefulset.yaml" {8,20,40-47}
 apiVersion: v1
@@ -102,15 +93,15 @@ spec:
           storage: 1Gi
 ```
 
-The important fields:
+Three parts are new, the rest is as in a Deployment:
 
-- `clusterIP: None` makes the Service headless. It has no virtual IP. DNS returns the IP addresses of the Pods directly. See [Services](/learn/kubernetes/services-networking/services).
-- `serviceName` is the name of the headless Service that gives the Pods their DNS names.
-- `selector` must match the labels in `template.metadata.labels`, as in a Deployment.
-- `volumeClaimTemplates` is a list of PVC templates. The `name` of a template (`www`) is the volume name that you use in `volumeMounts`. Do not add a `volumes` entry for it.
-- The template has no `storageClassName`, so the PVCs use the default StorageClass. Without a default StorageClass, an administrator must create matching PersistentVolumes first.
+- `clusterIP: None` makes the Service a **headless Service**. You see below what this does.
+- `serviceName` is the name of this Service. The StatefulSet does not create the Service, so you must do it.
+- `volumeClaimTemplates` is the pattern for the PVCs. Each Pod gets its own PVC with 1 GiB.
 
-Create the objects and watch the Pods start:
+The name `www` connects the PVC with `volumeMounts`. `ReadWriteOnce` means that one node at a time can use the disk.
+
+Create both objects and watch the Pods start:
 
 ```bash
 kubectl apply -f web-statefulset.yaml
@@ -120,100 +111,108 @@ kubectl get pods -l app=web -w   # stop with Ctrl+C
 ```text
 NAME    READY   STATUS              RESTARTS   AGE
 web-0   0/1     Pending             0          0s
-web-0   0/1     ContainerCreating   0          2s
+web-0   0/1     ContainerCreating   0          4s
 web-0   1/1     Running             0          6s
 web-1   0/1     Pending             0          0s
-web-1   1/1     Running             0          5s
+web-1   0/1     ContainerCreating   0          4s
+web-1   1/1     Running             0          7s
 web-2   0/1     Pending             0          0s
-web-2   1/1     Running             0          5s
+web-2   0/1     ContainerCreating   0          4s
+web-2   1/1     Running             0          4s
 ```
 
-List the claims that the controller created:
+The Pods start one after the other. `web-1` comes only when `web-0` is ready. Now look at the PVCs:
 
 ```bash
-kubectl get pvc -o name
+kubectl rollout status statefulset/web
+kubectl get pvc
 ```
 
 ```text
-persistentvolumeclaim/www-web-0
-persistentvolumeclaim/www-web-1
-persistentvolumeclaim/www-web-2
+partitioned roll out complete: 3 new pods have been updated...
+NAME        STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+www-web-0   Bound    pvc-5af6f800-2d3c-4088-bbe2-2a9da2505b17   1Gi        RWO            standard       <unset>                 45s
+www-web-1   Bound    pvc-78c8afab-9a2b-4efe-bb3a-c040875f963c   1Gi        RWO            standard       <unset>                 39s
+www-web-2   Bound    pvc-7669d55b-3ebe-45c9-a010-5c15ec46e454   1Gi        RWO            standard       <unset>                 32s
 ```
 
-<Callout type="exam">
-`kubectl create` has no generator for a StatefulSet. Copy the example from the StatefulSet page of the Kubernetes documentation, or generate a Deployment with `kubectl create deployment web --image=nginx:1.30 --dry-run=client -o yaml` and change it: set `kind: StatefulSet`, add `serviceName`, remove `strategy`. Always check that the headless Service exists and that its name is the same as `serviceName`. The fastest way to create it is `kubectl create service clusterip web --clusterip=None --tcp=80`. This Service has the selector `app=web`.
-</Callout>
+The first line comes from `kubectl rollout status`. It only says that all three Pods are ready.
 
-## Stable DNS names
+`Bound` means that the PVC has its disk. The name is the name of the template plus the name of the Pod.
 
-The headless Service creates one DNS record for each Pod:
+<Diagram name="stable-identity" />
+
+## Delete a Pod and find its data again
+
+Write a page into the storage of `web-1`, and delete the Pod:
+
+```bash
+kubectl exec web-1 -- sh -c 'echo "data of web-1" > /usr/share/nginx/html/index.html'
+kubectl delete pod web-1
+kubectl rollout status statefulset/web
+kubectl exec web-1 -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+data of web-1
+```
+
+This is a new Pod, but it has the same name. It also got the same PVC `www-web-1`, so the file is still there.
+
+## A DNS name for each Pod
+
+A normal Service has one address for all Pods, and you never know which Pod answers. A headless Service has no address of its own. Instead, each Pod gets a DNS name:
 
 ```text
 <pod name>.<service name>.<namespace>.svc.cluster.local
 ```
 
-For the example in the `default` namespace, the names are `web-0.web.default.svc.cluster.local`, `web-1.web.default.svc.cluster.local`, and `web-2.web.default.svc.cluster.local`. Inside the same namespace, the short name `web-0.web` is enough.
-
-Test a name from a temporary Pod:
+Call `web-1` by its name from a temporary Pod:
 
 ```bash
-kubectl run dns-test --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-0.web.default.svc.cluster.local
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-1.web.default.svc.cluster.local
 ```
 
-A lookup of the Service name `web.default.svc.cluster.local` returns the IP addresses of all ready Pods. The IP address of a Pod changes when the Pod is created again, but its DNS name does not. Clients must use the names, not the IP addresses. The lesson [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) explains these records.
-
-## Ordered operations
-
-With the default settings, the controller works on one Pod at a time:
-
-- **Create and scale up**: Pods are created in the order 0, 1, 2. The controller creates the next Pod only when all Pods before it are Running and Ready.
-- **Scale down**: Pods are deleted in reverse order, the highest ordinal first. The controller waits until a Pod is fully stopped before it deletes the next one.
-- **Delete the StatefulSet**: there is no guarantee about the order. Scale to 0 first if the Pods must stop in order.
-
-```bash
-kubectl scale statefulset web --replicas=5
-kubectl scale statefulset web --replicas=3
+```text
+data of web-1
 ```
 
-One Pod that is not Ready blocks the others. If `web-0` fails its readiness probe, the controller does not create `web-1`. Check the Pod with `kubectl describe pod web-0` when a StatefulSet stops at a low number of replicas.
+Inside the same namespace, the short name `web-1.web` is enough. The IP address changes with every new Pod, but the name does not. So clients must use the name. [DNS and CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns) explains these records.
 
-### Pod management policy
+## One Pod after the other
 
-The field `spec.podManagementPolicy` controls this order:
+The number at the end of the Pod name is called the **ordinal**. The controller works in the order of this number:
 
-- `OrderedReady` (default): the behavior described above.
-- `Parallel`: the controller creates or deletes all Pods at the same time and does not wait for a Pod to be Ready. Use it when the replicas do not depend on the start order.
+- **Create and scale up**: 0, 1, 2. The next Pod starts only when all Pods before it are ready.
+- **Scale down**: from the highest number, one at a time.
 
-The Pods keep their names and their storage with both values. You cannot change this field after you create the StatefulSet.
+One Pod that never gets ready blocks all others. So when a StatefulSet stops at a low number of Pods, look at the last one with `kubectl describe pod`.
 
-## Update strategies
+The field `podManagementPolicy` controls this, with the default `OrderedReady`. If your application does not need the order, set it to `Parallel` when you create the StatefulSet. Then all Pods start and stop together. They keep their names and their storage.
 
-A change in `spec.template` starts a rollout, as in a Deployment. The field `spec.updateStrategy.type` selects how the Pods are replaced:
+## Update the image
 
-| Type | Behavior |
-| --- | --- |
-| `RollingUpdate` (default) | The controller deletes and creates the Pods one at a time, from the highest ordinal to the lowest. It waits until the new Pod is Running and Ready before it updates the next one. |
-| `OnDelete` | The controller does not replace Pods. A Pod gets the new template only when you delete it yourself. |
-| `Recreate` | The controller deletes all Pods, then creates new ones. This type is beta and enabled by default in v1.38. In v1.37 it is alpha and off by default. |
-
-The rollout commands are the same as for a Deployment:
+An update goes from the highest number to the lowest. Each new Pod must be ready before the next one is replaced. The commands are the same as for a Deployment:
 
 ```bash
 kubectl set image statefulset/web nginx=nginx:1.31
 kubectl rollout status statefulset/web
-kubectl rollout history statefulset/web
 kubectl rollout undo statefulset/web
 kubectl rollout status statefulset/web
 ```
 
-`undo` prints a warning here, because the StatefulSet was created with `kubectl apply`. [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets) explains it.
+`undo` prints a warning, because you created the StatefulSet with `kubectl apply`. [Deployments and ReplicaSets](/learn/kubernetes/workloads/deployments-and-replicasets) explains it.
 
-### Partitioned rolling update
+<Callout type="warning" title="After a broken update, undo is not enough">
+With a wrong image, the update stops at the Pod with the highest number, because this Pod is replaced first and never gets ready. `kubectl rollout undo` repairs the template, but the controller still waits for the broken Pod. Delete this Pod too. The controller then creates it again from the repaired template.
+</Callout>
 
-With `rollingUpdate.partition`, only the Pods with an ordinal **greater than or equal to** the partition get the new template. Pods with a lower ordinal keep the old version, even when they are deleted and created again. Use this to test a new version on one replica first.
+### Try the new version on one Pod first
+
+The field `partition` limits an update to the high numbers. With `partition: 2`, only Pods with the number 2 or higher get the new version:
 
 ```bash
-kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":2}}}}'
 kubectl set image statefulset/web nginx=nginx:1.31
 kubectl rollout status statefulset/web
 kubectl get pods -l app=web -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[0].image'
@@ -226,55 +225,76 @@ web-1   nginx:1.30
 web-2   nginx:1.31
 ```
 
-Set the partition back to 0 to update the other Pods.
+When `web-2` works well, set `partition` to 0, and the other Pods follow.
 
-<Callout type="warning" title="A broken rollout does not repair itself">
-With `OrderedReady`, a rolling update stops when an updated Pod never becomes Ready, for example because of a wrong image tag. A rollback of the template alone is not enough: the controller still waits for the broken Pod. Run `kubectl rollout undo statefulset/web`, then delete the broken Pod. The controller creates it again from the good template.
-</Callout>
+<More title="Other update settings">
 
-The field `rollingUpdate.maxUnavailable` lets the controller update more than one Pod at a time. It is beta in v1.38 and its default value is 1.
+These fields are under `spec.updateStrategy`:
 
-## What happens to the PVCs
+| Field | Meaning |
+| --- | --- |
+| `type: RollingUpdate` | The default, as above. |
+| `type: OnDelete` | A Pod gets the new version only after you delete it yourself. |
+| `type: Recreate` | All Pods are deleted first, then the new ones start. Beta and on by default in v1.38, alpha and off in v1.37. |
+| `rollingUpdate.maxUnavailable` | How many Pods are updated at a time, 1 by default. Beta in v1.38. |
 
-By default, the controller never deletes the PVCs that it created:
+</More>
 
-- When you scale down from 3 to 2, the Pod `web-2` is deleted but `www-web-2` stays. When you scale up again, the new `web-2` gets the old data.
-- When you delete the StatefulSet, all PVCs stay. You must delete them yourself to free the storage.
+## The storage stays
 
-The field `spec.persistentVolumeClaimRetentionPolicy` changes this behavior. It is stable since v1.32:
+A StatefulSet does not delete PVCs, so that you do not lose data by mistake:
 
-| Field | When it applies | Values |
-| --- | --- | --- |
-| `whenDeleted` | The StatefulSet is deleted | `Retain` (default) or `Delete` |
-| `whenScaled` | The number of replicas is reduced | `Retain` (default) or `Delete` |
+- After `kubectl scale statefulset web --replicas=2`, the Pod `web-2` is gone, but `www-web-2` stays. When you scale up again, the new `web-2` gets its old data.
+- After you delete the StatefulSet, all PVCs stay. You delete them yourself.
 
-The policy does not apply when a Pod is replaced after a failure. The new Pod always gets the existing PVC.
+To delete them automatically, set `whenDeleted: Delete` or `whenScaled: Delete` in the field `persistentVolumeClaimRetentionPolicy`.
 
-You cannot change `volumeClaimTemplates` after the StatefulSet exists. The same is true for `selector` and `serviceName`. To change them, delete the StatefulSet and create it again. The PVCs stay if the retention policy is `Retain`.
+You cannot change `volumeClaimTemplates`, `serviceName`, and `selector` of an existing StatefulSet. Delete the StatefulSet and create it again. The PVCs and their data stay.
+
+Delete the example, including the PVCs. The StatefulSet gave them the label `app=web` from its `selector`:
+
+```bash
+kubectl delete -f web-statefulset.yaml
+kubectl delete pvc -l app=web
+```
+
+<More title="When the node of a Pod fails">
+
+When a node stops, its Pod stays in `Terminating`. The controller does not create a second `web-1`, because two Pods with the same data could damage it. The new Pod comes in one of these cases:
+
+- The node is back.
+- You delete the Node object.
+- You delete the Pod with `--grace-period=0 --force`. Do this only when you are sure that the old node is off. See [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/).
+
+</More>
 
 ## What a StatefulSet does not do
 
-A StatefulSet gives stable names, storage, and order. It knows nothing about the application inside the Pods:
+A StatefulSet knows nothing about the application in its Pods:
 
-- It does not configure replication between the replicas, choose a primary, or add a new member to a database cluster. The application, an init container, or an [operator](/learn/kubernetes/extending-kubernetes/operators) must do that.
-- It does not back up the data and does not copy data between replicas. Each Pod has its own separate volume.
-- It does not create the headless Service or the storage. You provide both.
+- It does not copy data from one replica to another. Three Pods of a database are three separate databases until the application itself sets up replication. An [operator](/learn/kubernetes/extending-kubernetes/operators) often does this work.
+- It does not make backups.
+- It does not create the headless Service.
+
+<Callout type="exam">
+`kubectl create` cannot generate a StatefulSet. Copy the example from the page StatefulSets in the documentation. Or generate a Deployment, change `kind`, add `serviceName`, and delete `strategy`. For the Service, `kubectl create service clusterip web --clusterip=None --tcp=80` creates a headless Service with the selector `app=web`.
+</Callout>
 
 ## Practice
 
-<Lab title="Run a 3-replica StatefulSet and check that data survives">
+<Lab title="Run a StatefulSet and prove that each Pod keeps its data">
 
-The cluster needs a default StorageClass. Check it with `kubectl get storageclass`. kind and minikube have one. Work in the namespace `demo`.
+Work in the namespace `demo`.
 
-1. Create a headless Service `web` and a StatefulSet `web` with 3 replicas of `nginx:1.30`. Each Pod has its own 1Gi volume mounted at `/usr/share/nginx/html`.
+1. Create the headless Service `web` and the StatefulSet `web` with 3 replicas of `nginx:1.30`. Each Pod has its own volume with 1Gi, mounted at `/usr/share/nginx/html`.
 2. In each Pod, write the hostname of the Pod to `/usr/share/nginx/html/index.html`.
-3. From a temporary Pod, resolve the DNS name of `web-1` and request its page.
-4. Delete the Pod `web-1`. Show that the new `web-1` still serves the same page.
-5. Scale the StatefulSet to 2 replicas. Which PVCs exist now?
+3. From a temporary Pod, call the page of `web-2` with its DNS name.
+4. Scale the StatefulSet down to 2 replicas. Which PVCs are there now?
+5. Scale it up to 3 again. Prove that the new `web-2` still has its page.
 
 <Solution>
 
-Create the namespace and apply the manifest from this lesson (`web-statefulset.yaml`) in it:
+Create the namespace and apply the manifest from this lesson (`web-statefulset.yaml`):
 
 ```bash
 kubectl create namespace demo
@@ -282,49 +302,42 @@ kubectl apply -n demo -f web-statefulset.yaml
 kubectl rollout status statefulset/web -n demo
 ```
 
-Write a different page in each Pod:
+Write a different page into each Pod, and call `web-2`:
 
 ```bash
 for i in 0 1 2; do
   kubectl exec -n demo web-$i -- sh -c 'echo $HOSTNAME > /usr/share/nginx/html/index.html'
 done
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-2.web.demo.svc.cluster.local
 ```
 
-Resolve the name of `web-1` and request its page:
-
-```bash
-kubectl run dns-test -n demo --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-1.web.demo.svc.cluster.local
-kubectl run http-test -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-1.web.demo.svc.cluster.local
+```text
+web-2
 ```
 
-The second command prints `web-1`.
-
-Delete the Pod and wait for the new one:
-
-```bash
-kubectl delete pod web-1 -n demo
-kubectl rollout status statefulset/web -n demo
-kubectl get pods -n demo -l app=web -o wide
-kubectl exec -n demo web-1 -- cat /usr/share/nginx/html/index.html
-```
-
-The new Pod has the same name and usually a new IP address. The file still contains `web-1`, because the new Pod mounted the PVC `www-web-1` again.
-
-Scale down and list the claims:
+Scale down, and list Pods and PVCs:
 
 ```bash
 kubectl scale statefulset web -n demo --replicas=2
 kubectl get pods,pvc -n demo
 ```
 
-The Pod `web-2` is `Terminating` and then gone. All three PVCs still exist, because the default retention policy is `Retain`.
+The Pod `web-2` is `Terminating` or already gone. All three PVCs are still there, also `www-web-2`. Scale up again and read the page:
 
-Clean up. Deleting the namespace also deletes its PVCs. The last two commands delete the examples of this lesson in the namespace `default`:
+```bash
+kubectl scale statefulset web -n demo --replicas=3
+kubectl rollout status statefulset/web -n demo
+kubectl exec -n demo web-2 -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+web-2
+```
+
+Clean up. The PVCs are deleted with the namespace:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete -f web-statefulset.yaml --ignore-not-found
-kubectl delete pvc -l app=web --ignore-not-found
 ```
 
 </Solution>
@@ -333,8 +346,8 @@ kubectl delete pvc -l app=web --ignore-not-found
 
 ## Summary
 
-- A StatefulSet gives each Pod a fixed name (`web-0`), a DNS name through a headless Service, and its own PVC from `volumeClaimTemplates`.
-- Pods are created in order and deleted in reverse order. `podManagementPolicy: Parallel` removes the waiting.
-- `RollingUpdate` replaces Pods from the highest ordinal to the lowest. `partition` limits the update to the highest ordinals. `OnDelete` waits for you to delete the Pods.
-- PVCs stay after a scale down or after the StatefulSet is deleted, unless `persistentVolumeClaimRetentionPolicy` says `Delete`.
-- The StatefulSet does not set up replication or clustering of the application.
+- A StatefulSet gives each Pod a fixed name (`web-0`), a DNS name, and its own PVC. A replacement Pod gets all three back.
+- It needs a headless Service (`clusterIP: None`) that you create. Its name goes into `serviceName`.
+- Pods start in the order 0, 1, 2, and stop and update in the reverse order. One Pod that is not ready blocks the rest.
+- PVCs stay when you scale down or delete the StatefulSet. You delete them yourself.
+- A StatefulSet does not copy data between the replicas. The application must do this.
