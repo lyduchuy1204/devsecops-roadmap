@@ -1,71 +1,15 @@
 ---
 title: Cài đặt và quản lý release với Helm
-description: Tìm chart, cài chart với values của bạn, rồi xem, upgrade, rollback và uninstall release bằng các lệnh của Helm 4.
+description: Cài một chart với values của bạn, upgrade nó, quay về một revision cũ, và render chart ra file mà không cài.
 ---
 
-Bài này đi qua các lệnh Helm dùng hằng ngày: tìm chart, cài chart với values của bạn, xem release, upgrade, rollback và gỡ release. Các lệnh dùng Helm 4. Bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts) giải thích chart, repository và release.
+Trong bài [Các khái niệm của Helm](/learn/kubernetes/helm-and-kustomize/helm-concepts), bạn đã cài một chart với thiết lập mặc định. Trong công việc thật, bạn đổi một vài thiết lập, sau đó upgrade release, và có lúc phải quay lại bản cũ. Bài này đi cùng một release tên `web` qua tất cả các bước đó. Cuối bài, bạn còn render một chart ra file, một dạng task hay gặp trong kỳ thi.
 
-## Tìm chart
+Bạn cần cluster luyện tập và Helm 4.
 
-Chart repository kiểu cũ phải được thêm vào client trước khi dùng:
+## Cài với values của bạn
 
-```bash
-helm repo add podinfo https://stefanprodan.github.io/podinfo
-helm repo update
-helm repo list
-helm search repo podinfo --versions
-```
-
-`helm repo update` tải index mới nhất của từng repository. `helm search repo` chỉ tìm trong bản sao local này, nên hãy chạy update trước khi tìm một chart version mới. Không có `--versions`, kết quả tìm kiếm chỉ hiện version mới nhất của mỗi chart. `helm repo remove podinfo` xóa repository khỏi client.
-
-`helm search hub <keyword>` tìm trên [Artifact Hub](https://artifacthub.io/), nơi gom chart từ rất nhiều repository công khai. Thêm `--list-repo-url` để thấy URL của repository dùng cho `helm repo add`.
-
-Chart nằm trong OCI registry không cần lệnh `helm repo` nào. Bạn ghi đầy đủ địa chỉ `oci://` ở mọi chỗ cần tên chart.
-
-Xem chart trước khi cài:
-
-```bash
-helm show chart podinfo/podinfo --version 7.0.0
-helm show values podinfo/podinfo --version 7.0.0
-helm pull podinfo/podinfo --version 7.0.0 --untar
-```
-
-`helm pull --untar` tải chart về và giải nén vào một thư mục, nhờ vậy bạn đọc được các template.
-
-## Cài một release
-
-Lệnh cần tên release và một chart:
-
-```bash
-helm install web podinfo/podinfo \
-  --version 7.0.0 \
-  --namespace demo --create-namespace
-```
-
-Cùng chart đó, lấy từ OCI registry. Chỉ chạy một trong hai lệnh, vì mỗi tên release chỉ dùng được một lần trong một namespace:
-
-```bash
-helm install web oci://ghcr.io/stefanprodan/charts/podinfo \
-  --version 7.0.0 \
-  --namespace demo --create-namespace
-```
-
-| Flag | Ý nghĩa |
-| --- | --- |
-| `--version` | Chart version cần cài. Không có flag này, Helm lấy version stable mới nhất. |
-| `--namespace`, `-n` | Namespace của release và các object của nó. Mặc định là namespace của context hiện tại. |
-| `--create-namespace` | Tạo namespace nếu chưa có. |
-| `--generate-name` | Để Helm tự đặt tên release. |
-| `--wait` | Chờ tới khi các object sẵn sàng, tối đa bằng `--timeout` (mặc định `5m0s`). |
-| `--rollback-on-failure` | Nếu install lỗi thì gỡ release. Nếu upgrade lỗi thì quay về revision chạy tốt gần nhất. Flag này tự bật `--wait`. |
-
-Không có `--wait`, lệnh kết thúc ngay khi API server nhận các object và các hook của chart chạy xong. Hook là một Job hoặc Pod mà chart chạy trước hoặc sau khi cài. Release có status `deployed` kể cả khi Pod vẫn đang khởi động hoặc đang crash. Hãy dùng `--wait` trong script để lệnh báo lỗi khi ứng dụng không sẵn sàng.
-
-Trong Helm 3, flag cuối cùng của bảng có tên là `--atomic`. Helm 4 vẫn nhận `--atomic` nhưng in ra cảnh báo deprecation.
-
-## Đặt values
-
-Bạn thay đổi giá trị mặc định của chart theo hai cách. Ví dụ này tạo một release mới. Nếu bạn đã cài `web` ở trên, hãy chạy `helm uninstall web -n demo` trước:
+Các thiết lập của chart gọi là **values**. Hãy ghi những giá trị bạn muốn đổi vào một file. Các giá trị còn lại giữ mặc định:
 
 ```yaml title="values-web.yaml"
 replicaCount: 2
@@ -74,59 +18,74 @@ ui:
 ```
 
 ```bash
-helm install web podinfo/podinfo --version 7.0.0 -n demo --create-namespace \
-  -f values-web.yaml \
-  --set ui.color="#17694f"
+helm repo add podinfo https://stefanprodan.github.io/podinfo
+helm repo update
+helm install web podinfo/podinfo --version 7.0.0 \
+  -n demo --create-namespace \
+  -f values-web.yaml --wait
 ```
 
-- `--values` hoặc `-f` đọc một file YAML. Bạn có thể lặp lại flag này.
-- `--set` đặt một key ngay trên command line. Dùng dấu chấm để đi xuống một cấp: `--set image.tag=7.0.0`. Dùng dấu phẩy để đặt nhiều key: `--set a=1,b=2`. Viết list bằng dấu ngoặc nhọn: `--set 'args={--one,--two}'`.
+Kiểm tra xem values đã tới nơi chưa. Deployment có 2 replica, và Helm liệt kê những gì bạn đã truyền:
 
-Khi cùng một key xuất hiện nhiều lần, nguồn đứng sau thắng:
+```bash
+kubectl get deployment -n demo
+helm get values web -n demo
+```
 
-1. `values.yaml` bên trong chart (ưu tiên thấp nhất)
-2. Từng file `-f`, từ trái sang phải
-3. Từng `--set`, từ trái sang phải (ưu tiên cao nhất)
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 2
+ui:
+  message: Hello from Helm
+```
 
-`--set-string` ép giá trị thành chuỗi, còn `--set-file` đọc giá trị từ một file. Hãy giữ file values trong Git và chỉ dùng `--set` khi cần đổi nhanh một giá trị.
+Gần như lệnh install nào cũng có các flag này:
+
+| Flag | Ý nghĩa |
+| --- | --- |
+| `--version` | Chart version. Nếu thiếu, Helm lấy bản mới nhất, và ngày mai có thể đã là bản khác. |
+| `-n`, `--namespace` | Namespace của release. |
+| `--create-namespace` | Tạo namespace nếu chưa có. |
+| `-f`, `--values` | File chứa values của bạn. |
+| `--set` | Một giá trị ghi ngay trên dòng lệnh, ví dụ `--set replicaCount=3`. |
+| `--wait` | Chờ tới khi các Pod ready, tối đa 5 phút. `--timeout` đổi thời gian này. |
+
+Khi không có `--wait`, Helm báo `deployed` ngay khi API server nhận các object. Sau đó Pod vẫn có thể crash. Vì vậy `deployed` không có nghĩa là "ứng dụng chạy tốt".
+
+### Giá trị nào thắng
+
+Cùng một giá trị có thể đến từ ba chỗ. Chỗ đứng sau thắng:
+
+1. `values.yaml` trong chart
+2. các file bạn truyền bằng `-f`, từ trái sang phải
+3. `--set`, từ trái sang phải
+
+Trong `--set`, dấu chấm đi xuống một cấp (`--set ui.message=Hi`), còn dấu ngoặc nhọn tạo ra một list (`--set 'args={--one,--two}'`). Hãy dùng file cho mọi thứ bạn muốn giữ lại, và chỉ dùng `--set` khi cần đổi nhanh.
 
 ## Xem một release
 
-| Lệnh | Hiển thị |
+| Lệnh | Cho biết |
 | --- | --- |
-| `helm list -n demo` | Các release trong một namespace. `-A` liệt kê mọi namespace. |
-| `helm status web -n demo` | Status, revision và notes của chart. |
-| `helm get values web -n demo` | Các values bạn đã truyền. Thêm `--all` để có cả giá trị mặc định của chart. Thêm `-o yaml` khi lưu vào file, vì output thông thường bắt đầu bằng dòng `USER-SUPPLIED VALUES:`. |
-| `helm get manifest web -n demo` | Các manifest đã render mà Helm gửi lên cluster. |
-| `helm get notes web -n demo` | Notes của chart. |
-| `helm get all web -n demo` | Values, manifest, hook và notes cùng lúc. |
-| `helm history web -n demo` | Mọi revision của release. |
+| `helm list -n demo` | Các release trong một namespace. `-A` hiện mọi namespace. |
+| `helm status web -n demo` | Trạng thái của release và phần ghi chú của chart |
+| `helm get values web -n demo` | Values của bạn. Thêm `--all` thì có cả giá trị mặc định của chart |
+| `helm get manifest web -n demo` | Các manifest mà Helm đã gửi lên cluster |
+| `helm history web -n demo` | Mọi revision |
 
-```text
-NAME   NAMESPACE   REVISION   UPDATED                                STATUS     CHART           APP VERSION
-web    demo        1          2026-12-25 09:14:03.512394 +0000 UTC   deployed   podinfo-7.0.0   7.0.0
-```
+Các lệnh `helm get` còn nhận `--revision <số>` để đọc một revision cũ.
 
-`helm list` trong Helm 4 hiện release ở mọi status, kể cả failed và pending. Lọc bằng `--deployed`, `--failed` hoặc `--pending`. Helm 3 chỉ hiện release deployed và failed, trừ khi bạn thêm `-a`, và flag này không còn trong Helm 4.
+## Upgrade và rollback
 
-Mọi lệnh `helm get` đều nhận `--revision <number>` để đọc một revision cũ hơn.
-
-## Upgrade, history và rollback
-
-`helm upgrade` thay đổi một release đã có. Dùng lệnh này khi có chart version mới, values mới, hoặc cả hai:
+`helm upgrade` thay đổi một release. Trước tiên hãy xem có những chart version nào, rồi upgrade lên 7.1.0 với values như cũ:
 
 ```bash
+helm search repo podinfo/podinfo --versions | head -n 4
 helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --wait
 ```
 
-Helm so sánh manifest mới với manifest cũ và chỉ thay đổi những object khác nhau. Mỗi lần upgrade tạo ra một revision mới.
-
-<Diagram name="release-revisions" />
-
-Rollback không xóa lịch sử. Nó tạo một revision mới mang chart và values của revision mà bạn chỉ định:
+Giả sử ứng dụng gặp vấn đề với phiên bản mới và bạn muốn quay về trạng thái cũ. Hãy ghi rõ revision từng chạy tốt:
 
 ```bash
-helm history web -n demo
 helm rollback web 1 -n demo --wait
 helm history web -n demo
 ```
@@ -138,52 +97,69 @@ REVISION   UPDATED                    STATUS       CHART           APP VERSION  
 3          Fri Dec 25 09:26:17 2026   deployed     podinfo-7.0.0   7.0.0         Rollback to 1
 ```
 
-Không có số revision, `helm rollback web` quay về revision ngay trước đó. Helm giữ 10 revision gần nhất của mỗi release. Thay đổi con số này bằng `--history-max`.
+`superseded` nghĩa là một revision mới hơn đã thay thế revision này. Rollback không xóa revision 2. Nó tạo một revision mới mang chart và values của revision 1:
 
-### Values khi upgrade
+<Diagram name="release-revisions" />
 
-Phần này rất dễ làm sai. Values của revision trước được xử lý thế nào tùy vào các flag:
+Nếu không có số, `helm rollback web` chỉ lùi một bước. Hãy xem history trước, vì revision ngay trước đó cũng có thể bị lỗi. Helm giữ 10 revision gần nhất.
 
-| Bạn chạy `helm upgrade` với | Values của revision mới |
-| --- | --- |
-| Không có `-f` và không có `--set` | Dùng lại values của revision trước. |
-| `-f` hoặc `--set` | Chỉ có các values bạn truyền lần này. Values từ các revision trước bị bỏ. |
-| `--reuse-values` kèm `--set` | Values cũ, rồi gộp values mới lên trên. Giá trị mặc định mới của chart version mới không được áp dụng. |
-| `--reset-then-reuse-values` kèm `--set` | Giá trị mặc định của chart mới, rồi values cũ, rồi values mới. |
-| `--reset-values` | Giá trị mặc định của chart và chỉ những gì bạn truyền lần này. |
+Với `--rollback-on-failure`, `helm upgrade` làm việc này giúp bạn: nếu các Pod không ready kịp thời gian, Helm quay về revision tốt gần nhất.
 
-Thói quen an toàn rất đơn giản: truyền đầy đủ file values ở mọi lần upgrade.
+### Đừng để mất values
 
-`helm upgrade --install` (viết tắt `-i`) cài release khi nó chưa tồn tại và upgrade khi nó đã có. Cùng một lệnh chạy được ở lần đầu và mọi lần sau, nên rất hợp với script và pipeline.
-
-## Xem trước khi thay đổi cluster
+Giả sử vấn đề của 7.1.0 đã được xử lý. Bạn lên lại 7.1.0, lần này với 3 replica. Lệnh sau trông có vẻ đúng, nhưng có một cái bẫy về values:
 
 ```bash
-helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml
-helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --dry-run=server
+helm upgrade web podinfo/podinfo --version 7.1.0 -n demo --set replicaCount=3 --wait
+helm get values web -n demo
 ```
 
-- `helm template` render chart ngay trên máy của bạn và in ra các manifest. Lệnh này không kết nối tới cluster. Thêm `--show-only templates/deployment.yaml` để chỉ in một file.
-- `helm install --dry-run=client` cũng render mà không cần kết nối cluster, và in thêm notes cùng thông tin release.
-- `--dry-run=server` trên `install` hoặc `upgrade` render chart với dữ liệu lấy từ cluster, ví dụ các API version và kết quả của `lookup`, function mà template dùng để đọc một object trong cluster. Nó phát hiện kind không tồn tại và các object đã có sẵn. Nó không gửi object đi, nên không báo lỗi khi bạn viết sai tên field hoặc khi một admission policy từ chối object. `helm upgrade` luôn cần cluster ở mọi chế độ, vì nó phải đọc release hiện tại.
-- Để API server kiểm tra các object, hãy chuyển manifest sang `kubectl`: `helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml | kubectl apply -n demo --dry-run=server -f -`. Namespace phải có sẵn. Khi release đã được cài, `kubectl` in một warning về annotation bị thiếu. Dry run không thay đổi gì, nên bạn có thể bỏ qua warning này.
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 3
+```
 
-Helm 3 nhận `--dry-run` không kèm giá trị. Trong Helm 4, dạng này vẫn chạy như `--dry-run=client`, kèm cảnh báo deprecation.
+Message đã mất. Chỉ cần bạn truyền một giá trị, Helm bỏ hết values của revision trước. Cách an toàn là lần nào cũng truyền file của bạn, rồi đặt thay đổi lên trên nó:
 
-<Callout type="warning" title="Output của dry run hiện cả Secret">
-Dry run in ra mọi manifest đã render, gồm cả các object Secret và giá trị của chúng. Hãy thêm `--hide-secret` khi output được ghi vào log hoặc CI job.
-</Callout>
+```bash
+helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --set replicaCount=3 --wait
+helm get values web -n demo
+```
 
-### Render chart ra file, có hoặc không có CRD
+Lúc này cả hai giá trị đều có. Values cũ được xử lý thế nào là tùy những gì bạn truyền:
 
-Một task có thể yêu cầu bạn không cài gì cả mà chỉ lưu manifest vào một file. Khi đó hãy redirect output của `helm template`. Chart của các component trong cluster thường có CRD, và đôi khi bạn phải bỏ chúng ra. Cách làm phụ thuộc vào chỗ chart đặt CRD:
+| Bạn truyền | Values của revision mới |
+| --- | --- |
+| Không gì cả | Values cũ |
+| `-f` hoặc `--set` | Chỉ có values trong lệnh này |
+| `--set` và `--reuse-values` | Values cũ, cộng thêm thay đổi của bạn |
 
-| Vị trí trong chart | Trong output của `helm template` | Bạn làm được gì |
+Nếu không còn giữ file, bạn lấy lại nó từ release: `helm get values web -n demo -o yaml > values-web.yaml`. Nhờ `-o yaml`, output không có dòng tiêu đề nên bạn dùng được file ngay. `--reuse-values` ổn khi chart version không đổi. Khi chart version thay đổi, nó giữ cả các giá trị mặc định cũ của chart, nên bạn không nhận được các giá trị mặc định mới.
+
+`helm upgrade --install` cài release nếu nó chưa có, còn nếu đã có thì upgrade. Script hay dùng dạng này, vì cùng một lệnh chạy được cho lần đầu và mọi lần sau.
+
+## Xem trước khi thay đổi
+
+| Lệnh | Cần cluster | Tìm ra |
 | --- | --- | --- |
-| Thư mục `crds/` | Không có | `--include-crds` thêm chúng vào. Với `helm install`, `--skip-crds` bỏ chúng ra. |
-| Thư mục `templates/` | Có | Chỉ một value của chart bỏ được chúng. `--skip-crds` không có tác dụng. |
+| `helm template web podinfo/podinfo -f values-web.yaml` | Không | Lỗi trong values và template |
+| `helm upgrade web podinfo/podinfo -n demo -f values-web.yaml --dry-run=server` | Có | Cả lỗi ở dòng trên, và những kind mà cluster không có |
+| `helm template ... \| kubectl apply -n demo --dry-run=server -f -` | Có | Cả lỗi ở hai dòng trên, và những field viết sai, vì API server kiểm tra từng object |
 
-Chart của Argo CD đặt CRD trong `templates/`. Hãy tìm value đó trước, rồi render chart và đếm số CRD:
+Không lệnh nào trong số này thay đổi cluster. Khi release đã chạy, lệnh cuối in ra một cảnh báo về annotation bị thiếu. Bạn có thể bỏ qua nó.
+
+Output có cả các Secret của chart cùng giá trị của chúng, nên đừng ghi nó vào log công khai. `--hide-secret` ẩn chúng khi dry run.
+
+### Lưu manifest ra file, không có CRD
+
+Một task trong kỳ thi có thể yêu cầu: không cài chart, chỉ lưu manifest của nó ra file, và bỏ các CRD. `helm template` làm được việc này. Cách bỏ CRD phụ thuộc vào chỗ chart đặt chúng:
+
+| CRD nằm trong | `helm template` có in ra không | Cách thay đổi |
+| --- | --- | --- |
+| Thư mục `crds/` | Không | `--include-crds` thêm chúng vào |
+| Thư mục `templates/` | Có | Chỉ một value của chart bỏ được chúng |
+
+Chart của Argo CD đặt CRD trong `templates/`. Vì vậy hãy tìm trong values trước, rồi render chart và đếm số CRD trong file:
 
 ```bash
 helm repo add argo https://argoproj.github.io/argo-helm
@@ -200,132 +176,134 @@ crds:
 0
 ```
 
-Không có `--set crds.install=false`, file chứa 3 CRD.
+Nếu thiếu `--set crds.install=false`, file có 3 CRD. Với `helm install` còn có flag `--skip-crds`. Flag này chỉ có tác dụng với thư mục `crds/`.
+
+## Cài một component của cluster
+
+Nhiều phần của cluster được phát hành dưới dạng chart, ví dụ network plugin, Gateway controller và Metrics Server. Các bước luôn giống nhau. Nếu Metrics Server đã chạy từ bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling), hãy xóa nó trước bằng `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm từ chối cài đè lên object không do nó tạo ra.
+
+```bash
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm upgrade --install metrics-server metrics-server/metrics-server --version 3.14.0 \
+  -n kube-system --set 'args={--kubelet-insecure-tls}' --wait
+helm list -n kube-system
+kubectl top nodes
+```
+
+`kubectl top nodes` in ra lượng CPU và memory mà các node đang dùng. Nếu lệnh báo lỗi, hãy chờ vài giây rồi thử lại. Flag `--kubelet-insecure-tls` bỏ qua bước kiểm tra certificate của kubelet và chỉ dành cho cluster lab, xem bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server). Bạn có thể để Metrics Server lại trong cluster, một bài sau sẽ dùng nó.
 
 ## Uninstall
 
 ```bash
 helm uninstall web -n demo
+kubectl delete namespace demo
 ```
 
-Lệnh này xóa các object của release và lịch sử của nó. Với `--keep-history`, Helm giữ lại bản ghi release. Khi đó release hiện trong `helm list --uninstalled`, và `helm rollback` có thể khôi phục nó.
+`helm uninstall` xóa các object và lịch sử của release. Có ba thứ còn lại, và bạn tự xóa nếu không cần: namespace, các CRD từ thư mục `crds/`, và PersistentVolumeClaim của StatefulSet.
 
-Một số thứ vẫn còn sau khi uninstall: namespace do `--create-namespace` tạo ra, các CRD từ thư mục `crds/` của chart, các object có annotation `helm.sh/resource-policy: keep`, và các PersistentVolumeClaim mà StatefulSet tạo từ `volumeClaimTemplates`.
-
-## Cài một component của cluster
-
-Nhiều component của cluster được phát hành dưới dạng chart: CNI plugin, ingress controller và gateway controller, cert-manager, Metrics Server. Các bước luôn giống nhau. Ví dụ này cài Metrics Server bằng chart chính thức của nó. Nếu bạn đã cài Metrics Server từ `components.yaml` trong bài [Autoscaling](/learn/kubernetes/scheduling/autoscaling), hãy xóa nó trước bằng `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm từ chối cài đè lên các object không do nó tạo ra:
-
-```bash
-helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
-helm repo update
-helm upgrade --install metrics-server metrics-server/metrics-server \
-  --namespace kube-system \
-  --version 3.14.0 \
-  --set 'args={--kubelet-insecure-tls}' \
-  --wait
-```
-
-Value `args` thêm command line argument cho container. `--kubelet-insecure-tls` chỉ dành cho cluster lab. Bài [Monitoring với Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) giải thích lý do. Kiểm tra kết quả:
-
-```bash
-helm list -n kube-system
-kubectl top nodes
-```
-
-<Callout type="tip">
-Luôn đặt `--version`. Không có nó, lần chạy sau có thể cài một chart mới hơn với giá trị mặc định khác, và hai cluster chạy cùng một lệnh lại có phần mềm khác nhau.
+<Callout type="exam">
+Phần lớn điểm trong task về Helm bị mất theo ba cách. Thiếu flag `-n` nên Helm không tìm thấy release. Thiếu `helm repo update` nên Helm không tìm thấy chart version. Hoặc lệnh upgrade truyền một `--set` rồi làm mất mọi giá trị khác. Nếu đề ghi "render" hoặc "không cài", hãy dùng `helm template`.
 </Callout>
 
 ## Thực hành
 
-<Lab title="Install, upgrade và rollback một release">
+<Lab title="Sửa một release sau các lần upgrade lỗi">
 
-Bạn cần một cluster và Helm 4.
+Tạo trạng thái ban đầu:
 
-1. Thêm repository `https://stefanprodan.github.io/podinfo` với tên `podinfo`.
-2. Cài chart `podinfo/podinfo` ở chart version `7.0.0` thành release `web` trong namespace mới `demo`. Release phải chạy 2 replica và đặt value `ui.message` thành `Hello from Helm`. Lệnh phải chờ tới khi các Pod sẵn sàng.
-3. Upgrade release lên chart version `7.1.0` với 3 replica. Giữ nguyên message.
-4. Rollback release về revision 1.
-5. Ghi các values mà người dùng đã truyền cho revision hiện tại ra file `/tmp/web-values.yaml`.
-6. Thêm repository `https://charts.external-secrets.io` với tên `external-secrets`. Render chart `external-secrets/external-secrets` của nó ở chart version `3.0.0`, với tên release `eso` cho namespace `eso`. Lưu manifest vào `/tmp/eso.yaml`. File không được chứa CRD, và bạn không cài gì vào cluster.
+```bash
+cat > shop.yaml <<'EOF'
+replicaCount: 2
+ui:
+  message: "Welcome"
+EOF
+helm install shop podinfo/podinfo --version 7.0.0 -n lab --create-namespace -f shop.yaml --wait
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --wait
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --set image.tag=7.9.9
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --set image.tag=7.9.9 --set ui.color=blue
+rm shop.yaml
+```
+
+1. Các Pod mới của release `shop` không start được. Hãy quay về revision cuối cùng còn chạy tốt.
+2. Release phải chạy 3 replica. Chart version và message phải giữ nguyên. File `shop.yaml` không còn nữa.
+3. Lưu values của revision hiện tại vào `/tmp/shop-values.yaml`, không có dòng tiêu đề.
 
 <Solution>
 
-Thêm repository rồi kiểm tra xem có đủ cả hai chart version không:
+Xem các Pod và history:
 
 ```bash
-helm repo add podinfo https://stefanprodan.github.io/podinfo
-helm repo update
-helm search repo podinfo/podinfo --versions | head -n 5
+kubectl get pods -n lab
+helm history shop -n lab
 ```
 
-Viết file values và cài đặt:
+Cả bốn revision đều ghi `complete`, dù sau vài giây các Pod mới có status `ErrImagePull` hoặc `ImagePullBackOff`. Vì vậy chỉ xem history là chưa đủ. Hãy so sánh values:
 
 ```bash
-cat > values-web.yaml <<'EOF'
-replicaCount: 2
+for revision in 1 2 3 4; do
+  echo "--- revision $revision"
+  helm get values shop -n lab --revision $revision
+done
+```
+
+Tag `7.9.9` xuất hiện ở revision 3 và vẫn còn ở revision 4. Revision tốt cuối cùng là 2. Nếu chạy `helm rollback` không kèm số, bạn sẽ về revision 3 đang lỗi:
+
+```bash
+helm rollback shop 2 -n lab --wait
+kubectl get pods -n lab
+```
+
+Với yêu cầu thứ hai, hãy lấy values ra khỏi release rồi thêm thay đổi:
+
+```bash
+helm get values shop -n lab -o yaml > shop-values.yaml
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop-values.yaml --set replicaCount=3 --wait
+helm get values shop -n lab
+kubectl get deployment -n lab
+```
+
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 3
 ui:
-  message: "Hello from Helm"
-EOF
-
-helm install web podinfo/podinfo --version 7.0.0 \
-  -n demo --create-namespace \
-  -f values-web.yaml --wait
-
-helm list -n demo
-kubectl get deployment web-podinfo -n demo
+  message: Welcome
 ```
 
-Upgrade. File values được truyền lại nên message vẫn còn. Flag `--set` ghi đè `replicaCount` trong file:
+Lưu values rồi dọn dẹp:
 
 ```bash
-helm upgrade web podinfo/podinfo --version 7.1.0 \
-  -n demo -f values-web.yaml --set replicaCount=3 --wait
-
-helm history web -n demo
-kubectl get deployment web-podinfo -n demo \
-  -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+helm get values shop -n lab -o yaml > /tmp/shop-values.yaml
+cat /tmp/shop-values.yaml
+helm uninstall shop -n lab
+kubectl delete namespace lab
 ```
 
-```text
-3 ghcr.io/stefanprodan/podinfo:7.1.0
-```
+</Solution>
 
-Rollback và kiểm tra. Lịch sử giờ có ba revision, và revision 3 có description `Rollback to 1`:
+</Lab>
 
-```bash
-helm rollback web 1 -n demo --wait
-helm history web -n demo
-kubectl get deployment web-podinfo -n demo \
-  -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
-```
+<Lab title="Render một chart mà không có CRD">
 
-```text
-2 ghcr.io/stefanprodan/podinfo:7.0.0
-```
+Thêm repository `https://charts.external-secrets.io` với tên `external-secrets`. Render chart `external-secrets/external-secrets` ở version `3.0.0`, với tên release `eso` cho namespace `eso`. Lưu manifest vào `/tmp/eso.yaml`. File không được chứa CRD. Không cài gì cả.
 
-Lưu values của revision hiện tại:
+<Solution>
 
-```bash
-helm get values web -n demo -o yaml > /tmp/web-values.yaml
-cat /tmp/web-values.yaml
-```
-
-Với task cuối, hãy tìm thiết lập về CRD trong values của chart:
+Render chart một lần với giá trị mặc định rồi đếm số CRD. Chúng có trong output, tức là chart đặt chúng trong `templates/`, nên bạn cần một value:
 
 ```bash
 helm repo add external-secrets https://charts.external-secrets.io
 helm repo update
-helm show values external-secrets/external-secrets --version 3.0.0 | grep -i -B 1 '^installCRDs'
+helm template eso external-secrets/external-secrets --version 3.0.0 -n eso | grep -c 'kind: CustomResourceDefinition'
+helm show values external-secrets/external-secrets --version 3.0.0 | grep -i '^installCRDs'
 ```
 
 ```text
-# -- If set, install and upgrade CRDs through helm chart.
+25
 installCRDs: true
 ```
 
-Render chart mà không có CRD, rồi kiểm tra rằng file không chứa CRD nào và không có release `eso`:
+Tắt value này rồi kiểm tra file:
 
 ```bash
 helm template eso external-secrets/external-secrets --version 3.0.0 -n eso --set installCRDs=false > /tmp/eso.yaml
@@ -333,22 +311,16 @@ grep -c 'kind: CustomResourceDefinition' /tmp/eso.yaml
 helm list -A
 ```
 
-`grep` in ra `0`. Nếu bạn render chart với values mặc định, nó in ra `25`.
-
-Dọn dẹp bằng `helm uninstall web -n demo` và `kubectl delete namespace demo`.
+`grep` in ra `0`, và `helm list` không có release `eso`.
 
 </Solution>
 
 </Lab>
 
-<Callout type="exam">
-Ba lỗi hay làm mất điểm trong các task về Helm. Thiếu `-n`: release vào nhầm namespace, hoặc Helm báo không tìm thấy release. Thiếu `helm repo update`: chart version trong đề không có trong index local. Sai chart version: đọc lại đề và kiểm tra bằng `helm list -n <namespace>`, cột `CHART` hiện tên và version. Nếu đề ghi "không cài, chỉ render", hãy dùng `helm template`, ghi output vào đúng file mà đề yêu cầu và đọc kỹ xem file có cần CRD hay không.
-</Callout>
-
 ## Tóm tắt
 
-- `helm repo add` và `helm repo update` chuẩn bị một repository kiểu cũ. OCI chart được dùng trực tiếp qua `oci://`.
-- `helm install <release> <chart>` cùng `--version`, `-n`, `--create-namespace`, `-f` và `--set` tạo revision 1. `--set` thắng `-f`, và `-f` thắng giá trị mặc định của chart.
-- `helm list`, `helm status`, `helm get` và `helm history` cho biết những gì đang được cài.
-- `helm upgrade` tạo revision mới, còn `helm rollback` tạo thêm một revision với nội dung cũ. Hãy truyền đầy đủ file values ở mọi lần upgrade.
-- Helm 4 dùng `--rollback-on-failure` (Helm 3: `--atomic`) và `--dry-run=client` hoặc `--dry-run=server`.
+- `helm install <release> <chart>` kèm `--version`, `-n`, `--create-namespace` và `-f` cài một chart với values của bạn. `--set` thắng `-f`, và `-f` thắng giá trị mặc định của chart.
+- `helm history` hiện các revision, còn `helm get values` và `helm get manifest` hiện nội dung của một revision.
+- `helm rollback <release> <revision>` tạo một revision mới với nội dung cũ. Status `deployed` không chứng minh rằng revision đó chạy tốt.
+- Lần upgrade nào cũng hãy truyền đầy đủ file values. Chỉ một `--set` cũng làm mất mọi giá trị cũ khác.
+- `helm template` lưu manifest ra file mà không cần cluster. Nếu chart đặt CRD trong `templates/`, chỉ một value của chart bỏ được chúng.

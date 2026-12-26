@@ -1,71 +1,15 @@
 ---
 title: Install and Manage Releases with Helm
-description: Find charts, install them with your own values, then inspect, upgrade, roll back, and uninstall releases with Helm 4 commands.
+description: Install a chart with your own values, upgrade it, go back to an earlier revision, and render a chart to a file without installing it.
 ---
 
-This lesson covers the daily Helm commands: find a chart, install it with your values, look at the release, upgrade it, roll it back, and remove it. The commands use Helm 4. [Helm concepts](/learn/kubernetes/helm-and-kustomize/helm-concepts) explains charts, repositories, and releases.
+In [Helm concepts](/learn/kubernetes/helm-and-kustomize/helm-concepts) you installed a chart with its default settings. In real work you change some settings, upgrade the release later, and sometimes you must go back. This lesson follows one release, `web`, through all these steps. At the end you also render a chart to a file, a common exam task.
 
-## Find a chart
+You need the practice cluster and Helm 4.
 
-A classic chart repository must be added to your client before you can use it:
+## Install with your own values
 
-```bash
-helm repo add podinfo https://stefanprodan.github.io/podinfo
-helm repo update
-helm repo list
-helm search repo podinfo --versions
-```
-
-`helm repo update` downloads the newest index of each repository. `helm search repo` searches only this local copy, so run the update first when you look for a new chart version. Without `--versions` the search shows only the newest version of each chart. `helm repo remove podinfo` removes the repository from your client.
-
-`helm search hub <keyword>` searches [Artifact Hub](https://artifacthub.io/) across many public repositories. Add `--list-repo-url` to see the repository URL for `helm repo add`.
-
-A chart in an OCI registry needs no `helm repo` command. You write the full `oci://` address wherever a chart name is expected.
-
-Look at a chart before you install it:
-
-```bash
-helm show chart podinfo/podinfo --version 7.0.0
-helm show values podinfo/podinfo --version 7.0.0
-helm pull podinfo/podinfo --version 7.0.0 --untar
-```
-
-`helm pull --untar` downloads the chart and unpacks it into a directory, so you can read the templates.
-
-## Install a release
-
-The command needs a release name and a chart:
-
-```bash
-helm install web podinfo/podinfo \
-  --version 7.0.0 \
-  --namespace demo --create-namespace
-```
-
-The same chart from an OCI registry. Run only one of the two commands, because a release name can be used only once in a namespace:
-
-```bash
-helm install web oci://ghcr.io/stefanprodan/charts/podinfo \
-  --version 7.0.0 \
-  --namespace demo --create-namespace
-```
-
-| Flag | Meaning |
-| --- | --- |
-| `--version` | Chart version to install. Without it Helm takes the newest stable version. |
-| `--namespace`, `-n` | Namespace of the release and its objects. The default is the namespace of your current context. |
-| `--create-namespace` | Create the namespace if it does not exist. |
-| `--generate-name` | Let Helm choose the release name. |
-| `--wait` | Wait until the objects are ready, for at most `--timeout` (default `5m0s`). |
-| `--rollback-on-failure` | If the install fails, remove the release. If an upgrade fails, go back to the last good revision. It turns on `--wait`. |
-
-Without `--wait`, Helm returns as soon as the API server accepts the objects and the hooks of the chart finish. A hook is a Job or a Pod that the chart runs before or after the installation. The release has the status `deployed` even when the Pods still start or crash. Use `--wait` in scripts, so the command fails when the application does not become ready.
-
-Helm 3 names the last flag `--atomic`. Helm 4 still accepts `--atomic` and prints a deprecation warning.
-
-## Set values
-
-You change the defaults of a chart in two ways. The example creates a new release. If you installed `web` above, run `helm uninstall web -n demo` first:
+The settings of a chart are called **values**. Write the ones that you want to change into a file. All others keep their default:
 
 ```yaml title="values-web.yaml"
 replicaCount: 2
@@ -74,59 +18,74 @@ ui:
 ```
 
 ```bash
-helm install web podinfo/podinfo --version 7.0.0 -n demo --create-namespace \
-  -f values-web.yaml \
-  --set ui.color="#17694f"
+helm repo add podinfo https://stefanprodan.github.io/podinfo
+helm repo update
+helm install web podinfo/podinfo --version 7.0.0 \
+  -n demo --create-namespace \
+  -f values-web.yaml --wait
 ```
 
-- `--values` or `-f` reads a YAML file. You can repeat the flag.
-- `--set` sets one key on the command line. A dot goes one level down: `--set image.tag=7.0.0`. Use commas for several keys: `--set a=1,b=2`. Write a list with braces: `--set 'args={--one,--two}'`.
+Check that the values arrived. The Deployment has 2 replicas, and Helm lists what you passed:
 
-When the same key appears more than once, the later source wins:
+```bash
+kubectl get deployment -n demo
+helm get values web -n demo
+```
 
-1. `values.yaml` inside the chart (lowest priority)
-2. Each `-f` file, from left to right
-3. Each `--set`, from left to right (highest priority)
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 2
+ui:
+  message: Hello from Helm
+```
 
-`--set-string` forces a string value, and `--set-file` reads the value from a file. Keep the values file in Git and use `--set` only for a quick single change.
+These flags are part of almost every install command:
 
-## Inspect a release
+| Flag | Meaning |
+| --- | --- |
+| `--version` | The chart version. Without it, Helm takes the newest one, and tomorrow this can be another one. |
+| `-n`, `--namespace` | The namespace of the release. |
+| `--create-namespace` | Creates the namespace if it does not exist. |
+| `-f`, `--values` | A file with your values. |
+| `--set` | One value on the command line, for example `--set replicaCount=3`. |
+| `--wait` | Waits until the Pods are ready, at most 5 minutes. `--timeout` changes this time. |
+
+Without `--wait`, Helm reports `deployed` as soon as the API server has accepted the objects. The Pods can still crash after that. So `deployed` does not mean "the application works".
+
+### Which value wins
+
+The same value can come from three places. The later one wins:
+
+1. `values.yaml` in the chart
+2. your files with `-f`, from left to right
+3. `--set`, from left to right
+
+In `--set`, a dot goes one level down (`--set ui.message=Hi`), and braces make a list (`--set 'args={--one,--two}'`). Use files for everything that you want to keep, and `--set` only for a quick change.
+
+## Look at a release
 
 | Command | Shows |
 | --- | --- |
-| `helm list -n demo` | Releases in one namespace. `-A` lists all namespaces. |
-| `helm status web -n demo` | Status, revision, and the notes of the chart. |
-| `helm get values web -n demo` | The values that you supplied. Add `--all` to include the chart defaults. Add `-o yaml` when you save them to a file, because the normal output starts with the line `USER-SUPPLIED VALUES:`. |
-| `helm get manifest web -n demo` | The rendered manifests that Helm sent to the cluster. |
-| `helm get notes web -n demo` | The notes of the chart. |
-| `helm get all web -n demo` | Values, manifests, hooks, and notes together. |
-| `helm history web -n demo` | All revisions of the release. |
+| `helm list -n demo` | The releases of a namespace. `-A` shows all namespaces. |
+| `helm status web -n demo` | The state of the release and the notes of the chart |
+| `helm get values web -n demo` | Your values. With `--all`, also the defaults of the chart |
+| `helm get manifest web -n demo` | The manifests that Helm sent to the cluster |
+| `helm history web -n demo` | All revisions |
 
-```text
-NAME   NAMESPACE   REVISION   UPDATED                                STATUS     CHART           APP VERSION
-web    demo        1          2026-12-25 09:14:03.512394 +0000 UTC   deployed   podinfo-7.0.0   7.0.0
-```
+The `helm get` commands also take `--revision <number>` to read an older revision.
 
-`helm list` in Helm 4 shows releases in every status, also failed and pending ones. Filter with `--deployed`, `--failed`, or `--pending`. Helm 3 shows only deployed and failed releases unless you add `-a`, and that flag does not exist in Helm 4.
+## Upgrade and roll back
 
-All `helm get` commands accept `--revision <number>` to read an older revision.
-
-## Upgrade, history, and rollback
-
-`helm upgrade` changes an existing release. Use it for a new chart version, for new values, or for both:
+`helm upgrade` changes a release. First look which chart versions exist, then upgrade to 7.1.0 with the same values:
 
 ```bash
+helm search repo podinfo/podinfo --versions | head -n 4
 helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --wait
 ```
 
-Helm compares the new manifests with the old ones and changes only the objects that differ. Each upgrade creates a new revision.
-
-<Diagram name="release-revisions" />
-
-A rollback does not delete history. It creates a new revision with the chart and values of the revision that you name:
+The application has a problem with the new version, so you want the old state back. Name the revision that worked:
 
 ```bash
-helm history web -n demo
 helm rollback web 1 -n demo --wait
 helm history web -n demo
 ```
@@ -138,52 +97,69 @@ REVISION   UPDATED                    STATUS       CHART           APP VERSION  
 3          Fri Dec 25 09:26:17 2026   deployed     podinfo-7.0.0   7.0.0         Rollback to 1
 ```
 
-Without a revision number, `helm rollback web` goes back to the previous revision. Helm keeps the last 10 revisions of a release. Change this with `--history-max`.
+`superseded` means that a newer revision replaced this one. The rollback did not delete revision 2. It made a new revision with the chart and the values of revision 1:
 
-### Values during an upgrade
+<Diagram name="release-revisions" />
 
-This part causes many mistakes. What happens to the values of the previous revision depends on the flags:
+Without a number, `helm rollback web` goes back one step. Check the history first, because the revision before the last one can be broken too. Helm keeps the last 10 revisions.
 
-| You run `helm upgrade` with | Values of the new revision |
-| --- | --- |
-| No `-f` and no `--set` | The values of the previous revision are used again. |
-| `-f` or `--set` | Only the values that you pass now. Values from earlier revisions are dropped. |
-| `--reuse-values` plus `--set` | The previous values, with the new ones merged on top. New defaults of a newer chart version are not applied. |
-| `--reset-then-reuse-values` plus `--set` | The defaults of the new chart, then the previous values, then the new ones. |
-| `--reset-values` | The chart defaults and only what you pass now. |
+With `--rollback-on-failure`, `helm upgrade` does this for you: when the Pods do not become ready in time, Helm goes back to the last good revision.
 
-The safe habit is simple: pass the complete values file on every upgrade.
+### Do not lose your values
 
-`helm upgrade --install` (short `-i`) installs the release when it does not exist and upgrades it when it does. The same command works on the first run and on every later run, so it fits scripts and pipelines.
-
-## Preview before you change the cluster
+Suppose the problem with 7.1.0 is solved. You go to 7.1.0 again, this time with 3 replicas. This command looks right, but it has a trap with the values:
 
 ```bash
-helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml
-helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --dry-run=server
+helm upgrade web podinfo/podinfo --version 7.1.0 -n demo --set replicaCount=3 --wait
+helm get values web -n demo
 ```
 
-- `helm template` renders the chart on your machine and prints the manifests. It does not contact the cluster. Add `--show-only templates/deployment.yaml` to print one file.
-- `helm install --dry-run=client` also renders without a connection to the cluster, and it prints the notes and the release information.
-- `--dry-run=server` on `install` or `upgrade` renders the chart with data from the cluster, such as its API versions and the results of `lookup`, a template function that reads an object from the cluster. It finds unknown kinds and objects that already exist. It does not submit the objects, so it does not report a wrong field name or a rejection by an admission policy. `helm upgrade` needs the cluster in every mode, because it reads the current release.
-- To let the API server check the objects, send the manifests to `kubectl`: `helm template web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml | kubectl apply -n demo --dry-run=server -f -`. The namespace must exist. When the release is already installed, `kubectl` prints a warning about a missing annotation. The dry run changes nothing, so you can ignore it.
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 3
+```
 
-Helm 3 accepts `--dry-run` without a value. In Helm 4 this form still works as `--dry-run=client`, with a deprecation warning.
+The message is gone. As soon as you pass one value, Helm forgets all values of the revision before. The safe way is to pass your file every time and to put the change on top of it:
 
-<Callout type="warning" title="Dry run output shows Secrets">
-A dry run prints every rendered manifest, and that includes Secret objects with their values. Add `--hide-secret` when the output goes to a log or a CI job.
-</Callout>
+```bash
+helm upgrade web podinfo/podinfo --version 7.1.0 -n demo -f values-web.yaml --set replicaCount=3 --wait
+helm get values web -n demo
+```
 
-### Render a chart to a file, with or without its CRDs
+Both values are there now. What happens to the old values depends on what you pass:
 
-A task can ask you to install nothing and to save the manifests to a file. Redirect the output of `helm template` for this. Charts of cluster components often contain CRDs, and sometimes you must leave them out. The way depends on where the chart keeps its CRDs:
+| You pass | Values of the new revision |
+| --- | --- |
+| Nothing | The old values |
+| `-f` or `--set` | Only the values from this command |
+| `--set` and `--reuse-values` | The old values, with your change on top |
 
-| Place in the chart | In the output of `helm template` | What you can do |
+If you do not have the file anymore, get it from the release: `helm get values web -n demo -o yaml > values-web.yaml`. With `-o yaml`, the output has no title line, so you can use the file directly. `--reuse-values` is fine as long as the chart version stays the same. With a new chart version it also keeps the old defaults of the chart, and you do not get the new ones.
+
+`helm upgrade --install` installs the release when it does not exist and upgrades it otherwise. Scripts use this form, because the same command works the first time and every time after.
+
+## Look before you change something
+
+| Command | Needs a cluster | Finds |
 | --- | --- | --- |
-| Directory `crds/` | No | `--include-crds` adds them. With `helm install`, `--skip-crds` leaves them out. |
-| Directory `templates/` | Yes | Only a value of the chart removes them. `--skip-crds` has no effect. |
+| `helm template web podinfo/podinfo -f values-web.yaml` | No | Mistakes in the values and templates |
+| `helm upgrade web podinfo/podinfo -n demo -f values-web.yaml --dry-run=server` | Yes | Also kinds that the cluster does not have |
+| `helm template ... \| kubectl apply -n demo --dry-run=server -f -` | Yes | Also wrong fields, because the API server checks every object |
 
-The chart of Argo CD keeps its CRDs in `templates/`. Find the value first, then render the chart and count the CRDs:
+None of them changes the cluster. When the release already runs, the last command prints a warning about a missing annotation. You can ignore it.
+
+The output also contains the Secrets of the chart with their values, so do not write it into a public log. `--hide-secret` hides them in a dry run.
+
+### Save the manifests to a file, without CRDs
+
+An exam task can say: do not install the chart, only save its manifests to a file, without the CRDs. `helm template` does this. How you leave the CRDs out depends on the place where the chart keeps them:
+
+| CRDs are in | `helm template` prints them | How to change that |
+| --- | --- | --- |
+| The folder `crds/` | No | `--include-crds` adds them |
+| The folder `templates/` | Yes | Only a value of the chart leaves them out |
+
+The chart of Argo CD has its CRDs in `templates/`. So search its values first, then render the chart and count the CRDs in the file:
 
 ```bash
 helm repo add argo https://argoproj.github.io/argo-helm
@@ -200,132 +176,134 @@ crds:
 0
 ```
 
-Without `--set crds.install=false`, the file contains 3 CRDs.
+Without `--set crds.install=false`, the file has 3 CRDs. For `helm install`, there is also the flag `--skip-crds`. It works only for the folder `crds/`.
+
+## Install a cluster component
+
+Many parts of a cluster come as charts, for example network plugins, Gateway controllers, and Metrics Server. The steps are always the same. If Metrics Server already runs because of the lesson [Autoscaling](/learn/kubernetes/scheduling/autoscaling), delete it first with `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm refuses to install over objects that it did not create.
+
+```bash
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm upgrade --install metrics-server metrics-server/metrics-server --version 3.14.0 \
+  -n kube-system --set 'args={--kubelet-insecure-tls}' --wait
+helm list -n kube-system
+kubectl top nodes
+```
+
+`kubectl top nodes` prints the CPU and memory use of the nodes. If it prints an error, wait some seconds and try again. The flag `--kubelet-insecure-tls` skips the check of the kubelet certificate and is only for lab clusters, see [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server). Metrics Server can stay in the cluster, a later lesson uses it.
 
 ## Uninstall
 
 ```bash
 helm uninstall web -n demo
+kubectl delete namespace demo
 ```
 
-This deletes the objects of the release and its history. With `--keep-history` Helm keeps the release records. The release then appears in `helm list --uninstalled`, and `helm rollback` can bring it back.
+`helm uninstall` deletes the objects and the history of the release. Three things stay, and you delete them yourself if you do not need them: the namespace, CRDs from the folder `crds/`, and the PersistentVolumeClaims of StatefulSets.
 
-Some things stay after an uninstall: the namespace that `--create-namespace` created, CRDs from the `crds/` directory of the chart, objects with the annotation `helm.sh/resource-policy: keep`, and PersistentVolumeClaims that a StatefulSet created from `volumeClaimTemplates`.
-
-## Install a cluster component
-
-Many cluster components are published as charts: CNI plugins, ingress and gateway controllers, cert-manager, Metrics Server. The steps are always the same. This example installs Metrics Server with its official chart. If you installed Metrics Server from `components.yaml` in the lesson [Autoscaling](/learn/kubernetes/scheduling/autoscaling), delete it first with `kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`. Helm refuses to install over objects that it did not create:
-
-```bash
-helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
-helm repo update
-helm upgrade --install metrics-server metrics-server/metrics-server \
-  --namespace kube-system \
-  --version 3.14.0 \
-  --set 'args={--kubelet-insecure-tls}' \
-  --wait
-```
-
-The value `args` adds command line arguments to the container. `--kubelet-insecure-tls` is for lab clusters only. [Monitoring with Metrics Server](/learn/kubernetes/troubleshooting/monitoring-with-metrics-server) explains why. Check the result:
-
-```bash
-helm list -n kube-system
-kubectl top nodes
-```
-
-<Callout type="tip">
-Always set `--version`. Without it the next run can install a newer chart with different defaults, and two clusters that ran the same command end up with different software.
+<Callout type="exam">
+Most points in Helm tasks are lost in three ways. The flag `-n` is missing, and Helm does not find the release. `helm repo update` is missing, and Helm does not find the chart version. Or an upgrade passes one `--set` and loses all other values. If a task says "render" or "do not install", use `helm template`.
 </Callout>
 
 ## Practice
 
-<Lab title="Install, upgrade, and roll back a release">
+<Lab title="Repair a release after bad upgrades">
 
-You need a cluster and Helm 4.
+Create the start state:
 
-1. Add the repository `https://stefanprodan.github.io/podinfo` with the name `podinfo`.
-2. Install the chart `podinfo/podinfo` at chart version `7.0.0` as release `web` in the new namespace `demo`. The release must run 2 replicas and set the value `ui.message` to `Hello from Helm`. The command must wait until the Pods are ready.
-3. Upgrade the release to chart version `7.1.0` with 3 replicas. Keep the message.
-4. Roll the release back to revision 1.
-5. Write the user-supplied values of the current revision to `/tmp/web-values.yaml`.
-6. Add the repository `https://charts.external-secrets.io` with the name `external-secrets`. Render its chart `external-secrets/external-secrets` in the chart version `3.0.0` with the release name `eso` for the namespace `eso`. Save the manifests to `/tmp/eso.yaml`. The file must not contain CRDs, and nothing is installed in the cluster.
+```bash
+cat > shop.yaml <<'EOF'
+replicaCount: 2
+ui:
+  message: "Welcome"
+EOF
+helm install shop podinfo/podinfo --version 7.0.0 -n lab --create-namespace -f shop.yaml --wait
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --wait
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --set image.tag=7.9.9
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop.yaml --set image.tag=7.9.9 --set ui.color=blue
+rm shop.yaml
+```
+
+1. The new Pods of the release `shop` do not start. Go back to the last revision that worked.
+2. The release must run 3 replicas. The chart version and the message must stay the same. The file `shop.yaml` does not exist anymore.
+3. Save the values of the current revision to `/tmp/shop-values.yaml`, without a title line.
 
 <Solution>
 
-Add the repository and check that both chart versions exist:
+Look at the Pods and at the history:
 
 ```bash
-helm repo add podinfo https://stefanprodan.github.io/podinfo
-helm repo update
-helm search repo podinfo/podinfo --versions | head -n 5
+kubectl get pods -n lab
+helm history shop -n lab
 ```
 
-Write the values file and install:
+All four revisions say `complete`, although the new Pods have the status `ErrImagePull` or `ImagePullBackOff` after some seconds. So the history alone does not help. Compare the values:
 
 ```bash
-cat > values-web.yaml <<'EOF'
-replicaCount: 2
+for revision in 1 2 3 4; do
+  echo "--- revision $revision"
+  helm get values shop -n lab --revision $revision
+done
+```
+
+The tag `7.9.9` appears in revision 3 and is still in revision 4. The last good revision is 2. `helm rollback` without a number would go to the broken revision 3:
+
+```bash
+helm rollback shop 2 -n lab --wait
+kubectl get pods -n lab
+```
+
+For the second task, take the values out of the release and add the change:
+
+```bash
+helm get values shop -n lab -o yaml > shop-values.yaml
+helm upgrade shop podinfo/podinfo --version 7.1.0 -n lab -f shop-values.yaml --set replicaCount=3 --wait
+helm get values shop -n lab
+kubectl get deployment -n lab
+```
+
+```text
+USER-SUPPLIED VALUES:
+replicaCount: 3
 ui:
-  message: "Hello from Helm"
-EOF
-
-helm install web podinfo/podinfo --version 7.0.0 \
-  -n demo --create-namespace \
-  -f values-web.yaml --wait
-
-helm list -n demo
-kubectl get deployment web-podinfo -n demo
+  message: Welcome
 ```
 
-Upgrade. The file is passed again, so the message stays. The `--set` flag overrides `replicaCount` from the file:
+Save the values and clean up:
 
 ```bash
-helm upgrade web podinfo/podinfo --version 7.1.0 \
-  -n demo -f values-web.yaml --set replicaCount=3 --wait
-
-helm history web -n demo
-kubectl get deployment web-podinfo -n demo \
-  -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+helm get values shop -n lab -o yaml > /tmp/shop-values.yaml
+cat /tmp/shop-values.yaml
+helm uninstall shop -n lab
+kubectl delete namespace lab
 ```
 
-```text
-3 ghcr.io/stefanprodan/podinfo:7.1.0
-```
+</Solution>
 
-Roll back and check. The history now has three revisions, and revision 3 has the description `Rollback to 1`:
+</Lab>
 
-```bash
-helm rollback web 1 -n demo --wait
-helm history web -n demo
-kubectl get deployment web-podinfo -n demo \
-  -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
-```
+<Lab title="Render a chart without its CRDs">
 
-```text
-2 ghcr.io/stefanprodan/podinfo:7.0.0
-```
+Add the repository `https://charts.external-secrets.io` with the name `external-secrets`. Render the chart `external-secrets/external-secrets` in the version `3.0.0`, with the release name `eso` for the namespace `eso`. Save the manifests to `/tmp/eso.yaml`. The file must not contain a CRD. Do not install anything.
 
-Save the values of the current revision:
+<Solution>
 
-```bash
-helm get values web -n demo -o yaml > /tmp/web-values.yaml
-cat /tmp/web-values.yaml
-```
-
-For the last task, search the values of the chart for the setting of the CRDs:
+Render the chart once with the defaults and count the CRDs. They are in the output, so the chart keeps them in `templates/`, and you need a value:
 
 ```bash
 helm repo add external-secrets https://charts.external-secrets.io
 helm repo update
-helm show values external-secrets/external-secrets --version 3.0.0 | grep -i -B 1 '^installCRDs'
+helm template eso external-secrets/external-secrets --version 3.0.0 -n eso | grep -c 'kind: CustomResourceDefinition'
+helm show values external-secrets/external-secrets --version 3.0.0 | grep -i '^installCRDs'
 ```
 
 ```text
-# -- If set, install and upgrade CRDs through helm chart.
+25
 installCRDs: true
 ```
 
-Render the chart without them, then check that the file has no CRD and that no release `eso` exists:
+Switch it off and check the file:
 
 ```bash
 helm template eso external-secrets/external-secrets --version 3.0.0 -n eso --set installCRDs=false > /tmp/eso.yaml
@@ -333,22 +311,16 @@ grep -c 'kind: CustomResourceDefinition' /tmp/eso.yaml
 helm list -A
 ```
 
-`grep` prints `0`. If you render the chart with the default values, it prints `25`.
-
-Clean up with `helm uninstall web -n demo` and `kubectl delete namespace demo`.
+`grep` prints `0`, and `helm list` shows no release `eso`.
 
 </Solution>
 
 </Lab>
 
-<Callout type="exam">
-Three things cost points in Helm tasks. A missing `-n`: the release goes to the wrong namespace, or Helm reports that the release is not found. A missing `helm repo update`: the chart version in the task is not in your local index. A wrong chart version: read the task again and check with `helm list -n <namespace>`, where the `CHART` column shows the name and version. If a task says "do not install, only render", use `helm template`, redirect the output to the file that the task names, and read if the CRDs belong in it.
-</Callout>
-
 ## Summary
 
-- `helm repo add` and `helm repo update` prepare a classic repository. OCI charts are used directly with `oci://`.
-- `helm install <release> <chart>` with `--version`, `-n`, `--create-namespace`, `-f`, and `--set` creates revision 1. `--set` wins over `-f`, and `-f` wins over the chart defaults.
-- `helm list`, `helm status`, `helm get`, and `helm history` show what is installed.
-- `helm upgrade` creates a new revision, and `helm rollback` creates another revision with older content. Pass the full values file on every upgrade.
-- Helm 4 uses `--rollback-on-failure` (Helm 3: `--atomic`) and `--dry-run=client` or `--dry-run=server`.
+- `helm install <release> <chart>` with `--version`, `-n`, `--create-namespace`, and `-f` installs a chart with your values. `--set` wins over `-f`, and `-f` wins over the defaults of the chart.
+- `helm history` shows the revisions, and `helm get values` and `helm get manifest` show the content of one revision.
+- `helm rollback <release> <revision>` makes a new revision with the old content. The status `deployed` does not prove that a revision worked.
+- Pass the full values file at every upgrade. A single `--set` drops all other old values.
+- `helm template` saves the manifests to a file without a cluster. If the chart has its CRDs in `templates/`, only a value of the chart leaves them out.
