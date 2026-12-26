@@ -1,21 +1,21 @@
 ---
 title: Custom Resource và CRD
-description: Thêm resource type của riêng bạn vào Kubernetes API bằng CustomResourceDefinition, validate chúng bằng schema và quản lý custom object bằng kubectl.
+description: Tìm các resource type mà một tool đã thêm vào cluster, tạo object của chúng, và tự viết một CustomResourceDefinition nhỏ.
 ---
 
-**Custom resource** là một resource type không có sẵn trong bản cài Kubernetes mặc định. Bạn thêm nó bằng một **CustomResourceDefinition** (CRD). Sau đó API server lưu và phục vụ các object của bạn giống hệt cách nó phục vụ Pod và Deployment. Nhiều tool bạn cài vào cluster, ví dụ cert-manager hay Gateway API, đều mang theo CRD riêng.
+`kubectl get pods` chạy được vì API server biết kind `Pod`. Bạn có thể dạy nó thêm kind mới, ví dụ `Website` hay `Backup`. Các tool như cert-manager và Gateway API làm đúng việc này khi bạn cài chúng. Học xong bài này, bạn tìm được những kind mà một tool đã thêm, đọc được tài liệu của chúng, tạo được object và tự viết được một định nghĩa nhỏ.
 
-## CRD mở rộng API như thế nào
+## CRD thêm một kind vào API
 
-Các resource có sẵn như Pod được biên dịch sẵn trong `kube-apiserver`. Còn CRD là một object mà bạn tạo khi cluster đang chạy. Nó cho API server biết tên của resource type mới, API group và các version của nó, cùng schema của các object.
+**CustomResourceDefinition** (CRD) là một object mô tả kind mới. Nó giống lệnh `CREATE TABLE` trong database: CRD là bảng, còn mỗi object thuộc kind mới là một dòng. Các object này gọi là **custom resource**.
 
 <Diagram name="crd-new-endpoint" />
 
-Khi CRD được tạo, API server bắt đầu phục vụ một REST path mới cho từng version khai báo trong CRD. Bạn không phải restart hay cấu hình lại API server. Custom object có đủ các tính năng chuẩn của API: `kubectl`, RBAC, namespace, label, watch và lưu trữ trong `etcd`.
+Bạn tạo CRD khi cluster đang chạy và không phải restart component nào. Sau đó, kind mới dùng được như kind có sẵn: với `kubectl`, namespace, label và [RBAC](/learn/kubernetes/security/rbac). Các object được lưu trong etcd.
 
-## Viết một CustomResourceDefinition
+## CRD nhỏ nhất dùng được
 
-CRD sau định nghĩa một resource thuộc phạm vi namespace, có kind là `Website`:
+Một team muốn mô tả các website của mình bằng Kubernetes object. CRD sau thêm kind `Website`:
 
 ```yaml title="website-crd.yaml"
 apiVersion: apiextensions.k8s.io/v1
@@ -26,13 +26,11 @@ spec:
   group: demo.example.com
   scope: Namespaced
   names:
+    kind: Website
     plural: websites
     singular: website
-    kind: Website
     shortNames:
       - ws
-    categories:
-      - demo
   versions:
     - name: v1
       served: true
@@ -40,76 +38,30 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
-          required: ["spec"]
           properties:
             spec:
               type: object
-              required: ["image"]
               properties:
                 image:
                   type: string
                 replicas:
                   type: integer
-                  minimum: 1
-                  maximum: 10
-                  default: 1
-                tier:
-                  type: string
-                  enum: ["dev", "prod"]
-                  default: dev
-              x-kubernetes-validations:
-                - rule: "self.tier != 'prod' || self.replicas >= 2"
-                  message: "a prod website needs at least 2 replicas"
-            status:
-              type: object
-              properties:
-                replicas:
-                  type: integer
-                phase:
-                  type: string
-      subresources:
-        status: {}
-        scale:
-          specReplicasPath: .spec.replicas
-          statusReplicasPath: .status.replicas
-      additionalPrinterColumns:
-        - name: Image
-          type: string
-          jsonPath: .spec.image
-        - name: Replicas
-          type: integer
-          jsonPath: .spec.replicas
-        - name: Tier
-          type: string
-          jsonPath: .spec.tier
-        - name: Age
-          type: date
-          jsonPath: .metadata.creationTimestamp
 ```
 
 | Field | Ý nghĩa |
 | --- | --- |
-| `metadata.name` | Phải có dạng `<plural>.<group>`. |
-| `spec.group` | API group. Hãy dùng một domain mà bạn sở hữu. Object dùng `apiVersion: <group>/<version>`. |
-| `spec.scope` | `Namespaced` hoặc `Cluster`. |
-| `spec.names` | `kind` dùng trong manifest. `plural` dùng trong URL. `singular` và `shortNames` là các tên bổ sung cho `kubectl`. `categories` xếp resource vào một nhóm, ví dụ `kubectl get demo`. |
-| `spec.versions` | Mỗi version một mục. `served` bật hoặc tắt version đó trong API. Chỉ đúng một version có `storage: true`. |
-| `schema.openAPIV3Schema` | Cấu trúc của một object. API server từ chối object không khớp với schema. |
-| `x-kubernetes-validations` | Tùy chọn. Rule so sánh nhiều field với nhau. Phần [Validation](#validation-schema-default-và-cel-rule) giải thích nó. |
-| `subresources` | Bật các endpoint `/status` và `/scale`. |
-| `additionalPrinterColumns` | Các cột mà `kubectl get` hiển thị. |
+| `metadata.name` | Luôn là `<plural>.<group>`. API server từ chối tên khác. |
+| `group` | API group. Hãy dùng một domain mà bạn sở hữu, để không trùng group với tool khác. |
+| `scope` | `Namespaced` hoặc `Cluster`. |
+| `names` | `kind` dùng trong manifest. Các tên còn lại dùng trong lệnh `kubectl`. |
+| `versions` | Có ít nhất một version. `served: true` nghĩa là client dùng được version đó. Đúng một version có `storage: true`, và mọi object được lưu trong etcd ở version đó. |
+| `schema` | Các field của object và kiểu dữ liệu của chúng, ở đây là `spec.image` và `spec.replicas`. |
 
-Tạo CRD rồi chờ tới khi API server phục vụ nó:
+Tạo CRD rồi chờ tới khi API server phục vụ kind mới:
 
 ```bash
 kubectl apply -f website-crd.yaml
 kubectl wait --for=condition=Established crd/websites.demo.example.com
-```
-
-Kiểm tra rằng resource type mới đã tồn tại:
-
-```bash
-kubectl get crd websites.demo.example.com
 kubectl api-resources --api-group=demo.example.com
 ```
 
@@ -118,7 +70,43 @@ NAME       SHORTNAMES   APIVERSION            NAMESPACED   KIND
 websites   ws           demo.example.com/v1   true         Website
 ```
 
-`kubectl explain` đọc schema của CRD, nên lệnh này cũng dùng được với custom resource:
+## Tạo một object thuộc kind mới
+
+`apiVersion` của object là `<group>/<version>` lấy từ CRD:
+
+```yaml title="blog.yaml"
+apiVersion: demo.example.com/v1
+kind: Website
+metadata:
+  name: blog
+  namespace: demo
+spec:
+  image: nginx:1.29
+```
+
+```bash
+kubectl create namespace demo
+kubectl apply -f blog.yaml
+kubectl get websites -n demo
+kubectl get ws blog -n demo -o yaml
+kubectl get pods -n demo
+```
+
+Hai lệnh `get` đầu tiên cho thấy object của bạn. Lệnh cuối in ra `No resources found`, dù object có ghi tên một image nginx. CRD chỉ lưu dữ liệu. Phải có một chương trình theo dõi các object này và làm phần việc thật, ví dụ tạo Deployment. Chương trình đó gọi là **controller**, và bạn sẽ cài một controller trong bài [Operator](/learn/kubernetes/extending-kubernetes/operators).
+
+## Làm việc với một kind bạn chưa biết
+
+Trong kỳ thi và trong công việc, bạn thường không viết CRD. Bạn gặp một CRD đã có trong cluster và phải tạo object thuộc kind của nó. Chỉ cần ba lệnh.
+
+**1. Những kind nào đã được thêm?** Mọi CRD đều nằm trong danh sách này:
+
+```bash
+kubectl get crd
+```
+
+**2. Kind đó có những tên nào, và có thuộc namespace không?** `kubectl api-resources --api-group=<group>` cho biết điều này, như ở phần trên. Bạn lấy group từ tên của CRD: đó là phần đứng sau dấu chấm đầu tiên.
+
+**3. Object có những field nào?** `kubectl explain` đọc schema của CRD:
 
 ```bash
 kubectl explain website.spec
@@ -135,141 +123,184 @@ FIELD: spec <Object>
 DESCRIPTION:
     <empty>
 FIELDS:
-  image	<string> -required-
+  image	<string>
     <no description>
 
   replicas	<integer>
     <no description>
-
-  tier	<string>
-  enum: dev, prod
-    <no description>
 ```
 
-Mỗi mục có tên field, kiểu dữ liệu và mô tả lấy từ schema. `-required-` đánh dấu field bắt buộc, `enum` liệt kê các giá trị hợp lệ. Thêm `--recursive` để thấy mọi field lồng nhau cùng lúc, nhưng không có phần mô tả. Bạn có thể lưu output vào file, ví dụ `kubectl explain website.spec > website-spec.txt`.
+Sau mỗi field bắt buộc có dấu `-required-`. CRD này chưa có field nào như vậy. `kubectl explain website.spec.image` hiện một field. Thêm `--recursive` thì bạn thấy mọi field lồng nhau cùng lúc, nhưng không có phần mô tả. Nếu task yêu cầu lưu nội dung này, hãy ghi nó ra file: `kubectl explain website.spec > website-spec.txt`.
 
-## Tạo custom object
+Không có lệnh `kubectl create website`. Với custom resource, bạn luôn phải viết manifest.
 
-Custom object là một manifest bình thường mang group, version và kind do bạn định nghĩa:
+## Để API server kiểm tra giá trị
 
-```yaml title="blog.yaml"
-apiVersion: demo.example.com/v1
-kind: Website
+Tới giờ schema mới chỉ biết kiểu dữ liệu. Vì vậy API server chấp nhận cả giá trị vô lý. Lệnh cần `--type=merge`, vì custom resource không hỗ trợ kiểu patch mặc định của `kubectl`:
+
+```bash
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"replicas":-5}}'
+```
+
+```text
+website.demo.example.com/blog patched
+```
+
+Hãy thêm quy tắc vào schema. Các dòng được tô sáng là dòng mới, trong đó có thêm field `tier`:
+
+```yaml title="website-crd.yaml" {24,30-36}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
 metadata:
-  name: blog
-  namespace: demo
+  name: websites.demo.example.com
 spec:
-  image: nginx:1.29
+  group: demo.example.com
+  scope: Namespaced
+  names:
+    kind: Website
+    plural: websites
+    singular: website
+    shortNames:
+      - ws
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: ["image"]
+              properties:
+                image:
+                  type: string
+                replicas:
+                  type: integer
+                  minimum: 1
+                  maximum: 10
+                  default: 1
+                tier:
+                  type: string
+                  enum: ["dev", "prod"]
+                  default: dev
+```
+
+- `required` liệt kê những field mà object nào cũng phải có.
+- `minimum`, `maximum` và `enum` giới hạn giá trị.
+- `default` là giá trị được dùng khi thiếu field.
+
+Apply CRD. `kubectl replace` ghi lại object đúng như trong file, nên giá trị `-5` mất đi. Sau đó hãy thử gửi hai giá trị sai:
+
+```bash
+kubectl apply -f website-crd.yaml
+kubectl replace -f blog.yaml
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"replicas":-5}}'
+kubectl patch website blog -n demo --type=merge -p '{"spec":{"tier":"test"}}'
+kubectl get website blog -n demo -o jsonpath='{.spec}{"\n"}'
+```
+
+```text
+The Website "blog" is invalid: spec.replicas: Invalid value: -5: spec.replicas in body should be greater than or equal to 1
+The Website "blog" is invalid: spec.tier: Unsupported value: "test": supported values: "dev", "prod"
+{"image":"nginx:1.29","replicas":1,"tier":"dev"}
+```
+
+Cả hai thay đổi bị từ chối, và thông báo nêu rõ field nào sai. Dòng cuối cho thấy các giá trị default: `blog.yaml` chỉ ghi mỗi image.
+
+## Hiện thêm cột
+
+`kubectl get websites` chỉ hiện `NAME` và `AGE`. CRD có thể thêm cột. Hãy thêm đoạn sau vào cuối `website-crd.yaml`. Đoạn này thuộc version `v1` và nằm ngang cấp với `schema`:
+
+```yaml
+      additionalPrinterColumns:
+        - name: Image
+          type: string
+          jsonPath: .spec.image
+        - name: Replicas
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
 ```
 
 ```bash
-kubectl create namespace demo
-kubectl apply -f blog.yaml
+kubectl apply -f website-crd.yaml
 kubectl get websites -n demo
 ```
 
 ```text
-NAME   IMAGE        REPLICAS   TIER   AGE
-blog   nginx:1.29   1          dev    5s
+NAME   IMAGE        REPLICAS   AGE
+blog   nginx:1.29   1          2m
 ```
 
-API server đã tự điền `replicas: 1` và `tier: dev` từ các giá trị `default` trong schema. Mọi lệnh quen thuộc đều chạy được với tên plural, tên singular, kind hoặc short name:
+Mỗi `jsonPath` trỏ tới một giá trị trong object. Khi bạn tự khai báo cột, cột `AGE` biến mất nếu bạn không ghi cả nó vào danh sách.
 
-```bash
-kubectl get ws blog -n demo -o yaml
-kubectl describe website blog -n demo
-kubectl get demo -A
-```
+<More title="Các tính năng khác của CRD: status, scale, CEL rule và nhiều version">
 
-RBAC rule cho custom resource dùng group và tên plural, ví dụ `apiGroups: ["demo.example.com"]` và `resources: ["websites"]`. Xem bài [RBAC](/learn/kubernetes/security/rbac).
+Người viết operator dùng các tính năng này. Bạn gặp những tên sau khi đọc một CRD.
 
-## Validation: schema, default và CEL rule
+| Field | Tác dụng |
+| --- | --- |
+| `subresources.status` | Cho object một endpoint `/status` riêng. User ghi `spec`, còn controller ghi `status`. |
+| `subresources.scale` | Để `kubectl scale` và HorizontalPodAutoscaler dùng được với kind này. |
+| `x-kubernetes-validations` | Quy tắc viết bằng ngôn ngữ CEL, so sánh nhiều field với nhau, ví dụ `self.tier != 'prod' \|\| self.replicas >= 2`. |
+| `categories` | Xếp nhiều kind vào một nhóm để dùng với `kubectl get <category>`. |
+| `conversion` | Cho biết API server chuyển object giữa các version như thế nào. `None` chỉ đổi `apiVersion`. `Webhook` gọi một service để chuyển đổi các field. |
 
-Schema là bản cam kết của API. Mọi CRD thuộc `apiextensions.k8s.io/v1` đều cần một schema mà trong đó mỗi field có `type`. API server dùng schema theo ba cách:
+Một CRD có thể phục vụ nhiều version cùng lúc, ví dụ `v1beta1` và `v1`. Mỗi version có schema riêng. Mọi object đều được lưu ở version có `storage: true`. Bài [API Version và Deprecation](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) giải thích ý này cho các API có sẵn.
 
-- **Validation**: `required`, `enum`, `minimum`, `maximum`, `pattern` và các từ khóa tương tự khiến giá trị sai bị từ chối.
-- **Defaulting**: `default` gán giá trị khi field bị thiếu.
-- **Pruning**: field không có trong schema sẽ không được lưu. Theo mặc định, `kubectl` báo lỗi với field như vậy trước khi object được lưu.
+</More>
 
-Có những rule cần tới nhiều field cùng lúc. Bạn viết chúng bằng Common Expression Language (CEL) trong `x-kubernetes-validations`. Trong một rule, `self` là giá trị tại vị trí đặt rule. Rule trong CRD ví dụ so sánh hai field của `spec`. Hãy thử vi phạm nó:
+## Xóa object và CRD
 
-```bash
-kubectl patch website blog -n demo --type=merge -p '{"spec":{"tier":"prod"}}'
-```
-
-Output có dạng như sau:
-
-```text
-The Website "blog" is invalid: spec: Invalid value: a prod website needs at least 2 replicas
-```
-
-API server tự chạy các kiểm tra này trước khi lưu object. Bạn không cần webhook cho việc này. Validation rule ở mức stable từ v1.29.
-
-## Subresource và printer column
-
-**Status.** Với `subresources.status`, object có thêm một endpoint `/status` riêng. Lệnh update object thông thường bỏ qua thay đổi trong `.status`, còn lệnh update `/status` bỏ qua mọi phần khác. Nhờ vậy user quản lý `.spec`, controller quản lý `.status`, và mỗi bên có RBAC rule riêng.
-
-**Scale.** Với `subresources.scale`, object có thêm endpoint `/scale`. Khi đó `kubectl scale` và HorizontalPodAutoscaler đổi được số replica mà không cần biết schema của bạn:
-
-```bash
-kubectl scale website blog -n demo --replicas=3
-```
-
-HPA còn cần thêm field tùy chọn `labelSelectorPath` của scale subresource.
-
-**Printer column.** Nếu không có `additionalPrinterColumns`, `kubectl get` chỉ hiển thị `NAME` và `AGE`. Mỗi cột có `name`, `type` và `jsonPath` trỏ tới một vị trí trong object. Khi tự định nghĩa cột, bạn phải tự thêm `Age` nếu muốn giữ cột này. Cột có `priority: 1` chỉ hiện ra khi dùng `-o wide`.
-
-## CRD lưu dữ liệu, controller mới hành động
-
-Hãy nhìn lại object `blog`. Nó yêu cầu một image nginx và số replica, nhưng không có Pod nào chạy. CRD chỉ cho bạn một API để lưu và validate object. Phải có một chương trình watch các object này và thực hiện công việc: tạo Deployment, tạo Service và cập nhật `.status`. Chương trình đó là **controller**. CRD đi cùng controller của nó tạo thành operator pattern, chủ đề của bài [Operator](/learn/kubernetes/extending-kubernetes/operators).
-
-CRD không có controller vẫn hữu ích: nó là nơi lưu cấu hình có kiểu dữ liệu rõ ràng để các chương trình khác đọc.
-
-## Version và conversion
-
-API thay đổi theo thời gian. Một CRD có thể phục vụ nhiều version cùng lúc, ví dụ `v1beta1` và `v1`:
-
-- Mỗi version trong `spec.versions` có schema riêng và cờ `served` riêng.
-- Chỉ đúng một version là **storage version**. Object được ghi vào `etcd` theo version đó.
-- `spec.conversion.strategy` quy định cách API server chuyển đổi giữa các version. `None` (mặc định) chỉ đổi field `apiVersion`, nên hợp với các version có cùng schema. `Webhook` gọi một service do bạn vận hành để chuyển đổi object giữa các schema khác nhau.
-- Để ngừng dùng một version, trước hết hãy đặt `served: false`, migrate các object đã lưu, sau đó mới xóa version khỏi danh sách.
-
-Bài [API Version và Deprecation](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) giải thích những ý tương tự cho các API có sẵn.
-
-## Xóa CRD và finalizer
-
-<Callout type="warning" title="Xóa CRD là xóa luôn các object của nó">
-Khi bạn xóa một CustomResourceDefinition, API server gỡ endpoint và xóa mọi custom object thuộc type đó trong tất cả namespace. Nếu bạn tạo lại đúng CRD đó, nó bắt đầu từ trạng thái rỗng. Hãy backup các object trước, ví dụ bằng `kubectl get websites -A -o yaml`.
+<Callout type="warning" title="Xóa CRD là xóa luôn mọi object của nó">
+`kubectl delete crd` xóa mọi object thuộc kind đó trong tất cả namespace. Nếu bạn tạo lại CRD, nó không còn object nào. Hãy lưu các object trước, ví dụ bằng `kubectl get websites -A -o yaml > websites.yaml`.
 </Callout>
 
-Custom object hỗ trợ **finalizer** giống object có sẵn. Finalizer là một mục trong `metadata.finalizers` do controller thêm vào. Khi bạn xóa object, API server chỉ đặt `metadata.deletionTimestamp`. Controller dọn dẹp xong thì gỡ finalizer của mình, lúc đó object mới bị xóa.
+Đôi khi `kubectl delete` bị treo và object không mất đi. Lý do thường gặp là **finalizer**, một mục trong `metadata.finalizers`. Controller đặt nó vào để nói rằng: "hãy chờ tôi dọn dẹp xong". Khi đó Kubernetes chỉ đánh dấu object là đã xóa. Controller dọn dẹp rồi gỡ mục của mình, lúc này object mới mất hẳn.
 
-Nếu controller không chạy, không ai gỡ finalizer và object nằm mãi ở trạng thái `Terminating`. Khi đó việc xóa CRD hoặc xóa namespace cũng phải chờ theo. Hãy chạy lại controller nếu có thể. Giải pháp cuối cùng là tự gỡ finalizer, và chấp nhận rằng phần dọn dẹp sẽ không được thực hiện:
+Khi controller không chạy, không ai gỡ mục đó. Hãy thử với một finalizer mà không controller nào biết:
+
+```bash
+kubectl patch website blog -n demo --type=merge -p '{"metadata":{"finalizers":["demo.example.com/cleanup"]}}'
+kubectl delete website blog -n demo --wait=false
+kubectl get website blog -n demo -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{"\n"}'
+```
+
+```text
+2026-12-26T03:12:40Z ["demo.example.com/cleanup"]
+```
+
+Object đã có thời điểm xóa nhưng vẫn còn đó. Cách sửa tốt nhất là chạy lại controller. Nếu không thể, bạn tự gỡ finalizer. Khi đó phần dọn dẹp của controller sẽ không bao giờ được thực hiện:
 
 ```bash
 kubectl patch website blog -n demo --type=merge -p '{"metadata":{"finalizers":null}}'
+kubectl get websites -n demo
 ```
 
+Bây giờ danh sách đã rỗng. Khi một CRD hay một namespace xóa mãi không xong, thường là nó đang chờ một object như vậy.
+
 <Callout type="exam">
-Task trong kỳ thi thường dùng những resource bạn chưa từng gặp. Bạn không cần biết trước chúng. Dùng `kubectl get crd` để tìm type, `kubectl api-resources --api-group=<group>` để xem các tên và scope, và `kubectl explain <kind>.spec --recursive` để xem các field. Sau đó mới viết manifest. Tài liệu Kubernetes có một ví dụ CRD đầy đủ ở trang "Extend the Kubernetes API with CustomResourceDefinitions".
+Task hay dùng những kind bạn chưa từng thấy. Hãy chạy `kubectl get crd`, `kubectl api-resources --api-group=<group>` và `kubectl explain <kind>.spec --recursive`, rồi viết manifest. Nếu API server từ chối, hãy đọc thông báo: nó nêu tên field. Tài liệu Kubernetes có một ví dụ CRD đầy đủ ở trang "Extend the Kubernetes API with CustomResourceDefinitions".
 </Callout>
 
 ## Thực hành
 
-<Lab title="Tạo một CRD, một object và một printer column">
+<Lab title="Tạo một CRD, một object và các printer column">
 
-Hoàn thành các việc sau:
-
-1. Tạo CustomResourceDefinition `backups.demo.example.com` với group `demo.example.com`, kind `Backup`, tên plural `backups`, tên singular `backup` và short name `bk`. Resource thuộc phạm vi namespace. Version `v1` được phục vụ và là storage version.
-2. Schema có `spec.schedule` (string, bắt buộc) và `spec.retentionDays` (integer, nhỏ nhất là 1, mặc định là 7).
-3. Tạo một Backup tên `nightly` trong namespace `demo` với schedule `0 2 * * *`.
-4. Sửa CRD để `kubectl get backups` hiển thị hai cột `SCHEDULE` và `RETENTION`.
-5. Chứng minh rằng API server từ chối một Backup có `retentionDays: 0`.
+1. Tạo CustomResourceDefinition `backups.demo.example.com` với kind `Backup`, tên plural `backups`, tên singular `backup` và short name `bk`. Object thuộc về một namespace. Version `v1` được phục vụ và được dùng để lưu.
+2. `spec.schedule` là một chuỗi bắt buộc. `spec.retentionDays` là số nguyên, nhỏ nhất là 1, mặc định là 7.
+3. Tạo Backup `nightly` trong namespace `demo` với schedule `0 2 * * *`. Không ghi retention.
+4. Sửa CRD để `kubectl get backups` hiện hai cột `SCHEDULE` và `RETENTION`.
+5. Cho thấy API server từ chối `retentionDays: 0`.
 6. Lưu tài liệu của field `spec` thuộc kind Backup vào file `backup-spec.txt`.
 
 <Solution>
 
-Viết CRD. Không có lệnh `kubectl create crd`, vì vậy hãy copy một ví dụ từ tài liệu rồi chỉnh sửa:
+Viết CRD. `kubectl` không có lệnh nào tạo CRD, nên hãy copy một ví dụ trong tài liệu hoặc file `website-crd.yaml` rồi sửa:
 
 ```yaml title="backup-crd.yaml"
 apiVersion: apiextensions.k8s.io/v1
@@ -280,9 +311,9 @@ spec:
   group: demo.example.com
   scope: Namespaced
   names:
+    kind: Backup
     plural: backups
     singular: backup
-    kind: Backup
     shortNames:
       - bk
   versions:
@@ -306,13 +337,15 @@ spec:
                   default: 7
 ```
 
+`required: ["spec"]` từ chối object không có `spec`. Nếu thiếu dòng này, quy tắc cho `schedule` chỉ được kiểm tra khi object có `spec`.
+
 ```bash
 kubectl apply -f backup-crd.yaml
 kubectl wait --for=condition=Established crd/backups.demo.example.com
 kubectl api-resources --api-group=demo.example.com
 ```
 
-Tạo object:
+Tạo object. Namespace `demo` đã có từ phần trên:
 
 ```yaml title="nightly.yaml"
 apiVersion: demo.example.com/v1
@@ -325,14 +358,11 @@ spec:
 ```
 
 ```bash
-kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f nightly.yaml
 kubectl get bk -n demo
 ```
 
-Lệnh đầu tiên chạy được dù namespace đã có hay chưa. Nếu bạn đã tạo `demo` ở phần trên, lệnh in một warning về annotation `last-applied-configuration` bị thiếu. Đây là chuyện bình thường: `kubectl apply` tự thêm annotation đó.
-
-Thêm các printer column. Đặt đoạn sau vào trong version `v1`, ngang cấp với `schema`, rồi apply lại file:
+Thêm các cột vào cuối file, ngang cấp với `schema`:
 
 ```yaml
       additionalPrinterColumns:
@@ -354,29 +384,22 @@ NAME      SCHEDULE    RETENTION
 nightly   0 2 * * *   7
 ```
 
-Giá trị `7` lấy từ default trong schema. Bây giờ hãy thử validation bằng server-side dry run:
+Số `7` là giá trị default trong schema. Bây giờ hãy thử giá trị sai rồi lưu tài liệu:
 
 ```bash
-kubectl patch backup nightly -n demo --type=merge -p '{"spec":{"retentionDays":0}}' --dry-run=server
+kubectl patch backup nightly -n demo --type=merge -p '{"spec":{"retentionDays":0}}'
+kubectl explain backup.spec > backup-spec.txt
+cat backup-spec.txt
 ```
-
-API server từ chối thay đổi với thông báo có dạng như sau:
 
 ```text
 The Backup "nightly" is invalid: spec.retentionDays: Invalid value: 0: spec.retentionDays in body should be greater than or equal to 1
 ```
 
-Lưu tài liệu của field rồi kiểm tra file:
+Dọn dẹp. Object `nightly` mất cùng với CRD của nó:
 
 ```bash
-kubectl explain backup.spec > backup-spec.txt
-grep FIELD: backup-spec.txt
-```
-
-Dọn dẹp. Xóa CRD cũng xóa luôn các object của nó, ở đây là `nightly` và object `blog` trong bài:
-
-```bash
-kubectl delete crd backups.demo.example.com websites.demo.example.com --ignore-not-found
+kubectl delete crd backups.demo.example.com websites.demo.example.com
 kubectl delete namespace demo
 ```
 
@@ -386,8 +409,8 @@ kubectl delete namespace demo
 
 ## Tóm tắt
 
-- CRD thêm một resource type mới vào API ngay khi cluster đang chạy. API server phục vụ nó tại `/apis/<group>/<version>/...` và lưu các object trong `etcd`.
-- OpenAPI v3 schema validate object, gán default và loại bỏ field lạ. CEL rule trong `x-kubernetes-validations` kiểm tra quan hệ giữa các field.
-- Subresource `status`, `scale` và `additionalPrinterColumns` giúp custom object hoạt động trong `kubectl` giống object có sẵn.
-- CRD chỉ lưu dữ liệu. Cần có controller để xử lý các object.
-- Xóa CRD là xóa toàn bộ object của nó, còn finalizer chặn việc xóa cho tới khi controller gỡ nó đi.
+- CRD thêm một kind mới vào API ngay khi cluster đang chạy. Tên của CRD là `<plural>.<group>`, còn object của nó dùng `apiVersion` dạng `<group>/<version>`.
+- `kubectl get crd`, `kubectl api-resources --api-group=<group>` và `kubectl explain <kind>.spec` cho bạn đủ thông tin để viết object thuộc một kind chưa biết.
+- Schema kiểm tra giá trị bằng `required`, `minimum`, `maximum` và `enum`, và điền giá trị `default`. Printer column thay đổi output của `kubectl get`.
+- CRD chỉ lưu dữ liệu. Phải có controller xử lý các object.
+- Xóa CRD là xóa mọi object của nó. Finalizer giữ object lại cho tới khi controller gỡ mục của mình.

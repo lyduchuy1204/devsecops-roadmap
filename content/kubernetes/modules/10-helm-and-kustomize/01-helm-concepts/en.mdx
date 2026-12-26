@@ -1,107 +1,46 @@
 ---
 title: Helm Concepts
-description: Learn what Helm is, how charts, repositories, and releases fit together, what changed in Helm 4, and how to install the Helm client.
+description: Learn what a chart, a repository, and a release are, install Helm, and follow a first release from the package to the running Pods.
 ---
 
-Helm is the package manager for Kubernetes. It packs all manifests of an application into one unit called a **chart**, and it installs, upgrades, and rolls back that unit as one **release**. This lesson explains the concepts and installs the client. The next lesson uses it on a cluster.
+Helm is the package manager for Kubernetes. A package contains all manifests of one application, and one command installs it. After this lesson you know what a chart, a repository, and a release are, you have installed a first application with Helm, and you know what Helm did in the cluster. The next lesson uses Helm for the daily work: upgrades, rollbacks, and your own settings.
 
 ## Why a package manager
 
-One application on Kubernetes is rarely one manifest. It is a Deployment, a Service, a ConfigMap, a ServiceAccount, RBAC rules, and often an Ingress. You need the same set in several environments, with small differences: the image tag, the number of replicas, the host name.
+One application needs many manifests: a Deployment, a Service, a ConfigMap, a ServiceAccount, and often more. You need them for development and again for production, with small differences such as the number of replicas or the host name.
 
-Copying YAML files for each environment does not scale. The copies drift apart, and nobody knows which version runs where. Helm solves this in three ways:
+If you copy the files for each environment, the copies drift apart. After some months nobody knows which version runs where. With Helm:
 
-- **Templates and values.** The manifests are templates. The parts that change come from a values file.
-- **Versioned packages.** A chart has a version number, so you can install one exact version and share it.
-- **Release history.** Helm records every install and upgrade, so you can roll back to an earlier state with one command.
+- You keep one package. Only a short file with your settings is different for each environment.
+- Every package has a version number, so everyone installs the same thing.
+- Helm remembers every change, and one command brings the old state back.
 
-Kustomize solves the same problem without templates. See [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize) for the comparison.
+[Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize) solves the same problem in another way. You learn it at the end of this module.
 
 ## Chart, repository, release
 
-| Concept | What it is | Similar to |
+If you have used `apt` or `dnf`, you already know the idea:
+
+| Helm | What it is | In the world of `apt` |
 | --- | --- | --- |
-| Chart | A package: manifest templates, default values, and metadata | A `.deb` or `.rpm` package |
-| Repository | A place that stores and shares charts | An apt or dnf repository |
-| Release | One installed instance of a chart in a cluster, with a name that you choose | An installed package |
+| Chart | A package: manifests with placeholders (called **templates**), and default settings (called **values**) | A `.deb` file |
+| Repository | A server where charts are stored | An `apt` repository |
+| Release | One installation of a chart in a cluster | An installed package |
 
-You can install one chart many times in the same cluster. Each installation is a separate release with its own name and its own objects. For example, two releases `db-orders` and `db-users` can come from the same database chart.
+There is one difference to `apt`. You can install the same chart many times, and you give each installation its own name. For example, the releases `db-orders` and `db-users` are two databases from one chart.
 
-Every change to a release creates a new **revision**. The first install is revision 1. Each upgrade and each rollback adds 1.
-
-Charts come from two kinds of repositories:
-
-- **Classic chart repository.** An HTTP server with an `index.yaml` file and chart archives (`.tgz`). You register it with `helm repo add` and give it a local name.
-- **OCI registry.** The same kind of registry that stores container images. You point to the chart with an `oci://` address, and you do not run `helm repo add`. The Helm documentation recommends OCI registries for storing and sharing charts.
-
-[Artifact Hub](https://artifacthub.io/) is a search site that lists charts from many repositories. It is not a repository itself.
+The next diagram shows how these three belong together. `--set` and `-f` are two flags that pass your own values. You meet `--set` in this lesson and `-f` in the next one:
 
 <Diagram name="chart-to-release" />
 
-## Architecture: a client and nothing else
-
-Helm is one binary on your machine. It has no server part in the cluster. Helm 2 had an in-cluster component named Tiller, and Helm 3 removed it.
-
-Helm talks to `kube-apiserver` the same way `kubectl` does. It reads the same kubeconfig file and uses the current context, so it can do only what your user is allowed to do. See [Kubeconfig and contexts](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) and [RBAC](/learn/kubernetes/security/rbac). The flags `--kube-context` and `--namespace` (`-n`) select another context or namespace.
-
-Helm keeps the state of a release in the cluster, as Secrets in the namespace of the release. There is one Secret for each revision. In the next lesson you install a release `web`. After one upgrade, its Secrets look like this:
-
-```bash
-kubectl get secrets -n demo -l owner=helm
-```
-
-```text
-NAME                        TYPE                 DATA   AGE
-sh.helm.release.v1.web.v1   helm.sh/release.v1   1      12m
-sh.helm.release.v1.web.v2   helm.sh/release.v1   1      3m
-```
-
-Each Secret holds the chart, the values, and the rendered manifests of that revision. This has three results:
-
-- A release belongs to one namespace. `helm list` shows the releases of one namespace, and `helm list -A` shows all namespaces.
-- Any machine with Helm and access to the cluster sees the same releases. No release state is stored on your laptop.
-- A user who can read Secrets in the namespace can read the values of the release.
-
-## From chart to running objects
-
-<Diagram name="helm-install" />
-
-Helm merges the default values of the chart with your values. It passes the result to the template engine, which turns every file in `templates/` into a plain manifest. Then it saves the release record with the status `pending-install`, sends the manifests to the API server, and changes the status to `deployed` or `failed`.
-
-The cluster never sees a template. The API server receives normal objects, and the controllers handle them as described in [Cluster architecture](/learn/kubernetes/core-concepts/cluster-architecture).
-
-## Helm 4: what changed from Helm 3
-
-Helm 4.0 came out in November 2025. The current version is 4.3. Charts written for Helm 3 work without changes, and Helm 4 manages releases that Helm 3 created. Most commands are the same.
-
-The table is for people who used Helm 3, and for later reference. If you have never used Helm 3, remember only three rows: `--rollback-on-failure`, `--dry-run`, and `helm list`. The next lessons explain hooks, plugins, and how Helm writes objects.
-
-| Topic | Helm 3 | Helm 4 |
-| --- | --- | --- |
-| How objects are written | Client-side apply (three-way merge) | Server-side apply for new releases. A release that Helm 3 created keeps client-side apply unless you set `--server-side` |
-| Roll back on failure | `--atomic` | `--rollback-on-failure` |
-| Replace objects | `--force` | `--force-replace` |
-| Waiting | `--wait` is on or off | `--wait` takes a strategy: `watcher` (default when you write `--wait`), `legacy`, `hookOnly` (default without the flag) |
-| Dry run | `--dry-run` | `--dry-run=client` or `--dry-run=server` |
-| `helm list` | Shows deployed and failed releases, `-a` shows all | Shows releases in every status. The flag `-a` no longer exists |
-| OCI charts | Install by tag | Install by tag or by digest (`@sha256:...`) |
-| Registry login | Accepts a URL | `helm registry login` takes the host name only |
-| Plugins | One plugin system | New plugin system with CLI, getter, and post-renderer plugins. Helm 3 plugins still work |
-
-The old flags `--atomic`, `--force`, and `--dry-run` without a value still work in Helm 4, but they print a deprecation warning. Commands in this course use the Helm 4 form. They also work with Helm 3 unless the lesson says something else.
-
-<Callout type="note" title="Versions and support">
-Helm 3 receives only security fixes until 10 February 2027, then no updates at all. Each Helm release is built for a range of Kubernetes versions: the support policy lists Kubernetes 1.34 to 1.37 for Helm 4.3, and Helm gives no guarantee for a cluster that is newer than its client libraries. Use the newest Helm release when you move to a new Kubernetes version, and check the [version support policy](https://helm.sh/docs/topics/version_skew/).
-</Callout>
-
 ## Install Helm
 
-The Helm project publishes binary releases and an installer script. Packages in operating system package managers come from the community.
+If you did the lesson [Ingress](/learn/kubernetes/services-networking/ingress), you already have Helm. Check it with `helm version`. Otherwise use one of these ways:
 
 <Tabs labels={["Installer script", "Binary release", "Package managers"]}>
 <Tab>
 
-The script downloads the latest Helm 4 release and installs it in `/usr/local/bin`. Read the script before you run it.
+The script from the Helm project downloads the latest Helm 4 release and installs it in `/usr/local/bin`. It works on Linux, macOS, and WSL. Read the script before you run it.
 
 ```bash
 curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
@@ -112,7 +51,7 @@ chmod 700 get_helm.sh
 </Tab>
 <Tab>
 
-Pick a version on the [releases page](https://github.com/helm/helm/releases), then download, verify, and unpack it. This example installs v4.3.3 on Linux amd64.
+Choose a version on the [releases page](https://github.com/helm/helm/releases). Then download it, check it, and unpack it. This example installs v4.3.3 on Linux amd64.
 
 ```bash
 curl -fsSLO https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
@@ -125,7 +64,7 @@ sudo mv linux-amd64/helm /usr/local/bin/helm
 </Tab>
 <Tab>
 
-Use the line for your system. The apt repository for Debian and Ubuntu needs a signing key first: follow [Installing Helm](https://helm.sh/docs/intro/install/).
+Other people, not the Helm project, maintain these packages. Use the line for your system. For `apt`, follow [Installing Helm](https://helm.sh/docs/intro/install/), because it needs a signing key first.
 
 ```bash
 # macOS
@@ -144,88 +83,172 @@ sudo snap install helm --classic
 </Tab>
 </Tabs>
 
-Check the client and turn on shell completion:
+```bash
+helm version --short
+```
+
+```text
+v4.3.3+gcd79a89
+```
+
+This course uses Helm 4. Charts and releases from Helm 3 keep working with it.
+
+<More title="You know Helm 3, or you find Helm 3 on a machine">
+
+Most commands are the same. These are the differences that you notice:
+
+| Topic | Helm 3 | Helm 4 |
+| --- | --- | --- |
+| Undo a failed change | `--atomic` | `--rollback-on-failure` |
+| Replace objects | `--force` | `--force-replace` |
+| Dry run | `--dry-run` | `--dry-run=client` or `--dry-run=server` |
+| `helm list` | Shows only deployed and failed releases. `-a` shows all. | Shows all releases. The flag `-a` does not exist. |
+| Writing objects | Client-side apply | Server-side apply for new releases. A release from Helm 3 keeps the old way until you pass `--server-side=true`. |
+| `helm registry login` | Takes a URL | Takes only the host name |
+
+Helm 4 still accepts `--atomic`, `--force`, and `--dry-run` without a value, and prints a deprecation warning. Helm 3 gets only security fixes, and only until 10 February 2027. Each Helm version supports some Kubernetes versions, see the [version support policy](https://helm.sh/docs/topics/version_skew/).
+
+</More>
+
+## Your first release
+
+The chart `podinfo` is a small web application for tests. Register its repository under a name of your choice, download the list of its charts, and search in it:
 
 ```bash
-helm version
-source <(helm completion bash)
+helm repo add podinfo https://stefanprodan.github.io/podinfo
+helm repo update
+helm search repo podinfo
 ```
 
 ```text
-version.BuildInfo{Version:"v4.3.3", GitCommit:"cd79a8946f4c14b5c153fe988f14d0b2fe32f11c", GitTreeState:"clean", GoVersion:"go1.27.4", KubeClientVersion:"v1.37"}
+NAME              CHART VERSION   APP VERSION   DESCRIPTION
+podinfo/podinfo   7.1.0           7.1.0         Podinfo Helm chart for Kubernetes
 ```
 
-## Inside a chart
+`podinfo/podinfo` means: the chart `podinfo` from the repository that you called `podinfo`. Each chart has two versions. `CHART VERSION` is the version of the package, and `APP VERSION` is the version of the application inside. Here they are equal, but often they are not.
 
-A chart is a directory with a fixed layout. The directory name is the chart name.
+Now install the chart as a release with the name `web`:
+
+```bash
+helm install web podinfo/podinfo --version 7.1.0 -n demo --create-namespace --wait
+helm list -n demo
+kubectl get deployment,service,pods -n demo
+```
 
 ```text
-webapp/
-├── Chart.yaml           # name, version, appVersion, dependencies
-├── values.yaml          # default values for the templates
-├── values.schema.json   # optional: JSON Schema that checks the values
-├── charts/              # charts that this chart depends on
-├── crds/                # optional: CRDs as plain YAML, installed before the templates
-└── templates/           # manifest templates
-    ├── deployment.yaml
-    ├── service.yaml
-    ├── _helpers.tpl     # reusable template parts
-    └── NOTES.txt        # text that Helm prints after an install
+NAME   NAMESPACE   REVISION   UPDATED                                STATUS     CHART           APP VERSION
+web    demo        1          2026-12-25 09:14:03.512394 +0000 UTC   deployed   podinfo-7.1.0   7.1.0
 ```
 
-A template is a manifest with placeholders. The values fill them:
+One command created a Deployment and a Service, and their names start with the name of the release. `--wait` makes the command wait until the Pods are ready.
 
-```yaml title="values.yaml"
-replicaCount: 3
-image:
-  repository: nginx
-  tag: "1.30"
+## What Helm did
+
+<Diagram name="helm-install" />
+
+Helm is only a program on your machine. It has no server in the cluster. It downloads the chart, fills in the placeholders (this is called to **render** the chart), and sends normal manifests to the API server, as `kubectl apply` does. The cluster never sees a template. Helm also uses your kubeconfig, so it can do only what your user is allowed to do.
+
+You can read the manifests that Helm sent:
+
+```bash
+helm get manifest web -n demo | head -n 20
 ```
 
-```yaml title="templates/deployment.yaml (part)"
-spec:
-  replicas: {{ .Values.replicaCount }}
-  template:
-    spec:
-      containers:
-        - name: web
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+But how does `helm list` know the release? Helm stores its notes in the cluster, in a Secret next to the application:
+
+```bash
+kubectl get secrets -n demo -l owner=helm
 ```
 
-A chart has two version fields in `Chart.yaml`. `version` is the version of the chart itself, and you select it with `--version`. `appVersion` is the version of the application inside, for example the image tag. [Create Helm Charts](/learn/kubernetes/helm-and-kustomize/helm-create-charts) explains every file.
+```text
+NAME                        TYPE                 DATA   AGE
+sh.helm.release.v1.web.v1   helm.sh/release.v1   1      40s
+```
 
-## Find and read a chart
+The `v1` at the end is the **revision**. The installation is revision 1. Every upgrade and every rollback adds a revision and a Secret. Three things follow from this:
 
-These commands need no cluster. They only read a repository and a chart:
+- A release belongs to one namespace. Without `-n demo`, Helm does not find it. `helm list -A` shows the releases of all namespaces.
+- Your colleagues see the same releases, because nothing is stored on your laptop.
+- A user who can read the Secrets of the namespace can also read the settings of the release.
 
-| Command | What it does |
+Remove the release. All its objects and its history disappear, but the namespace stays:
+
+```bash
+helm uninstall web -n demo
+kubectl delete namespace demo
+```
+
+## Look inside a chart
+
+A chart is a folder with a fixed layout. Download the chart that you just installed:
+
+```bash
+helm pull podinfo/podinfo --version 7.1.0 --untar
+ls podinfo podinfo/templates
+```
+
+| File or folder | Content |
 | --- | --- |
-| `helm repo add <name> <url>` | Registers a chart repository under a name that you choose. |
-| `helm repo update` | Downloads the newest chart list of the registered repositories. |
-| `helm search repo <keyword>` | Searches the registered repositories. The columns `CHART VERSION` and `APP VERSION` show both versions. Add `--versions` to list the older ones too. |
-| `helm show chart <chart>` | Prints the `Chart.yaml` of the chart. |
-| `helm show values <chart>` | Prints the `values.yaml` of the chart. Every key in it is a setting that you can change. |
+| `Chart.yaml` | Name and versions of the chart |
+| `values.yaml` | The settings with their default values |
+| `templates/` | The manifests with placeholders |
+| `charts/` | Other charts that this chart needs. This chart has none. |
+| `crds/` | CRDs that Helm installs first. This chart has none. |
 
-`<chart>` has the form `<repository name>/<chart name>`, or it is an `oci://` address. An OCI chart needs no `helm repo add`. Add `--version` to select a chart version.
+Follow one setting through the chart. The default is in `values.yaml`, and the template has a placeholder with the same name:
+
+```bash
+grep -n '^replicaCount' podinfo/values.yaml
+grep -n 'replicas:' podinfo/templates/deployment.yaml
+helm template web podinfo --set replicaCount=3 | grep 'replicas:'
+```
+
+```text
+8:replicaCount: 1 # @schema type:[integer, string];minimum:0
+50:  replicas: {{ .Values.replicaCount }}
+  replicas: 3
+```
+
+`helm template` only renders the chart and prints the result. Here `podinfo` is the directory that you downloaded, and the command does not need a cluster. With `--set` you changed the setting, and `3` is in the manifest. This is the whole idea of Helm: the template stays the same, and only the values are different.
+
+To see the settings without a download, use `helm show`:
+
+```bash
+helm show values podinfo/podinfo --version 7.1.0 | head -n 20
+```
+
+## Two kinds of repositories
+
+The repository above is a normal web server with a list of charts. You register it with `helm repo add`.
+
+Many projects publish their charts in an **OCI registry** instead, the same kind of server that stores container images. For such a chart you write the full address, and `helm repo add` is not necessary:
+
+```bash
+helm show chart oci://ghcr.io/stefanprodan/charts/podinfo --version 7.1.0
+```
+
+[Artifact Hub](https://artifacthub.io/) is a search page for charts from many repositories. It does not store the charts itself. `helm search hub <word>` searches it from the command line.
+
+<Callout type="exam">
+In the CKA and CKAD exams you can open the Helm documentation at helm.sh/docs, but `helm <command> --help` is faster. Before you change a release, find it with `helm list -A`, and then pass `-n <namespace>` to every Helm command. Read `helm show values <chart>` to find the exact name of a setting.
+</Callout>
 
 ## Practice
 
-<Lab title="Install Helm and inspect a chart">
+<Lab title="Read a chart before you install it">
 
-You do not need a cluster for this lab.
+You will install Metrics Server with Helm in the next lesson. Find out how, but do not install anything now.
 
-1. Install Helm and print its version.
-2. Add the chart repository `https://kubernetes-sigs.github.io/metrics-server/` with the name `metrics-server`.
-3. Find the newest version of the chart `metrics-server` and the application version that it installs.
-4. Do not install the chart. Find the value that sets the number of replicas, and the value that adds extra command line arguments to the container.
-5. Print the `Chart.yaml` of the OCI chart `oci://ghcr.io/stefanprodan/charts/podinfo`, version `7.1.0`.
+1. Add the repository `https://kubernetes-sigs.github.io/metrics-server/` with the name `metrics-server`.
+2. Find the newest version of the chart `metrics-server`, and the version of the application in it.
+3. Find the setting for the number of replicas, and the setting that adds command line arguments to the container.
+4. Render the chart with 2 replicas for the namespace `kube-system`, and save the manifests to the file `metrics-server.yaml`. Which kinds of objects does the file contain?
 
 <Solution>
 
-Install Helm with one of the methods above, then:
+Add the repository and search in it:
 
 ```bash
-helm version --short
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
 helm repo update
 helm search repo metrics-server
@@ -236,9 +259,9 @@ NAME                            CHART VERSION   APP VERSION   DESCRIPTION
 metrics-server/metrics-server   3.14.0          0.9.0         Metrics Server is a scalable, efficient source ...
 ```
 
-`CHART VERSION` is the version of the package. `APP VERSION` is the version of Metrics Server that the chart installs.
+This time the two versions are different. For `--version` you need the chart version.
 
-Now read the default values of the chart:
+Read the settings:
 
 ```bash
 helm show values metrics-server/metrics-server | grep -E '^(replicas|args):'
@@ -249,28 +272,30 @@ replicas: 1
 args: []
 ```
 
-`replicas` sets the number of replicas, and `args` is a list of extra arguments. Read the whole file once to see the other settings.
+`replicas` is the number of replicas, and `args` is a list of more arguments. The names differ from chart to chart: podinfo calls it `replicaCount`.
 
-For the OCI chart, give the full address and the version:
+Render the chart and look at the kinds:
 
 ```bash
-helm show chart oci://ghcr.io/stefanprodan/charts/podinfo --version 7.1.0
+helm template metrics-server metrics-server/metrics-server -n kube-system --set replicas=2 > metrics-server.yaml
+grep 'replicas:' metrics-server.yaml
+grep '^kind:' metrics-server.yaml | sort | uniq -c
 ```
 
-`helm show readme` and `helm show all` work the same way.
+The file has nine objects of seven kinds. The Deployment and the Service run the application. ServiceAccount, ClusterRole, ClusterRoleBinding, and RoleBinding are for permissions. The APIService registers the API of Metrics Server. Remove the files of this lesson:
+
+```bash
+rm -r metrics-server.yaml podinfo
+```
 
 </Solution>
 
 </Lab>
 
-<Callout type="exam">
-The Helm documentation at helm.sh/docs is an allowed resource in CKA and CKAD, but `helm <command> --help` is faster. Before you change a release, find it with `helm list -A`, and pass `-n <namespace>` on every Helm command. Use `helm show values <chart>` to find the exact key before you write `--set`.
-</Callout>
-
 ## Summary
 
-- A chart is a package of manifest templates and default values. A repository stores charts. A release is one installed instance of a chart, and every change to it is a new revision.
-- Helm is a client only. It uses your kubeconfig and stores release state as Secrets in the namespace of the release.
-- Charts come from classic HTTP repositories (`helm repo add`) or from OCI registries (`oci://`).
-- Helm 4 runs Helm 3 charts and releases. It uses server-side apply for new releases and renames some flags, for example `--atomic` to `--rollback-on-failure`.
-- `helm show values` shows what you can configure in a chart before you install it.
+- A chart is a package with templates and default values. A repository stores charts. A release is one installation of a chart, with a name that you choose.
+- Helm runs only on your machine. It fills in the templates and sends normal manifests to the API server.
+- Helm stores the history of a release in Secrets in the namespace of the release, one for each revision. So pass `-n` to every command.
+- Charts come from a repository that you add with `helm repo add`, or from an OCI registry with an `oci://` address.
+- `helm show values` lists the settings of a chart, and `helm template` prints the finished manifests without a cluster.

@@ -1,91 +1,50 @@
 ---
 title: Operator
-description: Hiểu operator pattern, cài cert-manager làm operator ví dụ, dùng các custom resource của nó và tìm ra vì sao một custom resource chưa Ready.
+description: Hiểu operator pattern, cài cert-manager làm ví dụ, dùng custom resource của nó, đổi thiết lập của nó, và tìm ra vì sao một resource chưa ready.
 ---
 
-**Operator** là một controller quản lý ứng dụng thông qua custom resource. Nó chứa kiến thức của người vận hành ứng dụng đó: cách cài đặt, nâng cấp, backup và sửa lỗi. Bạn mô tả điều mình muốn trong một custom resource, còn operator làm phần việc còn lại.
+Trong bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds), bạn đã tạo một object `Website` và không có gì xảy ra. Khi đó còn thiếu controller. **Operator** mang theo cả hai phần: các CRD, và một controller xử lý object của chúng. Học xong bài này, bạn cài được một operator, dùng được nó, đổi được thiết lập của nó, và tìm ra lý do khi một object của nó mãi không ready.
 
-## Operator pattern
+## Một controller có kiến thức riêng
 
-Bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) đã cho thấy CRD chỉ lưu dữ liệu. Operator pattern bổ sung phần còn thiếu:
-
-- **CRD** định nghĩa API, ví dụ kind `Certificate`.
-- **Controller** watch các object thuộc kind đó và làm cho state thực tế khớp với object.
-
-Controller chạy một **reconcile loop**. Đây chính là vòng lặp mà các controller có sẵn dùng cho Deployment hay Job.
+Deployment controller biết cách chạy Pod. Controller của một operator thì hiểu riêng một ứng dụng hoặc một công việc, ví dụ cách gia hạn TLS certificate hay cách backup một database. Bạn ghi điều mình muốn vào một custom resource. Controller so sánh nó với state thực tế, làm phần việc còn thiếu, rồi bắt đầu lại:
 
 <Diagram name="reconcile-loop" />
 
-Vòng lặp chạy mỗi khi custom resource hoặc các object do operator quản lý thay đổi. Nếu bạn xóa một object được quản lý, operator tạo lại nó. Nếu công việc thất bại, operator ghi lý do vào `.status.conditions` và vào event, rồi thử lại sau.
+Vòng lặp này không bao giờ kết thúc. Nếu ai đó xóa một object do operator quản lý, operator tạo lại object đó. Nếu công việc thất bại, operator ghi lý do vào status và event của object bạn tạo, rồi thử lại sau.
 
-Một số operator bạn hay gặp:
+Ba operator bạn hay gặp:
 
-| Operator | Custom resource (ví dụ) | Tự động hóa việc gì |
+| Operator | Bạn tạo | Operator làm |
 | --- | --- | --- |
-| cert-manager | Issuer, ClusterIssuer, Certificate | Xin TLS certificate, lưu vào Secret và gia hạn chúng. |
-| Prometheus Operator | Prometheus, Alertmanager, ServiceMonitor, PrometheusRule | Chạy Prometheus và Alertmanager, dựng cấu hình của chúng từ các object. |
-| CloudNativePG | Cluster, Backup, ScheduledBackup | Chạy cluster PostgreSQL có replica, failover và backup. |
+| cert-manager | `Certificate` | Xin TLS certificate, lưu vào Secret, gia hạn nó |
+| Prometheus Operator | `Prometheus`, `ServiceMonitor` | Chạy Prometheus và viết cấu hình cho nó |
+| CloudNativePG | `Cluster`, `Backup` | Chạy PostgreSQL có replica, failover và backup |
 
-## Cách cài operator
+## Cài một operator
 
-Operator là một workload bình thường cộng thêm các phần mở rộng API. Có ba cách cài phổ biến:
-
-- **Manifest thuần**: một file YAML chứa mọi thứ, apply bằng `kubectl apply -f`.
-- **Helm chart**: các object giống như trên nhưng đóng gói thành chart, có values để tùy biến. Xem bài [Cài đặt và quản lý release với Helm](/learn/kubernetes/helm-and-kustomize/helm-install-and-manage).
-- **Operator Lifecycle Manager (OLM)**: một tool chạy trong cluster, cài và nâng cấp operator từ một catalog. OpenShift dùng nó theo mặc định.
-
-Dù cài bằng cách nào, cluster cũng có thêm cùng những loại object sau:
-
-| Object | Mục đích |
-| --- | --- |
-| CustomResourceDefinition | Các resource type mới. Chúng thuộc phạm vi cluster. |
-| Deployment | Các Pod của controller, thường nằm trong namespace riêng của operator. |
-| ServiceAccount, ClusterRole, Role và các binding | Quyền mà controller cần để watch custom resource và quản lý các object khác. |
-| Webhook configuration và một Service | Tùy chọn. Admission webhook validate hoặc gán default cho custom resource, conversion webhook chuyển đổi giữa các version của CRD. |
-
-<Callout type="warning" title="Operator có quyền rất rộng">
-Operator thường được cấp quyền trên toàn cluster, ví dụ đọc và ghi Secret ở mọi namespace. Chỉ cài operator từ nguồn bạn tin cậy, và đọc các RBAC rule trong manifest trước khi apply.
-</Callout>
-
-## Cài cert-manager
-
-cert-manager phù hợp để làm operator đầu tiên của bạn vì nó nhỏ và cho thấy kết quả chỉ sau vài giây. Bài này dùng bản v1.22.0. Hãy xem [trang cài đặt cert-manager](https://cert-manager.io/docs/installation/) để biết bản mới nhất.
-
-Hãy chọn một trong hai tab. Module tiếp theo dạy Helm chi tiết. Nếu bạn chưa dùng Helm, hãy chọn tab `kubectl apply`.
-
-<Tabs labels={["kubectl apply", "Helm"]}>
-<Tab>
-
-Manifest của bản phát hành chứa các CRD và mọi component:
+Phần lớn operator được phát hành dưới dạng một file YAML hoặc một Helm chart. Bài này dùng file của cert-manager v1.22.0. [Module tiếp theo](/learn/kubernetes/helm-and-kustomize/helm-concepts) giải thích Helm.
 
 ```bash
 kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
-```
-
-</Tab>
-<Tab>
-
-Chart được phát hành trên một OCI registry. Giá trị `crds.enabled=true` yêu cầu chart cài cả các CRD:
-
-```bash
-helm install \
-  cert-manager oci://quay.io/jetstack/charts/cert-manager \
-  --version v1.22.0 \
-  --namespace cert-manager \
-  --create-namespace \
-  --set crds.enabled=true
-```
-
-</Tab>
-</Tabs>
-
-Chờ tới khi ba Deployment ở trạng thái available, rồi xem những gì đã được cài:
-
-```bash
 kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=180s
-kubectl get pods -n cert-manager
+```
+
+Lệnh đầu tiên tạo khoảng 50 object. Chúng thuộc bốn nhóm, và gần như operator nào cũng có các nhóm này:
+
+| Object | Dùng để làm gì |
+| --- | --- |
+| CustomResourceDefinition | Các kind mới |
+| Deployment | Controller và các chương trình hỗ trợ nó, nằm trong namespace riêng |
+| ServiceAccount, ClusterRole, binding | Quyền của controller |
+| Webhook và một Service | Tùy chọn. Chúng kiểm tra custom resource của bạn trước khi API server lưu lại. |
+
+Xem các kind mới và các Pod:
+
+```bash
 kubectl get crd | grep cert-manager.io
 kubectl api-resources --api-group=cert-manager.io
+kubectl get pods -n cert-manager
 ```
 
 ```text
@@ -95,14 +54,15 @@ cert-manager-cainjector-577f6d9fd7-tr77l   1/1     Running   0          2m
 cert-manager-webhook-787858fcdb-nlzsq      1/1     Running   0          2m
 ```
 
-Pod `cert-manager` là controller. Pod `webhook` validate các custom resource. Pod `cainjector` đưa CA certificate vào các webhook configuration. Sau khi các Pod đã `Running`, webhook có thể cần thêm vài giây mới nhận request.
+Pod `cert-manager` là controller. Hai Pod còn lại hỗ trợ nó về phần webhook.
+
+<Callout type="warning" title="Operator có quyền rất rộng">
+Operator thường đọc và ghi object trên cả cluster. cert-manager đọc được mọi Secret. Chỉ cài operator từ nguồn mà bạn tin.
+</Callout>
 
 ## Dùng operator
 
-Bạn dùng operator bằng cách tạo các custom resource của nó. cert-manager cần hai object để cấp một certificate:
-
-- **Issuer** (thuộc namespace) hoặc **ClusterIssuer** (thuộc phạm vi cluster) mô tả ai ký certificate. Loại `selfSigned` không cần cấu hình gì thêm.
-- **Certificate** mô tả certificate bạn muốn và tên Secret dùng để lưu nó.
+Bạn cần một certificate cho Service `web`. cert-manager cần hai object. **Issuer** cho biết ai ký. Loại `selfSigned` không cần thiết lập gì thêm. **Certificate** cho biết bạn cần tên nào và kết quả được lưu vào Secret nào:
 
 ```yaml title="web-tls.yaml"
 apiVersion: cert-manager.io/v1
@@ -120,6 +80,7 @@ metadata:
   namespace: demo
 spec:
   secretName: web-tls
+  commonName: web.demo.svc.cluster.local
   dnsNames:
     - web.demo.svc.cluster.local
   issuerRef:
@@ -131,23 +92,22 @@ spec:
 kubectl create namespace demo
 kubectl apply -f web-tls.yaml
 kubectl wait --for=condition=Ready certificate/web-tls -n demo --timeout=60s
-kubectl get issuer,certificate -n demo
+kubectl get certificate,secret -n demo
 ```
 
-Giờ operator làm thay bạn phần việc mà bình thường bạn phải làm thủ công bằng `openssl`:
+```text
+NAME                                  READY   SECRET    AGE
+certificate.cert-manager.io/web-tls   True    web-tls   3s
+
+NAME             TYPE                DATA   AGE
+secret/web-tls   kubernetes.io/tls   3      3s
+```
+
+Bạn không hề tạo Secret này. Operator đã làm thay bạn các bước mà bạn từng làm bằng `openssl`:
 
 <Diagram name="certificate-to-secret" />
 
-Xem kết quả:
-
-```bash
-kubectl get secret web-tls -n demo -o jsonpath='{.type}{"\n"}'
-kubectl get secret web-tls -n demo -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -ext subjectAltName -dates
-```
-
-Secret có type `kubernetes.io/tls` với hai key `tls.crt` và `tls.key`. Bạn có thể mount nó vào Pod hoặc dùng trong Ingress như mọi TLS Secret khác (xem bài [Secret](/learn/kubernetes/configuration/secrets)).
-
-Bây giờ hãy quan sát reconcile loop. Xóa Secret rồi liệt kê lại sau vài giây:
+Bây giờ hãy xem vòng lặp hoạt động. Xóa Secret rồi xem lại sau vài giây:
 
 ```bash
 kubectl delete secret web-tls -n demo
@@ -155,139 +115,164 @@ sleep 5
 kubectl get secret web-tls -n demo
 ```
 
-cert-manager thấy Secret của Certificate bị mất và cấp một certificate mới. Nó cũng gia hạn certificate trước khi certificate hết hạn. Không ai phải nhớ ngày hết hạn nữa.
+Secret đã có lại. cert-manager thấy Secret của Certificate bị mất nên xin một certificate mới. Nó cũng làm như vậy để gia hạn certificate trước ngày hết hạn.
 
-## Cấu hình operator
+## Đổi thiết lập của operator
 
-Thiết lập của một operator nằm ở tối đa ba chỗ:
-
-- **Custom resource**: `spec` của từng object, ví dụ `spec.secretName`. Đây là chỗ bạn thay đổi thường xuyên nhất. Một số operator còn đọc thiết lập của chính nó từ một custom resource. Calico operator mà bạn đã cài trên [cluster kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster) đọc object `Installation`.
-- **Deployment của controller**: flag, environment variable, số replica và resource của chính operator.
-- **Helm values**: nếu bạn cài operator bằng Helm, hãy đổi value rồi chạy `helm upgrade`. Đừng sửa Deployment. Lần upgrade sau sẽ ghi đè thay đổi của bạn hoặc dừng lại vì conflict.
-
-Xem các flag của cert-manager controller:
+Có hai loại thiết lập. Operator làm gì cho **một object** thì nằm trong `spec` của object đó. Còn **bản thân operator** chạy thế nào thì nằm trong Deployment của controller, thường ở dạng flag:
 
 ```bash
-kubectl get deployment cert-manager -n cert-manager -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}'
+kubectl get deployment cert-manager -n cert-manager -o yaml | grep -A 6 'args:'
 ```
 
 ```text
---v=2
---cluster-resource-namespace=$(POD_NAMESPACE)
---leader-election-namespace=kube-system
---acme-http01-solver-image=quay.io/jetstack/cert-manager-acmesolver:v1.22.0
---max-concurrent-challenges=60
+      - args:
+        - --v=2
+        - --cluster-resource-namespace=$(POD_NAMESPACE)
+        - --leader-election-namespace=kube-system
+        - --acme-http01-solver-image=quay.io/jetstack/cert-manager-acmesolver:v1.22.0
+        - --max-concurrent-challenges=60
+        env:
 ```
 
-Mặc định, cert-manager giữ lại Secret khi bạn xóa Certificate của nó. Flag `--enable-certificate-owner-ref=true` đặt Certificate làm owner của Secret, nên Kubernetes xóa cả hai cùng lúc. Mở Deployment:
+Ví dụ: mặc định, Secret vẫn còn khi bạn xóa Certificate của nó. Với flag `--enable-certificate-owner-ref=true`, cả hai được xóa cùng nhau. Hãy mở Deployment và thêm flag này vào danh sách `args`:
 
 ```bash
 kubectl edit deployment cert-manager -n cert-manager
 ```
 
-Thêm flag vào danh sách `args` của container. Các flag khác giữ nguyên:
-
-```yaml
+```yaml {3}
         args:
         - --max-concurrent-challenges=60
         - --enable-certificate-owner-ref=true
 ```
 
-Sau đó chạy hai replica và chờ rollout:
+Deployment thay Pod bằng Pod mới. Controller trong Pod đó có thể cần tới một phút để bắt đầu làm việc. Sau đó nó ghi Certificate làm owner của Secret, trong field `metadata.ownerReferences`. Khi một owner bị xóa, Kubernetes xóa luôn các object của nó. Hãy chờ tới khi owner đã được ghi rồi xóa Certificate:
 
 ```bash
-kubectl scale deployment cert-manager -n cert-manager --replicas=2
 kubectl rollout status deployment cert-manager -n cert-manager
-kubectl get pods -n cert-manager
+kubectl wait --for=jsonpath='{.metadata.ownerReferences[0].kind}'=Certificate secret/web-tls -n demo --timeout=180s
+kubectl delete certificate web-tls -n demo
+sleep 5
+kubectl get secret -n demo
 ```
 
-Chỉ một trong hai Pod làm việc. Pod còn lại chờ tới khi Pod đầu tiên gặp sự cố. Chúng dùng một Lease để thống nhất ai là leader, giống như scheduler và controller manager. Leader mới cần tới nửa phút. Hãy chạy lại lệnh này cho tới khi cột `HOLDER` có tên một Pod:
+Secret cũng đã mất.
+
+Thay đổi của bạn chỉ nằm trong cluster. Khi bạn apply lại file của cert-manager, ví dụ để upgrade, các flag cũ sẽ quay lại. Vì vậy hãy lưu file đó về máy và sửa cả trong bản đã lưu. Nếu operator được cài từ Helm chart thì đừng sửa Deployment. Hãy đổi một value của chart rồi chạy `helm upgrade`.
+
+## Khi custom resource chưa ready
+
+Hãy tạo một Certificate có lỗi. Nó trỏ tới một Issuer không tồn tại:
+
+```yaml title="api-tls.yaml"
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api-tls
+  namespace: demo
+spec:
+  secretName: api-tls
+  commonName: api.demo.svc.cluster.local
+  dnsNames:
+    - api.demo.svc.cluster.local
+  issuerRef:
+    name: company-ca
+    kind: Issuer
+```
 
 ```bash
-kubectl get lease cert-manager-controller -n kube-system
+kubectl apply -f api-tls.yaml
+sleep 5
+kubectl get certificate -n demo
 ```
 
-Bây giờ kiểm tra owner của Secret. Lệnh in ra `Certificate`:
-
-```bash
-kubectl get secret web-tls -n demo -o jsonpath='{.metadata.ownerReferences[*].kind}{"\n"}'
+```text
+NAME      READY   SECRET    AGE
+api-tls   False   api-tls   5s
 ```
 
-Nếu bạn apply lại manifest của bản phát hành, ví dụ khi nâng cấp, `kubectl apply` ghi lại các flag cũ và một replica. Vì vậy hãy sửa cả bản manifest mà bạn đang giữ.
-
-## Kiểm tra và troubleshooting
-
-Khi một custom resource không hoạt động, hãy bắt đầu từ chính resource đó rồi đi dần tới controller.
+Hãy luôn tìm theo cùng một thứ tự: trước hết là object của bạn, rồi tới các object mà operator tạo ra từ nó, cuối cùng mới tới operator.
 
 <Steps>
 
-### Đọc status của custom resource
-
-Phần lớn operator thêm cột `READY` và ghi conditions cùng event:
+### Đọc status và event của object
 
 ```bash
-kubectl get certificate -n demo
-kubectl describe certificate web-tls -n demo
+kubectl describe certificate api-tls -n demo
 ```
 
-Đọc `Status.Conditions` (type, status, reason, message) và phần `Events` ở cuối.
+Phần cuối có các condition và event. Ở đây chúng chỉ cho biết certificate chưa tồn tại, và cert-manager đã tạo một CertificateRequest tên `api-tls-1`.
 
-### Lần theo các object do operator tạo
+### Lần theo các object của operator
 
-Event cho biết tên object kế tiếp trong chuỗi. Với cert-manager đó là CertificateRequest, và status của nó thường chứa lỗi thật sự:
+Lý do thật sự thường nằm ở object kế tiếp. Output khá dài, nên hãy tìm phần `Status`:
 
 ```bash
-kubectl get certificaterequest -n demo
-kubectl describe certificaterequest -n demo
-kubectl get events -n demo --sort-by=.lastTimestamp
+kubectl describe certificaterequest api-tls-1 -n demo
 ```
 
-Bạn cũng thấy một event `Warning` với reason `BadConfig`. Ở đây nó không phải là lỗi: Certificate này chỉ khai báo `dnsNames`, nên certificate self-signed có tên issuer rỗng. Khai báo `commonName` trong Certificate để không còn warning này.
+```text
+Status:
+  Conditions:
+    ...
+    Message:               Referenced "Issuer" not found: issuer.cert-manager.io "company-ca" not found
+    Reason:                Pending
+    Status:                False
+    Type:                  Ready
+```
 
-### Kiểm tra chính operator
+Issuer `company-ca` không tồn tại. Tên đúng là `selfsigned`. Hãy thay tên rồi apply lại manifest. Ở đây `sed` đổi nội dung trên đường gửi tới `kubectl`:
 
-Nếu status trống hoặc không thay đổi, có thể controller không chạy:
+```bash
+sed 's/company-ca/selfsigned/' api-tls.yaml | kubectl apply -f -
+kubectl wait --for=condition=Ready certificate/api-tls -n demo --timeout=60s
+```
+
+### Kiểm tra operator
+
+Nếu object của bạn không có status và cũng không có event nào, có lẽ controller không hoạt động. Hãy xem Pod và log của nó:
 
 ```bash
 kubectl get pods -n cert-manager
-kubectl logs -n cert-manager deployment/cert-manager --tail=50
+kubectl logs -n cert-manager deployment/cert-manager --tail=20
 ```
 
 </Steps>
 
-| Triệu chứng | Nguyên nhân có thể | Kiểm tra |
-| --- | --- | --- |
-| `no matches for kind "Certificate" in version "cert-manager.io/v1"` | Chưa cài CRD, hoặc manifest dùng một version mà CRD không phục vụ. | `kubectl get crd`, `kubectl api-resources --api-group=cert-manager.io` |
-| `failed calling webhook` khi tạo custom resource | Pod webhook của operator chưa sẵn sàng hoặc không truy cập được. | `kubectl get pods,endpointslices -n cert-manager` |
-| Object đã được tạo nhưng status vẫn trống | Controller không chạy hoặc bị crash. | `kubectl get pods`, `kubectl logs` trong namespace của operator |
-| Log của controller có `is forbidden` | ServiceAccount của operator thiếu RBAC rule. | `kubectl auth can-i list secrets -A --as=system:serviceaccount:cert-manager:cert-manager` |
-| Custom resource nằm mãi ở `Terminating` | Một finalizer đang chờ controller đã không còn. | `kubectl get <kind> <name> -o jsonpath='{.metadata.finalizers}'` |
+Những lỗi bạn gặp ở mọi operator:
 
-## Nâng cấp và gỡ operator
+| Bạn thấy gì | Lý do thường gặp |
+| --- | --- |
+| `no matches for kind "Certificate" in version "cert-manager.io/v1"` | CRD chưa được cài, hoặc mới được cài vài giây trước. Hãy chờ rồi apply lại. |
+| `failed calling webhook` | Pod webhook của operator chưa sẵn sàng. |
+| Object của bạn không có status. | Controller không chạy. |
+| Log của controller ghi `is forbidden`. | ServiceAccount của operator thiếu quyền. |
+| Object vẫn còn sau khi chạy `kubectl delete`. | Một [finalizer](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds) đang chờ controller không còn chạy. |
 
-CRD được dùng chung cho cả cluster, vì vậy hãy cẩn thận với chúng:
+## Gỡ operator
 
-- **Mỗi CRD group chỉ dùng một operator.** Hai bản cài của cùng một operator sẽ xung đột với nhau nếu cùng watch một tập object.
-- **Đọc ghi chú nâng cấp.** Bản phát hành mới có thể ngừng phục vụ một version cũ của custom resource. Hãy migrate manifest của bạn trước.
-- **Helm và CRD.** Helm cài CRD từ thư mục `crds/` của chart, nhưng không nâng cấp và không xóa chúng. Vì vậy các chart như cert-manager đưa CRD vào template và bật bằng một value như `crds.enabled`. Bài [Helm advanced](/learn/kubernetes/helm-and-kustomize/helm-advanced) trình bày chi tiết.
-- **Gỡ theo thứ tự ngược lại.** Xóa các custom resource khi controller còn chạy để nó kịp dọn dẹp xong. Sau đó gỡ operator. Xóa CRD sau cùng, và chỉ khi bạn không còn cần các object, vì thao tác này xóa mọi custom resource thuộc các type đó.
+Hãy làm ngược lại lúc cài: xóa custom resource trước, rồi gỡ operator, và xóa CRD sau cùng. Khi controller còn chạy, nó dọn dẹp được những gì nó đã tạo. Khi bạn xóa các CRD, mọi object của chúng trong tất cả namespace cũng mất.
 
-Với cert-manager, `kubectl delete -f` dùng manifest của bản phát hành sẽ xóa cả CRD, kéo theo mọi Certificate và Issuer. `helm uninstall` thì giữ lại CRD.
+File của cert-manager có chứa các CRD. Vì vậy `kubectl delete -f` với file này cũng xóa mọi Certificate và Issuer trong cluster.
 
-## Tự viết operator
+<More title="Các cách khác để cài operator, và cách viết một operator">
 
-Bạn viết operator khi không có operator nào phù hợp với ứng dụng của mình. Chương trình nào nói chuyện được với Kubernetes API cũng có thể làm controller. Phần lớn operator được viết bằng Go với **Kubebuilder** hoặc **Operator SDK**. Cả hai đều sinh sẵn cấu trúc project, manifest CRD từ Go type, RBAC rule và hàm reconcile để bạn viết phần xử lý. Các ngôn ngữ khác cũng có thư viện, ví dụ Kopf cho Python và Java Operator SDK. Trang [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) trong tài liệu Kubernetes liệt kê các thư viện này.
+Operator Lifecycle Manager (OLM) là một tool chạy trong cluster, cài và upgrade operator từ một catalog. OpenShift dùng nó theo mặc định.
+
+Bạn viết operator khi không có operator nào hợp với ứng dụng của mình. Phần lớn operator được viết bằng Go với **Kubebuilder** hoặc **Operator SDK**. Cả hai sinh sẵn project, các CRD và các RBAC rule, còn bạn viết vòng lặp. Trang [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) liệt kê thư viện cho các ngôn ngữ khác. Các kỳ thi không hỏi phần này.
+
+</More>
 
 <Callout type="exam">
-Trong kỳ thi bạn cài, cấu hình và dùng operator chứ không viết operator. Các bước thường gặp: apply một manifest hoặc cài một Helm chart, liệt kê các type mới bằng `kubectl get crd` và `kubectl api-resources`, đọc field bằng `kubectl explain`, đổi một flag hoặc Helm value của operator, tạo một custom resource, rồi đọc `kubectl describe` để biết vì sao nó chưa Ready. CRD mới không được phục vụ ngay lập tức. Nếu `kubectl apply` báo `no matches for kind`, hãy chờ vài giây rồi apply lại.
+Trong kỳ thi bạn cài, cấu hình và dùng operator. Các bước thường gặp: apply một file hoặc cài một chart, liệt kê kind mới bằng `kubectl get crd` và `kubectl api-resources`, đọc field bằng `kubectl explain`, tạo một custom resource, rồi đọc `kubectl describe` nếu nó chưa ready.
 </Callout>
 
 ## Thực hành
 
-<Lab title="Cài một operator và sửa một custom resource chưa Ready">
+<Lab title="Sửa một custom resource và đổi thiết lập của operator">
 
-1. Cài cert-manager v1.22.0 từ manifest của bản phát hành nếu cluster chưa có. Chờ tới khi mọi Deployment của nó ở trạng thái available.
-2. Tạo namespace `lab` và apply manifest sau:
+cert-manager v1.22.0 từ phần trên vẫn đang chạy. Nếu không, hãy cài lại. Tạo trạng thái ban đầu:
 
 ```yaml title="lab-cert.yaml"
 apiVersion: cert-manager.io/v1
@@ -300,68 +285,46 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: api-tls
+  name: shop-tls
   namespace: lab
 spec:
-  secretName: api-tls
+  secretName: shop-tls
+  commonName: shop.lab.svc.cluster.local
   dnsNames:
-    - api.lab.svc.cluster.local
+    - shop.lab.svc.cluster.local
   issuerRef:
     name: lab-selfsigned
 ```
 
-3. Certificate `api-tls` không chuyển sang Ready. Hãy tìm nguyên nhân, sửa manifest và bảo đảm Secret `api-tls` tồn tại trong namespace `lab`.
-4. Đổi cấu hình controller của cert-manager: nó chạy với hai replica và ghi log chi tiết hơn. Muốn vậy, flag `--v` phải có giá trị `4`.
-
-<Solution>
-
-Cài operator và chờ nó sẵn sàng:
-
-```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
-kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=180s
-```
-
-Apply manifest và xem Certificate:
-
 ```bash
 kubectl create namespace lab
 kubectl apply -f lab-cert.yaml
+```
+
+1. Certificate `shop-tls` không chuyển sang ready. Hãy tìm lý do và sửa Certificate. Không tạo thêm issuer nào. Secret `shop-tls` phải tồn tại trong namespace `lab`.
+2. Controller của cert-manager phải chạy với hai replica và ghi log chi tiết hơn. Muốn vậy, flag `--v` phải có giá trị `4`.
+
+<Solution>
+
+Certificate chưa ready, và CertificateRequest cho thấy lý do:
+
+```bash
 kubectl get certificate -n lab
+kubectl describe certificaterequest shop-tls-1 -n lab
 ```
 
 ```text
-NAME      READY   SECRET    AGE
-api-tls   False   api-tls   30s
+    Message:               Referenced "Issuer" not found: issuer.cert-manager.io "lab-selfsigned" not found
 ```
 
-Event của Certificate cho biết cert-manager đã tạo một CertificateRequest. Lần theo chuỗi:
+cert-manager tìm một **Issuer** trong namespace `lab`. Manifest lại tạo một **ClusterIssuer**, loại không thuộc namespace nào. Hãy đọc tài liệu của phần tham chiếu này:
 
 ```bash
-kubectl describe certificate api-tls -n lab
-kubectl describe certificaterequest -n lab
-```
-
-CertificateRequest cho thấy nguyên nhân. Output có dạng như sau:
-
-```text
-Status:
-  Conditions:
-    Message:  Referenced "Issuer" not found: issuer.cert-manager.io "lab-selfsigned" not found
-    Reason:   Pending
-    Status:   False
-    Type:     Ready
-```
-
-cert-manager tìm một **Issuer** tên `lab-selfsigned` trong namespace `lab`, nhưng manifest lại tạo một **ClusterIssuer**. Kiểm tra cả hai:
-
-```bash
-kubectl get issuer -n lab
-kubectl get clusterissuer
+kubectl get issuer,clusterissuer -A
 kubectl explain certificate.spec.issuerRef
 ```
 
-`issuerRef.kind` có giá trị mặc định là `Issuer`. Thêm kind vào Certificate:
+Manifest thiếu field `kind`, và khi thiếu nó, cert-manager dùng `Issuer`. Hãy thêm dòng cuối:
 
 ```yaml
   issuerRef:
@@ -369,30 +332,28 @@ kubectl explain certificate.spec.issuerRef
     kind: ClusterIssuer
 ```
 
-Apply lại file và kiểm tra:
-
 ```bash
 kubectl apply -f lab-cert.yaml
-kubectl wait --for=condition=Ready certificate/api-tls -n lab --timeout=60s
-kubectl get secret api-tls -n lab
+kubectl wait --for=condition=Ready certificate/shop-tls -n lab --timeout=60s
+kubectl get secret shop-tls -n lab
 ```
 
-Certificate giờ đã `Ready`, và Secret `api-tls` có type `kubernetes.io/tls`.
-
-Đổi flag `--v=2` thành `--v=4` trong Deployment, rồi scale:
+Với phần hai, đổi `--v=2` thành `--v=4` trong Deployment rồi scale nó:
 
 ```bash
 kubectl edit deployment cert-manager -n cert-manager
 kubectl scale deployment cert-manager -n cert-manager --replicas=2
 kubectl rollout status deployment cert-manager -n cert-manager
-kubectl get deployment cert-manager -n cert-manager -o yaml | grep -e '--v='
+kubectl get deployment cert-manager -n cert-manager -o yaml | grep -A 1 ' args:'
 kubectl get pods -n cert-manager
 ```
 
-Dọn dẹp. Xóa custom resource trước, rồi mới xóa operator cùng các CRD của nó:
+Chỉ một trong hai Pod làm việc. Pod kia chờ, và làm thay khi Pod đầu gặp sự cố.
+
+Dọn dẹp theo đúng thứ tự: custom resource trước, rồi tới operator cùng các CRD của nó:
 
 ```bash
-kubectl delete namespace lab demo --ignore-not-found
+kubectl delete namespace lab demo
 kubectl delete clusterissuer lab-selfsigned
 kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
 ```
@@ -403,9 +364,8 @@ kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download
 
 ## Tóm tắt
 
-- Operator là CRD cộng với một controller reconcile các custom resource. Nó tự động hóa công việc của người vận hành ứng dụng.
-- Một bản cài operator mang theo CRD, Deployment của controller, các object RBAC và thường có cả webhook. Bạn cài bằng manifest thuần, Helm chart hoặc OLM.
-- Bạn dùng operator thông qua custom resource của nó. `kubectl api-resources` và `kubectl explain` cho biết bạn tạo được những gì.
-- Muốn cấu hình chính operator, hãy sửa Deployment của controller hoặc Helm values của nó.
-- Khi troubleshooting, đọc conditions và event của custom resource, lần theo các object do operator tạo, rồi kiểm tra Pod và log của controller.
-- Xóa CRD là xóa mọi custom resource của nó. Hãy xóa custom resource trước, rồi gỡ operator, và xóa CRD sau cùng.
+- Operator gồm các CRD và một controller. Bạn tạo custom resource, còn controller làm phần việc trong một vòng lặp không ngừng.
+- Một bản cài đặt mang theo CRD, Deployment, các object RBAC và thường có webhook. Nó là một file YAML hoặc một Helm chart.
+- Thiết lập cho một object nằm trong `spec` của object đó. Thiết lập của operator là flag trong Deployment của nó, hoặc là value nếu nó được cài từ Helm chart.
+- Khi một object chưa ready, hãy đọc status và event của nó, rồi tới các object mà operator tạo ra từ nó, rồi tới log của operator.
+- Xóa custom resource trước, rồi gỡ operator, và xóa CRD sau cùng.
