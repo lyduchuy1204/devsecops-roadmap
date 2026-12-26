@@ -1,171 +1,212 @@
 ---
 title: API Version và Deprecation
-description: Đọc API group và version, biết API alpha, beta, stable tồn tại bao lâu, tìm API deprecated trong cluster và migrate manifest trước khi nâng cấp.
+description: Sửa một manifest dùng API version đã bị gỡ, biết một version tồn tại bao lâu, và tìm xem ai còn dùng version cũ trước khi upgrade.
 ---
 
-Kubernetes API thay đổi qua mỗi bản phát hành. Version mới của một API xuất hiện, version cũ bị deprecated rồi bị gỡ bỏ. Một manifest chạy tốt năm ngoái có thể bị lỗi `no matches for kind` sau khi nâng cấp. Bài này giải thích API version hoạt động ra sao, những quy tắc nào bảo vệ bạn, và cách tìm rồi sửa các API version cũ.
+Một manifest chạy tốt nhiều năm có thể lỗi sau khi bạn upgrade cluster, vì Kubernetes đã gỡ API version mà nó dùng. Học xong bài này, bạn sửa được manifest như vậy, nhìn tên version là biết nó tồn tại bao lâu, và tìm được các version cũ trước khi lần upgrade làm hỏng thứ gì.
 
-Curriculum CKA không nêu phần này. Nếu bạn chỉ thi CKA, bạn có thể đọc sau. Chỉ cần nhớ `kubectl api-resources` và `kubectl explain`, vì hai lệnh này có ích trong mọi kỳ thi.
+Curriculum CKA không nêu chủ đề này, nhưng curriculum CKAD thì có. Nếu bạn chỉ thi CKA, bạn có thể đọc bài này sau.
 
-## Group và version
+## Một manifest cũ bị lỗi
 
-Mọi object đều có field `apiVersion` dạng `<group>/<version>`:
+Một đồng nghiệp gửi cho bạn file sau, lấy từ một dự án cũ:
 
-| `apiVersion` | Group | Version | REST path |
-| --- | --- | --- | --- |
-| `v1` | core (không có tên) | `v1` | `/api/v1` |
-| `apps/v1` | `apps` | `v1` | `/apis/apps/v1` |
-| `networking.k8s.io/v1` | `networking.k8s.io` | `v1` | `/apis/networking.k8s.io/v1` |
-| `resource.k8s.io/v1` | `resource.k8s.io` | `v1` | `/apis/resource.k8s.io/v1` |
-
-Core group là group cũ từ những bản đầu tiên. Nó không có tên trong `apiVersion`, nên Pod, Service và ConfigMap dùng `apiVersion: v1`. Mọi resource khác nằm trong các group có tên.
-
-Kubernetes đánh version ở cấp group chứ không theo từng field. Một group có thể phục vụ nhiều version cùng lúc, ví dụ `v1beta1` và `v1`. Chúng là các cách thể hiện khác nhau của cùng một dữ liệu đã lưu. Nếu bạn tạo object bằng `v1beta1`, bạn vẫn đọc và cập nhật được nó bằng `v1`. API server tự chuyển đổi giữa các version.
-
-## Các mức ổn định
-
-Tên version cho biết API ổn định tới đâu:
-
-| Mức | Ví dụ | Bật mặc định | Cam kết |
-| --- | --- | --- | --- |
-| Alpha | `v1alpha1` | Không | Có thể thay đổi hoặc biến mất ở bất kỳ bản nào mà không báo trước. Chỉ dùng trong cluster thử nghiệm ngắn hạn. |
-| Beta | `v1beta1` | Không, với beta API ra đời từ v1.22 | Đã được kiểm thử kỹ. Schema vẫn có thể đổi ở version sau. Một beta version chỉ tồn tại trong thời gian giới hạn. |
-| Stable (GA) | `v1`, `v2` | Có | Luôn có mặt trong mọi bản phát hành tương lai của Kubernetes v1. |
-
-Với beta version, hãy nhớ số 3. Một beta version bị deprecated muộn nhất 3 minor release sau khi xuất hiện, và bị gỡ 3 minor release sau khi bị deprecated. Nếu 3 bản phát hành ra đời trong chưa đầy 9 tháng thì thời hạn là 9 tháng. Ví dụ: `flowcontrol.apiserver.k8s.io/v1beta3` xuất hiện ở v1.26, bị deprecated ở v1.29 và bị gỡ ở v1.32.
-
-Các beta API có từ trước v1.22 được bật mặc định. Đó là lý do nhiều cluster dùng beta version như `extensions/v1beta1` trong production rồi bị lỗi khi version đó bị gỡ. Ngày nay một beta API mới phải được bật bằng flag `--runtime-config` của `kube-apiserver`, ví dụ `--runtime-config=storage.k8s.io/v1beta1=true`.
-
-<Diagram name="api-version-life" />
-
-## Deprecation policy
-
-[Deprecation policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/) đặt ra các quy tắc cố định cho API có sẵn. Những quy tắc quan trọng trong công việc hằng ngày:
-
-- Một phần tử của API chỉ được gỡ bằng cách ra version mới của API group. Một field không bao giờ biến mất khỏi `apps/v1`.
-- Object phải chuyển qua lại được giữa các version trong cùng một bản phát hành mà không mất dữ liệu.
-- Một version chỉ được thay bằng version ổn định ít nhất ngang bằng. Beta API có thể thay alpha API, không bao giờ thay GA API.
-- GA version có thể bị đánh dấu deprecated, nhưng không bị gỡ trong Kubernetes v1.
-- Beta version tuân theo quy tắc 3 bản phát hành ở trên. Alpha version có thể bị gỡ ở bất kỳ bản nào.
-- Preferred version và storage version của một group chỉ chuyển sang version mới sau khi đã có một bản phát hành hỗ trợ cả version cũ lẫn mới. Nhờ vậy bạn rollback được một bản.
-
-Deprecated không giống removed. Version deprecated vẫn hoạt động, và API server gửi cảnh báo kèm mỗi request. Version removed thì không còn được phục vụ nữa.
-
-## Tìm các API version của cluster
-
-Các lệnh sau cho biết cluster đang phục vụ những gì:
+```yaml title="legacy-ingress.yaml"
+apiVersion: networking.k8s.io/v1beta1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  rules:
+    - host: web.example.com
+      http:
+        paths:
+          - path: /
+            backend:
+              serviceName: web
+              servicePort: 80
+```
 
 ```bash
-kubectl api-versions
-kubectl api-resources
-kubectl api-resources --api-group=networking.k8s.io
-kubectl explain ingress
-kubectl explain cronjob --api-version=batch/v1
-```
-
-- `kubectl api-versions` liệt kê mọi `group/version` đang được phục vụ.
-- `kubectl api-resources` liệt kê từng resource kèm short name, `APIVERSION` ưu tiên và kind, đồng thời cho biết resource có thuộc phạm vi namespace hay không.
-- `kubectl explain` ghi version mà nó dùng ở dòng `VERSION` đầu output. `--api-version` chọn một version khác đang được phục vụ.
-
-Khi một group phục vụ nhiều version, một trong số đó là **preferred version**. `kubectl` dùng version này khi bạn không ghi version, ví dụ trong `kubectl get ingress`. Bạn xem được preferred version qua discovery:
-
-```bash
-kubectl get --raw /apis/autoscaling | grep -o '"preferredVersion":{[^}]*}'
+kubectl apply -f legacy-ingress.yaml
 ```
 
 ```text
-"preferredVersion":{"groupVersion":"autoscaling/v2","version":"v2"}
-```
-
-**Storage version** là version mà API server dùng để ghi object vào `etcd`. Với custom resource, `status.storedVersions` của CRD liệt kê mọi version từng được dùng để lưu. Xem bài [Custom Resource và CRD](/learn/kubernetes/extending-kubernetes/custom-resources-and-crds).
-
-## Deprecation biểu hiện như thế nào
-
-**Cảnh báo.** Khi bạn dùng một version deprecated, API server thêm cảnh báo vào response và `kubectl` in nó ra. Nội dung gồm version cũ, bản phát hành sẽ gỡ nó và version thay thế:
-
-```text
-Warning: batch/v1beta1 CronJob is deprecated in v1.21+, unavailable in v1.25+; use batch/v1 CronJob
-```
-
-Dùng `kubectl apply --warnings-as-errors` trong CI pipeline để build thất bại khi gặp những cảnh báo như vậy.
-
-**Lỗi sau khi nâng cấp.** Từ bản phát hành gỡ version cũ trở đi, API server không còn nhận ra version đó. `kubectl apply` báo lỗi trước khi gửi object, với thông báo có dạng như sau:
-
-```text
-error: resource mapping not found for name: "web" namespace: "demo" from "ingress.yaml": no matches for kind "Ingress" in version "extensions/v1beta1"
+error: resource mapping not found for name: "web" namespace: "" from "legacy-ingress.yaml": no matches for kind "Ingress" in version "networking.k8s.io/v1beta1"
 ensure CRDs are installed first
 ```
 
-Các object trong cluster không bị mất. Chúng đã được lưu và vẫn được phục vụ qua version mới. Chỉ manifest, Helm chart và chương trình dùng version cũ mới bị lỗi.
+Kind `Ingress` vẫn còn. Nhưng cluster không còn biết version `v1beta1` nữa, vì Kubernetes v1.22 đã gỡ nó.
 
-## Tìm chỗ dùng API deprecated trong cluster
+## Sửa manifest
 
-Trước khi nâng cấp, hãy tìm xem ai còn dùng version cũ:
-
-- **Metric.** `kube-apiserver` cung cấp metric stable `apiserver_requested_deprecated_apis`. Metric có một series cho mỗi version deprecated mà client đã gọi, với các label `group`, `version`, `resource` và `removed_release`.
+**1. Tìm version mà cluster đang phục vụ.** Hãy xem cột `APIVERSION`:
 
 ```bash
-kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis
+kubectl api-resources --api-group=networking.k8s.io
 ```
 
-- **Audit log.** Nếu bật auditing, các request tới version deprecated được gắn annotation `k8s.io/deprecated: "true"` và `k8s.io/removed-release`. Audit event cũng ghi tên user, nhờ đó bạn tìm ra tool nào gửi request.
-- **Mã nguồn của bạn.** Tìm trong manifest, Helm chart và file Kustomize trên Git những giá trị `apiVersion` có trong [Deprecated API Migration Guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/).
+```text
+NAME              SHORTNAMES   APIVERSION             NAMESPACED   KIND
+ingressclasses                 networking.k8s.io/v1   false        IngressClass
+ingresses         ing          networking.k8s.io/v1   true         Ingress
+ipaddresses       ip           networking.k8s.io/v1   false        IPAddress
+networkpolicies   netpol       networking.k8s.io/v1   true         NetworkPolicy
+servicecidrs                   networking.k8s.io/v1   false        ServiceCIDR
+```
 
-Bạn cũng có thể thử nâng cấp trên cluster staging với một version bị tắt: thêm `--runtime-config=<group>/<version>=false` cho `kube-apiserver`.
+**2. Đổi `apiVersion`, rồi để API server kiểm tra file.** Version mới có thể còn khác về field, nên đừng dừng lại sau dòng đầu tiên:
 
-## Migrate manifest
+```bash
+sed 's#networking.k8s.io/v1beta1#networking.k8s.io/v1#' legacy-ingress.yaml > ingress.yaml
+kubectl apply -f ingress.yaml --dry-run=server
+```
 
-Đổi `apiVersion` sang version thay thế, rồi đọc ghi chú trong migration guide, vì một số version còn đổi cả field. Plugin `kubectl convert` làm giúp bạn bước đầu tiên. Plugin này không có sẵn trong `kubectl`. Cài trên Linux như sau:
+```text
+Error from server (BadRequest): error when creating "ingress.yaml": Ingress in version "v1" cannot be handled as a Ingress: strict decoding error: unknown field "spec.rules[0].http.paths[0].backend.serviceName", unknown field "spec.rules[0].http.paths[0].backend.servicePort"
+```
+
+Thông báo nêu hai field mà `v1` không có.
+
+**3. Tra các field mới.** `kubectl explain` hiện chúng dưới dạng cây:
+
+```bash
+kubectl explain ingress.spec.rules.http.paths --recursive
+```
+
+**4. Viết các field mới rồi kiểm tra lại:**
+
+```yaml title="ingress.yaml" {1,11-16}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  rules:
+    - host: web.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+```
+
+```bash
+kubectl apply -f ingress.yaml --dry-run=server
+```
+
+```text
+ingress.networking.k8s.io/web created (server dry run)
+```
+
+API server chấp nhận file. Dry run không tạo gì cả, nên bạn không phải dọn dẹp.
+
+### Những thay đổi hay gặp trong file cũ
+
+| Version cũ | Version mới | Phải đổi thêm gì |
+| --- | --- | --- |
+| `extensions/v1beta1` hoặc `networking.k8s.io/v1beta1` cho Ingress | `networking.k8s.io/v1` | `service.name`, `service.port.number` và `pathType`, như ở trên |
+| `extensions/v1beta1` hoặc `apps/v1beta2` cho Deployment và DaemonSet | `apps/v1` | Thêm `spec.selector`. Nó phải khớp với label của Pod template. |
+| `batch/v1beta1` cho CronJob | `batch/v1` | Không có gì |
+| `policy/v1beta1` cho PodDisruptionBudget | `policy/v1` | Không có gì. Nhưng `selector` rỗng bây giờ khớp với mọi Pod trong namespace. |
+| `autoscaling/v2beta1` hoặc `autoscaling/v2beta2` cho HorizontalPodAutoscaler | `autoscaling/v2` | `target.type: Utilization` cùng `target.averageUtilization` thay cho `targetAverageUtilization`. |
+
+Đôi khi cả một tính năng bị gỡ. PodSecurityPolicy không có version mới hơn, và [Pod Security Admission](/learn/kubernetes/security/pod-security-standards) thay thế nó. [Deprecated API Migration Guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/) liệt kê mọi thay đổi của từng bản phát hành.
+
+<More title="kubectl convert làm giúp bạn bước đầu">
+
+Plugin `kubectl convert` viết lại file cho một API version khác, kể cả các field đã đổi. Plugin này không có sẵn trong `kubectl`, và kỳ thi thường cũng không có. Trên Linux, bạn cài nó như sau:
 
 ```bash
 curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl-convert"
 sudo install -o root -g root -m 0755 kubectl-convert /usr/local/bin/kubectl-convert
-kubectl convert --help
+kubectl convert -f legacy-ingress.yaml --output-version networking.k8s.io/v1
 ```
 
-Sau đó chuyển đổi một file và ghi kết quả ra file mới. Hãy thay `old-ingress.yaml` bằng tên manifest cũ của bạn:
+Hãy đọc output trước khi dùng. Nó còn chứa cả những giá trị default mà file của bạn không cần.
+
+</More>
+
+## Đọc tên version
+
+`apiVersion` có hai phần, `<group>/<version>`. Trong `networking.k8s.io/v1`, group là `networking.k8s.io` và version là `v1`. Pod, Service và ConfigMap thuộc group lâu đời nhất, group này không có tên. Vì vậy chúng chỉ ghi `v1`.
+
+Version cho biết API ổn định tới mức nào:
+
+| Mức | Ví dụ | Trong cluster bình thường | Tồn tại bao lâu |
+| --- | --- | --- | --- |
+| Alpha | `v1alpha1` | Tắt | Có thể biến mất ở bất kỳ bản phát hành nào |
+| Beta | `v1beta1` | Tắt, trừ những beta rất cũ | Vài bản phát hành, rồi một version mới thay thế |
+| Stable | `v1`, `v2` | Bật | Chừng nào Kubernetes v1 còn tồn tại |
+
+Có hai từ dễ nhầm với nhau:
+
+- **Deprecated**: version vẫn dùng được, và `kubectl` in ra cảnh báo. Bạn còn thời gian để sửa file.
+- **Removed**: version không dùng được nữa. Đây là lỗi bạn thấy ở đầu bài.
+
+<Diagram name="api-version-life" />
+
+Với beta version, hãy nhớ số 3. Nó bị deprecated muộn nhất sau 3 bản phát hành kể từ khi xuất hiện, và bị gỡ sau 3 bản phát hành nữa. Ví dụ: `flowcontrol.apiserver.k8s.io/v1beta3` xuất hiện ở v1.26, bị deprecated ở v1.29 và bị gỡ ở v1.32. Trang [deprecation policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/) ghi các quy tắc chính xác.
+
+### Object của bạn vẫn còn
+
+Khi một version bị gỡ, không object nào trong cluster bị mất. `v1beta1` và `v1` là hai cách viết của cùng một object đã lưu, và API server chuyển đổi giữa hai cách đó. Ingress mà ai đó từng tạo bằng `v1beta1` vẫn còn, và bạn đọc nó bằng `v1`. Chỉ những file, chart và chương trình dùng version cũ mới bị lỗi.
+
+## Tìm version cũ trước khi upgrade
+
+Upgrade sẽ nhẹ đầu hơn khi bạn biết ai còn dùng version deprecated. Bạn có ba nguồn thông tin.
+
+**File của bạn.** Tìm `apiVersion` trong các manifest và chart, rồi so sánh với migration guide.
+
+**Cảnh báo.** API server gửi cảnh báo kèm mỗi câu trả lời cho một request deprecated. Kind cũ `Endpoints` là một ví dụ, vì EndpointSlice đã thay thế nó:
 
 ```bash
-kubectl convert -f old-ingress.yaml --output-version networking.k8s.io/v1 > ingress.yaml
+kubectl get endpoints kubernetes
 ```
 
-Đọc output trước khi apply. Quá trình chuyển đổi có thể thêm những giá trị default mà bạn không muốn giữ trong file nguồn.
+```text
+Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice
+NAME         ENDPOINTS         AGE
+kubernetes   172.18.0.3:6443   24m
+```
 
-### Các ví dụ trong quá khứ
+Trong pipeline, `kubectl apply --warnings-as-errors` biến cảnh báo như vậy thành lỗi.
 
-| Gỡ ở bản | Version cũ | Version thay thế | Thay đổi khác |
-| --- | --- | --- | --- |
-| v1.16 | `extensions/v1beta1`, `apps/v1beta1`, `apps/v1beta2` cho Deployment, DaemonSet, ReplicaSet | `apps/v1` | `spec.selector` là bắt buộc và không đổi được về sau. |
-| v1.22 | `extensions/v1beta1`, `networking.k8s.io/v1beta1` cho Ingress | `networking.k8s.io/v1` | `serviceName` và `servicePort` đổi thành `service.name` và `service.port.number`. `pathType` là bắt buộc. `spec.backend` đổi thành `spec.defaultBackend`. |
-| v1.22 | `apiextensions.k8s.io/v1beta1` cho CustomResourceDefinition | `apiextensions.k8s.io/v1` | Bắt buộc có structural schema. |
-| v1.25 | `batch/v1beta1` cho CronJob | `batch/v1` | Không đổi field. |
-| v1.25 | `policy/v1beta1` cho PodDisruptionBudget | `policy/v1` | Selector rỗng giờ chọn mọi Pod trong namespace. |
-| v1.25 | `policy/v1beta1` cho PodSecurityPolicy | không có | Cả tính năng bị gỡ bỏ. Hãy dùng [Pod Security Admission](/learn/kubernetes/security/pod-security-standards). |
-| v1.26 | `autoscaling/v2beta2` cho HorizontalPodAutoscaler | `autoscaling/v2` | `targetAverageUtilization` đổi thành `target.type: Utilization` kèm `target.averageUtilization`. |
-| v1.32 | `flowcontrol.apiserver.k8s.io/v1beta3` cho FlowSchema, PriorityLevelConfiguration | `flowcontrol.apiserver.k8s.io/v1` | Thay đổi nhỏ về giá trị default. |
+**Metric.** Bạn không thấy được cảnh báo gửi cho các chương trình khác. Nhưng API server có ghi nhớ những request đó. Metric này có một dòng cho mỗi version deprecated mà ai đó đã gọi kể từ khi API server start:
 
-### Tình trạng hiện tại
+```bash
+kubectl get --raw /metrics | grep '^apiserver_requested_deprecated_apis'
+```
 
-Migration guide ghi v1.32 là bản phát hành gần nhất ngừng phục vụ API version có sẵn. Guide không liệt kê lần gỡ bỏ nào từ v1.33 tới v1.38. Deprecation thì vẫn tiếp diễn: API core `v1` Endpoints bị deprecated từ v1.33 để nhường chỗ cho EndpointSlice. Endpoints là GA API nên không bị gỡ, nhưng tool mới nên đọc EndpointSlice. Hãy xem guide trước mỗi lần nâng cấp, vì các mục mới xuất hiện ở đó trước.
+```text
+apiserver_requested_deprecated_apis{group="",removed_release="",resource="endpoints",subresource="",version="v1"} 1
+```
 
-## Feature gate không phải API version
+`resource` và `version` cho biết đó là API nào. `removed_release` là bản phát hành sẽ gỡ nó. Ở đây giá trị này rỗng, vì `Endpoints` là API stable nên vẫn được giữ lại.
 
-API version và feature gate là hai công tắc riêng biệt:
+Metric không cho biết chương trình nào đã gọi. Muốn biết, bạn cần audit log của API server, nếu nó được bật. Audit log gắn annotation `k8s.io/deprecated: "true"` vào những request này và ghi cả tên user.
 
-- **API version** quyết định bạn gửi được object và field nào tới API server, và theo dạng nào. Bạn chọn nó bằng `apiVersion` trong manifest. Administrator bật hoặc tắt version bằng `--runtime-config`.
-- **Feature gate** bật hoặc tắt một tính năng của component, ví dụ một hành vi mới của scheduler hay một field mới. Bạn đặt gate bằng `--feature-gates` trên từng component.
+<More title="Feature gate là chuyện khác">
 
-Feature gate có vòng đời riêng. Alpha gate tắt mặc định, beta gate thường bật mặc định, còn GA gate bị deprecated rồi bị gỡ về sau. Một beta feature gate vẫn dùng được ít nhất 6 tháng hoặc 2 bản phát hành sau khi tính năng lên GA. Beta API version tắt mặc định, nhưng phần lớn beta feature gate lại bật. Trang [Feature Gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) liệt kê giá trị mặc định của từng gate. Một field beta mới nằm trong GA API, ví dụ một field trong `apps/v1`, được điều khiển bằng feature gate của nó chứ không bằng API version.
+API version quyết định bạn gửi được object và field nào. **Feature gate** thì bật hoặc tắt một tính năng của component, ví dụ một hành vi mới của scheduler. Quản trị viên đặt nó bằng flag `--feature-gates` của component.
+
+API beta mới tắt theo mặc định, nhưng phần lớn beta feature gate lại bật. Để bật một beta API version, quản trị viên cần một flag khác của API server, ví dụ `--runtime-config=storage.k8s.io/v1beta1=true`. Trang [Feature Gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) liệt kê mọi gate.
+
+</More>
 
 <Callout type="exam">
-Trong kỳ thi CKAD, một task có thể đưa cho bạn một manifest dùng `apiVersion` cũ và yêu cầu deploy nó. Chạy `kubectl api-resources | grep -i <kind>` để xem version hiện tại, `kubectl explain <kind> --recursive` để xem các field, rồi sửa cả tên field. `kubectl convert` thường không được cài sẵn trong kỳ thi, vì vậy hãy thuộc lòng các thay đổi của Ingress và CronJob.
+Một task CKAD có thể đưa cho bạn manifest có `apiVersion` cũ và yêu cầu deploy nó. Hãy tìm version bằng `kubectl api-resources | grep -i <kind>`, rồi dùng `--dry-run=server` để biết field nào sai. Bạn nên thuộc các field mới của Ingress. CronJob thì chỉ cần đổi version.
 </Callout>
 
 ## Thực hành
 
-<Lab title="Sửa một manifest dùng API version đã bị gỡ">
+<Lab title="Sửa một manifest có hai version đã bị gỡ">
 
-Một đồng nghiệp đưa cho bạn file dưới đây. `kubectl apply -f legacy.yaml` báo lỗi trên mọi cluster từ v1.25 trở lên, kể cả cluster luyện tập của bạn. Hãy sửa file để cả hai object được tạo trong namespace `demo`. Ingress phải chuyển mọi path bên dưới `/` của host `web.example.com` tới Service `web` ở port 80.
+File này báo lỗi trên cluster của bạn. Hãy sửa để cả hai object chạy trong namespace `demo`. Deployment phải có 2 Pod ready.
 
 ```yaml title="legacy.yaml"
 apiVersion: batch/v1beta1
@@ -186,19 +227,20 @@ spec:
               command: ["sh", "-c", "date; echo report done"]
 ---
 apiVersion: extensions/v1beta1
-kind: Ingress
+kind: Deployment
 metadata:
   name: web
   namespace: demo
 spec:
-  rules:
-    - host: web.example.com
-      http:
-        paths:
-          - path: /
-            backend:
-              serviceName: web
-              servicePort: 80
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.29
 ```
 
 <Solution>
@@ -206,23 +248,32 @@ spec:
 Tìm version hiện tại của cả hai kind:
 
 ```bash
-kubectl api-resources | grep -E -i "^cronjobs|^ingresses"
+kubectl api-resources | grep -E '^(cronjobs|deployments) '
 ```
 
 ```text
-cronjobs       cj     batch/v1               true   CronJob
-ingresses      ing    networking.k8s.io/v1   true   Ingress
+deployments                         deploy       apps/v1                           true         Deployment
+cronjobs                            cj           batch/v1                          true         CronJob
 ```
 
-CronJob chỉ cần đổi `apiVersion`. Ingress còn cần các field backend mới và `pathType`. Kiểm tra field bằng `kubectl explain`:
+Đổi cả hai version, tạo namespace, rồi để API server kiểm tra file:
 
 ```bash
-kubectl explain ingress.spec.rules.http.paths --recursive
+sed -e 's#batch/v1beta1#batch/v1#' -e 's#extensions/v1beta1#apps/v1#' legacy.yaml > fixed.yaml
+kubectl create namespace demo
+kubectl apply -f fixed.yaml --dry-run=server
 ```
 
-File đã sửa:
+```text
+cronjob.batch/report created (server dry run)
+The Deployment "web" is invalid:
+* spec.selector: Required value
+* spec.template.metadata.labels: Invalid value: {"app":"web"}: `selector` does not match template `labels`
+```
 
-```yaml title="legacy.yaml"
+CronJob đã ổn. Deployment cần một selector khớp với label của các Pod. Hãy thêm nó vào `fixed.yaml`:
+
+```yaml title="fixed.yaml" {25-27}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -240,37 +291,37 @@ spec:
               image: busybox:1.37
               command: ["sh", "-c", "date; echo report done"]
 ---
-apiVersion: networking.k8s.io/v1
-kind: Ingress
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: web
   namespace: demo
 spec:
-  rules:
-    - host: web.example.com
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: web
-                port:
-                  number: 80
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.29
 ```
-
-Kiểm tra bằng server-side dry run, rồi apply:
 
 ```bash
-kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f legacy.yaml --dry-run=server
-kubectl apply -f legacy.yaml
-kubectl get cronjob,ingress -n demo
+kubectl apply -f fixed.yaml
+kubectl rollout status deployment/web -n demo
+kubectl get cronjob,deployment -n demo
 ```
 
-Ingress vẫn được tạo dù Service `web` chưa tồn tại. Nó có address khi một Ingress controller xử lý nó. Xem bài [Ingress](/learn/kubernetes/services-networking/ingress).
+Dọn dẹp:
 
-Dọn dẹp bằng `kubectl delete namespace demo`.
+```bash
+kubectl delete namespace demo
+```
 
 </Solution>
 
@@ -278,8 +329,8 @@ Dọn dẹp bằng `kubectl delete namespace demo`.
 
 ## Tóm tắt
 
-- `apiVersion` có dạng `<group>/<version>`. Core group không có tên, nên object của nó dùng `v1`.
-- Alpha API có thể biến mất bất cứ lúc nào. Một beta version bị deprecated muộn nhất 3 bản phát hành sau khi xuất hiện và bị gỡ 3 bản phát hành sau khi deprecated. GA API tồn tại trong suốt vòng đời của Kubernetes v1.
-- `kubectl api-versions`, `kubectl api-resources` và `kubectl explain` cho biết cluster phục vụ những gì. Cảnh báo, metric `apiserver_requested_deprecated_apis` và audit annotation cho biết ai đang dùng version deprecated.
-- Sau khi một version bị gỡ, object đã lưu vẫn còn, nhưng manifest dùng version cũ sẽ lỗi. Hãy cập nhật `apiVersion` và các field đã đổi, bằng tay hoặc bằng `kubectl convert`.
-- Feature gate bật tắt tính năng của component. Chúng tách biệt với API version và có vòng đời riêng.
+- `no matches for kind ... in version ...` nghĩa là cluster không phục vụ API version này. Kind thường vẫn còn, với một version mới hơn.
+- `kubectl api-resources` cho biết version hiện tại, `--dry-run=server` cho biết field nào sai, còn `kubectl explain --recursive` cho biết các field mới.
+- Alpha version có thể biến mất bất cứ lúc nào. Beta version tồn tại trong vài bản phát hành. Stable version còn mãi chừng nào Kubernetes v1 còn tồn tại.
+- Version deprecated vẫn dùng được và in ra cảnh báo. Version removed thì không dùng được. Trong cả hai trường hợp, object đã lưu vẫn còn.
+- Trước khi upgrade, hãy tìm trong các file của bạn và đọc metric `apiserver_requested_deprecated_apis`.
