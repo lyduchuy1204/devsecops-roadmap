@@ -224,6 +224,22 @@ Commands and manifests that solve the task, and how to check the result.
 - `title` is required and stands on the same line as `<Lab`. It appears in the table of contents, so two labs in one lesson need different titles.
 - Every lesson about a resource or a tool needs at least one lab.
 
+### More
+
+Text that a reader can skip at the first reading, for example rare fields, history, or a comparison with an old version. It is closed until the reader opens it.
+
+```mdx
+<More title="Fields that you rarely need">
+
+Tables, lists, and code blocks.
+
+</More>
+```
+
+- `title` is required and says what is inside.
+- Never hide a fact that a lab, a quiz question, a later lesson, or an exam task needs.
+- No headings inside. At most two blocks in a lesson.
+
 ### Code blocks
 
 ````mdx

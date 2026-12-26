@@ -52,7 +52,7 @@ Each course has a cover image in `public/images/courses/<track>.svg`. The valida
 | `rehype-slug` | Adds an id to each heading |
 | `rehype-pretty-code` | Syntax highlighting with Shiki, light and dark theme |
 
-`src/components/mdx/index.tsx` lists the components a lesson can use (`Callout`, `Figure`, `Diagram`, `Steps`, `Tabs`, `Lab`, `Solution`). To add a component, add it there, add it to `COMPONENTS` in `scripts/lib/lesson-nodes.mjs`, and document it in the content guide.
+`src/components/mdx/index.tsx` lists the components a lesson can use (`Callout`, `Figure`, `Diagram`, `Steps`, `Tabs`, `Lab`, `Solution`, `More`). To add a component, add it there, add it to `COMPONENTS` in `scripts/lib/lesson-nodes.mjs`, and document it in the content guide.
 
 Lesson files are compiled to JavaScript during the build. Review MDX changes in pull requests like code.
 
