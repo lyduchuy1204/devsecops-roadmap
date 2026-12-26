@@ -1,0 +1,473 @@
+---
+title: Troubleshoot Cluster Components
+description: Find and fix a broken kube-apiserver, etcd, kube-scheduler, or kube-controller-manager on a kubeadm cluster, also when kubectl does not answer.
+---
+
+What do you do when `kubectl` itself does not answer? In this lesson you break the control plane and bring it back, first with a guide, then on your own. Use the kubeadm cluster of the course with the nodes `cp1`, `worker1`, and `worker2`, not the kind cluster. All commands run on `cp1` as root (`ssh cp1`, then `sudo -i`).
+
+<Callout type="warning" title="Only for a practice cluster">
+The examples and the labs break the control plane on purpose. Never run them on a cluster that other people use.
+</Callout>
+
+## One way from the symptom to the repair
+
+On a kubeadm cluster, the control plane runs as static Pods. The kubelet reads their manifests from `/etc/kubernetes/manifests` and starts the containers. One wrong word in a manifest is enough to stop the API server.
+
+Give `kubectl` a kubeconfig in the root shell, save a copy of the manifest, and put a typing error into one flag:
+
+```bash
+export KUBECONFIG=/etc/kubernetes/admin.conf
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/
+sed -i 's/--secure-port=/--secure-prot=/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+The kubelet sees the change and creates the container again. Wait about a minute.
+
+<Steps>
+
+### kubectl: does the API server answer?
+
+```bash
+kubectl get nodes
+```
+
+```text
+The connection to the server k8s-api:6443 was refused - did you specify the right host or port?
+```
+
+`kubectl` can print some lines with the same error before this one. Read the last line.
+
+It means that nothing listens on port 6443. Now every `kubectl` command is useless, so ask the programs that start the API server.
+
+### systemctl: does the kubelet run?
+
+```bash
+systemctl is-active kubelet
+```
+
+```text
+active
+```
+
+The kubelet runs. Without it, nothing would start the API server.
+
+### crictl ps: is there a container?
+
+```bash
+crictl ps -a --name kube-apiserver
+```
+
+```text
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                  NAMESPACE
+d9ff0734cb8bf       131d89117f3fd       8 seconds ago       Exited              kube-apiserver      2                   708b9d39b315a       kube-apiserver-cp1   kube-system
+```
+
+`-a` also shows containers that have stopped. The state is `Exited`, and `ATTEMPT` counts the restarts. So the process starts and stops again and again.
+
+### crictl logs: why does it stop?
+
+Take the container ID from the first column:
+
+```bash
+crictl logs --tail=1 <container-id>
+```
+
+```text
+Error: unknown flag: --secure-prot
+```
+
+The reason is in the last line: the API server has no flag `--secure-prot`.
+
+### Repair the manifest
+
+Correct the word in the file, with an editor or with `sed`:
+
+```bash
+sed -i 's/--secure-prot=/--secure-port=/' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+You do not run `kubectl apply`. The kubelet reads the directory every 20 seconds and creates the Pod again when a file has changed.
+
+### Check
+
+The API server can need a minute or more. Repeat both commands until the nodes appear:
+
+```bash
+crictl ps --name kube-apiserver
+kubectl get nodes
+```
+
+The answer `Forbidden` is a good sign. The API server has just started and still loads its rules, so try again.
+
+Then compare the file with your copy and delete the copy. No output of `diff` means that both are the same:
+
+```bash
+diff /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml
+rm /root/kube-apiserver.yaml
+```
+
+</Steps>
+
+This is the whole way in one picture:
+
+<Diagram name="api-server-down" />
+
+## What the container state tells you
+
+The output of `crictl ps -a` decides where you look next:
+
+| Container of `kube-apiserver` | Meaning | Next step |
+| --- | --- | --- |
+| `Exited`, and `ATTEMPT` grows | The process starts and stops. | Read `crictl logs`. |
+| `Running` for a long time | The process works. | Check etcd and the certificates. |
+| No container at all | The kubelet does not create the Pod. | Read the log of the kubelet. |
+
+Look twice. A container that crashes again and again can be `Running` at the moment when you look. Then `CREATED` is only some seconds ago, and `ATTEMPT` is not 0.
+
+When there is no container, there is no log of the API server. The kubelet knows the reason:
+
+```bash
+journalctl -u kubelet --since "2 minutes ago" --no-pager | grep -i manifest | tail -n 3
+```
+
+On a healthy cluster, this prints nothing. Right after a change with `sed`, you can see lines about a file such as `sedQaDrNF`. This is only the temporary file of `sed`, so ignore them. After a mistake in the YAML of `kube-scheduler.yaml`, the line looks like this, here without the time at the beginning:
+
+```text
+"Could not process manifest file" err="/etc/kubernetes/manifests/kube-scheduler.yaml: couldn't parse as pod(yaml: line 10: could not find expected ':'), please check config file" path="/etc/kubernetes/manifests/kube-scheduler.yaml"
+```
+
+If the container disappears before you can read its log, use the files of the last run: `tail -n 20 /var/log/containers/kube-apiserver-*.log`.
+
+## Why this order: the layers
+
+<Diagram name="component-layers" />
+
+Each component needs the ones on its left. A healthy scheduler cannot work without the API server, and the API server cannot work without etcd. So check from left to right, and repair the first broken component.
+
+Containers that already run keep running while the control plane is down. The cluster only cannot change anything.
+
+## When kubectl works, but nothing happens
+
+Now the API server answers, but another component is broken. The symptom tells you which one:
+
+| Symptom | Component |
+| --- | --- |
+| New Pods stay `Pending`, with no node and no events. | `kube-scheduler` |
+| A Deployment gets no new Pods. Deleted Pods do not come back. | `kube-controller-manager` |
+| Every `kubectl` command is very slow, or fails from time to time. | `etcd` |
+| Pods cannot resolve the names of Services. | CoreDNS |
+| New Services do not answer from one node. | `kube-proxy` |
+| A stopped control plane container does not start again. | `kubelet` on `cp1` |
+
+Except for the kubelet, these components are Pods in `kube-system`, so you debug them like any other Pod: status, events, log. The name of a static Pod ends with the name of its node:
+
+```bash
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-scheduler-cp1
+kubectl -n kube-system logs kube-scheduler-cp1 --tail=5
+```
+
+Read `RESTARTS` too, not only `STATUS`. Two more checks help when all Pods look healthy:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+kubectl -n kube-system get lease kube-scheduler -o jsonpath='{.spec.renewTime}{"\n"}'
+```
+
+- The first command prints the health checks of the API server. A line with `[-]`, such as `[-]etcd failed`, is a failed check.
+- The second command prints when the scheduler last renewed its Lease. It does this every few seconds, so a time that is minutes old means that it does not work. The controller manager has a Lease too, `kube-controller-manager`.
+
+## Mistakes in a manifest
+
+Most control plane faults come from one wrong line in `/etc/kubernetes/manifests`. This table is for lookup:
+
+| Mistake | What you see | Where the reason is |
+| --- | --- | --- |
+| The YAML is not valid. | No container | Kubelet log: `couldn't parse as pod` |
+| The CPU or memory request is too large for the node. | No container | Kubelet log: `Failed to admit pod` |
+| The image tag is wrong. | No container, status `ImagePullBackOff` | `kubectl describe pod`, or the kubelet log |
+| A flag has a typing error. | `Exited` | `crictl logs`: `unknown flag` |
+| The path of a certificate or kubeconfig is wrong. | `Exited` | `crictl logs`: `no such file or directory` |
+| A `hostPath` volume is wrong. | `Exited`, or no container | `crictl logs`, or the event `FailedMount` |
+| The address in `--etcd-servers` is wrong. | Starts, then `Exited` after some seconds | `crictl logs`: `connection refused` with this address |
+| The port or path of a probe is wrong. | Restarts again and again | `kubectl describe pod`: probe failed |
+
+Follow these rules when you repair a manifest:
+
+1. **Copy the file first, to another directory.** The kubelet starts every file in `/etc/kubernetes/manifests` whose name does not begin with a dot. A copy there, also with the name `.bak`, is a second Pod with the same name.
+2. **Compare with the other manifests.** The three `kube-*` components use the same image version. A path in a flag must exist on the node and in `volumeMounts`.
+3. **Change the file once, then wait.** Do not edit again while the container starts.
+4. **If nothing happens, restart the kubelet** with `systemctl restart kubelet`. A kubelet that was restarted while the API server was down can ignore the next change of a file. Then restart it after each change.
+
+## When the reason is somewhere else
+
+The error message of `kubectl` can also point away from the API server:
+
+| Message | Meaning |
+| --- | --- |
+| `The connection to the server localhost:8080 was refused` | This shell has no kubeconfig. Run `export KUBECONFIG=/etc/kubernetes/admin.conf`. |
+| `Unable to connect to the server: ... i/o timeout` | The address is wrong, a firewall blocks the port, or the node is down. |
+| `x509: certificate has expired or is not yet valid` | A certificate has expired. |
+
+kubeadm certificates are valid for one year. `kubeadm certs check-expiration` prints the dates, and [Cluster certificates](/learn/kubernetes/security/cluster-certificates) shows how to renew them.
+
+When the kubelet runs but starts no component at all, look at its setting for the directory of the manifests. It must be `/etc/kubernetes/manifests`:
+
+```bash
+grep staticPodPath /var/lib/kubelet/config.yaml
+```
+
+When the API server log repeats errors of port 2379, ask etcd for its health. The program `etcdctl` is in the etcd container:
+
+```bash
+crictl exec $(crictl ps --name etcd -q) etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint health
+```
+
+```text
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.6ms
+```
+
+If etcd does not run, repair its manifest in the same way as in the first example. If its data is damaged, restore a snapshot, see [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore).
+
+## Practice
+
+<Lab title="Fix three broken control plane components">
+
+Work as root on `cp1`. Repair one scenario before you start the next one. In a new root shell, run `export KUBECONFIG=/etc/kubernetes/admin.conf` first.
+
+**Scenario 1.** After this command, `kubectl get nodes` fails. Make it work again.
+
+```bash
+sed -i 's#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2389#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+**Scenario 2.** After these commands, new Pods stay `Pending`. Make the Pod `test1` reach `Running`.
+
+```bash
+sed -i 's#- --kubeconfig=/etc/kubernetes/scheduler.conf#- --kubeconfig=/etc/kubernetes/scheduler.config#' /etc/kubernetes/manifests/kube-scheduler.yaml
+sleep 60
+kubectl run test1 --image=nginx:1.29
+```
+
+**Scenario 3.** After these commands, the Deployment `web` never gets five Pods. Make it reach 5/5.
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment web
+sed -i 's#\(image: registry.k8s.io/kube-controller-manager\):.*#\1:v1.38.999#' /etc/kubernetes/manifests/kube-controller-manager.yaml
+sleep 60
+kubectl scale deployment web --replicas=5
+```
+
+<Solution>
+
+**Scenario 1.** `kubectl` reports `connection refused`, so look at the container:
+
+```bash
+crictl ps -a --name kube-apiserver
+crictl logs --tail=20 <container-id>
+```
+
+The container exits and starts again, so `ATTEMPT` grows. The log repeats `dial tcp 127.0.0.1:2389: connect: connection refused`. The `etcd` manifest shows the real client port:
+
+```bash
+grep listen-client-urls /etc/kubernetes/manifests/etcd.yaml
+grep etcd-servers /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Set `--etcd-servers=https://127.0.0.1:2379` in `kube-apiserver.yaml`, wait for the container, then run `kubectl get nodes`.
+
+**Scenario 2.** The Pod has no node and no events, which points to the scheduler:
+
+```bash
+kubectl get pod test1 -o wide
+kubectl -n kube-system get pods
+kubectl -n kube-system logs kube-scheduler-cp1
+```
+
+`kube-scheduler-cp1` is in `CrashLoopBackOff`, and its log says that `/etc/kubernetes/scheduler.config` does not exist. If `kube-scheduler-cp1` still shows `Pending` and has no log, wait a minute and run the commands again: after scenario 1, the kubelet can need some time to report the new state. Change the flag back to `--kubeconfig=/etc/kubernetes/scheduler.conf` in `kube-scheduler.yaml`. After the scheduler runs, `test1` gets a node:
+
+```bash
+kubectl get pod test1 -o wide
+```
+
+**Scenario 3.** The Deployment stays at 2/5 and no new Pods appear, which points to the controller manager:
+
+```bash
+kubectl get deployment web
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-controller-manager-cp1
+```
+
+The Pod is in `ImagePullBackOff` because the tag `v1.38.999` does not exist. Read the right version from another component:
+
+```bash
+grep image: /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Set the same tag in `kube-controller-manager.yaml`, then check the result:
+
+```bash
+kubectl -n kube-system get pods
+kubectl get deployment web
+```
+
+Clean up:
+
+```bash
+kubectl delete pod test1
+kubectl delete deployment web
+```
+
+</Solution>
+
+</Lab>
+
+In the scenarios above, the commands show you the fault. In the exam you only see the symptom. This script trains that.
+
+<Lab title="Find a random fault in the control plane">
+
+The script picks one of six faults and does not say which one. It changes only the files in `/etc/kubernetes/manifests` or `/var/lib/kubelet/config.yaml`, and it restarts the kubelet. Before that, it copies all these files to `/root/break-cp-backup`. Save it on `cp1`, and do not read the lines with `sed`:
+
+```bash title="/root/break-cp.sh"
+#!/usr/bin/env bash
+# bash break-cp.sh           breaks one part of the control plane at random
+# bash break-cp.sh 3         repeats fault 3
+# bash break-cp.sh restore   puts all files back
+set -eu
+manifests=/etc/kubernetes/manifests
+kubelet=/var/lib/kubelet/config.yaml
+backup=/root/break-cp-backup
+
+if [ "${1:-}" = restore ]; then
+  cp $backup/manifests/* $manifests/
+  cp $backup/config.yaml $kubelet
+  systemctl restart kubelet
+  rm -r $backup
+  exit
+fi
+
+mkdir $backup # stops here if the last round has no "restore"
+cp -r $manifests $kubelet $backup/
+
+case ${1:-$((RANDOM % 6 + 1))} in
+  1) sed -i 's#--client-ca-file=.*#--client-ca-file=/etc/kubernetes/pki/ca.pem#' $manifests/kube-apiserver.yaml ;;
+  2) sed -i 's#^  containers:#   containers:#' $manifests/kube-apiserver.yaml ;;
+  3) sed -i 's#--cert-file=.*#--cert-file=/etc/kubernetes/pki/etcd/serve.crt#' $manifests/etcd.yaml ;;
+  4) sed -i 's#--leader-elect=.*#--leader-elect=yess#' $manifests/kube-scheduler.yaml ;;
+  5) sed -i 's#--service-account-private-key-file=.*#--service-account-private-key-file=/etc/kubernetes/pki/sa.pem#' $manifests/kube-controller-manager.yaml ;;
+  6) sed -i 's#^staticPodPath:.*#staticPodPath: /etc/kubernetes/manifest#' $kubelet
+     systemctl restart kubelet ;;
+esac
+```
+
+Work as root on `cp1`:
+
+1. Break the control plane with `bash /root/break-cp.sh` and wait one minute.
+2. Find the fault and repair the file. You are done when `kubectl get nodes` works, all Pods in `kube-system` are `Running`, and a new Deployment `check` with two replicas gets both Pods. After a repair, this can take up to three minutes.
+3. Compare your repair with the backup. No output means that the files are the same as before:
+
+   ```bash
+   diff -r /root/break-cp-backup/manifests /etc/kubernetes/manifests
+   diff /root/break-cp-backup/config.yaml /var/lib/kubelet/config.yaml
+   ```
+
+4. Delete the Deployment `check` and end the round with `bash /root/break-cp.sh restore`. This command puts all files back, so it also helps when you are stuck. Then start the next round.
+
+<Solution>
+
+One look is not enough: a component that starts and stops can be `Running` at the moment when you look. Faults 3 and 5 in the table below are like this. So always read `ATTEMPT` or `RESTARTS` too.
+
+The order is always the same. Try `kubectl get nodes`. If it works, look at the Pods in `kube-system`. If it does not work, use `crictl ps -a` on the node.
+
+| Fault | Symptom | Reason | Repair |
+| --- | --- | --- | --- |
+| 1 | `kubectl` fails. The container `kube-apiserver` is `Exited`. | `crictl logs`: `open /etc/kubernetes/pki/ca.pem: no such file or directory` | `--client-ca-file=/etc/kubernetes/pki/ca.crt` in `kube-apiserver.yaml` |
+| 2 | `kubectl` fails. There is no container `kube-apiserver`. | Log of the kubelet: `couldn't parse as pod` with the file name | Two spaces before `containers:` in `kube-apiserver.yaml` |
+| 3 | `kubectl` hangs or fails. `etcd` and `kube-apiserver` start and stop again and again. | `crictl logs` of `etcd`: `open /etc/kubernetes/pki/etcd/serve.crt: no such file or directory` | `--cert-file=/etc/kubernetes/pki/etcd/server.crt` in `etcd.yaml` |
+| 4 | `kubectl` works. New Pods stay `Pending`, and `kube-scheduler-cp1` is in `CrashLoopBackOff`. | `kubectl logs`: `invalid argument "yess" for "--leader-elect" flag` | `--leader-elect=true` in `kube-scheduler.yaml` |
+| 5 | `kubectl` works. A new Deployment gets no Pods. `kube-controller-manager-cp1` can show `Running` for some seconds, but `RESTARTS` grows. | `kubectl logs --previous`: `open /etc/kubernetes/pki/sa.pem: no such file or directory` | `--service-account-private-key-file=/etc/kubernetes/pki/sa.key` in `kube-controller-manager.yaml` |
+| 6 | `kubectl` fails. No container of the control plane runs, but the kubelet is `active`. | Log of the kubelet: `path does not exist, ignoring` with the path `/etc/kubernetes/manifest` | `staticPodPath: /etc/kubernetes/manifests` in `/var/lib/kubelet/config.yaml`, then `systemctl restart kubelet` |
+
+In fault 5, the last line of the log is `leaderelection lost/stopped`. This is only a consequence. The reason is a few lines above it, in the first line that starts with `E` and names a controller.
+
+Check the result after every repair:
+
+```bash
+kubectl get nodes
+kubectl -n kube-system get pods
+kubectl create deployment check --image=nginx:1.29 --replicas=2
+kubectl rollout status deployment check --timeout=120s
+kubectl delete deployment check
+```
+
+To train one fault again, give its number to the script, for example `bash /root/break-cp.sh 3`.
+
+</Solution>
+
+</Lab>
+
+<Callout type="exam">
+Each task names its node. Connect with `ssh`, become root with `sudo -i`, and copy a manifest to another directory before you edit it. After the fix, wait for `kube-apiserver` and verify with `kubectl get nodes` before you move on. Do not edit the file again while the container is still starting.
+</Callout>
+
+<Lab title="Repair a kubeconfig file">
+
+Sometimes the cluster is healthy and only the kubeconfig is wrong. Work as root on `cp1` and create a broken copy. Do not read the `sed` line:
+
+```bash
+cp /etc/kubernetes/admin.conf /root/broken.conf
+sed -i -e 's#:6443#:6444#' -e 's#^    user: .*#    user: kubernetes-adm#' /root/broken.conf
+```
+
+The file has two faults. Repair it with `kubectl config`, so that this command lists the nodes. Do not copy `admin.conf` again:
+
+```bash
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+<Solution>
+
+The first sign is not an error, but a question:
+
+```text
+Please enter Username:
+```
+
+Stop `kubectl` with Ctrl+C. It asks because it has no credentials: the context names a user that the file does not have. List the users and correct the context. The last line of the next error then names the address:
+
+```bash
+kubectl --kubeconfig /root/broken.conf config get-users
+kubectl --kubeconfig /root/broken.conf config set-context --current --user=kubernetes-admin
+kubectl --kubeconfig /root/broken.conf get nodes
+```
+
+```text
+The connection to the server k8s-api:6444 was refused - did you specify the right host or port?
+```
+
+Nothing listens on port 6444. The manifest of the API server shows the right port:
+
+```bash
+grep -- --secure-port /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl --kubeconfig /root/broken.conf config set-cluster kubernetes --server=https://k8s-api:6443
+kubectl --kubeconfig /root/broken.conf get nodes
+rm /root/broken.conf
+```
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- `kubectl` does not answer: `systemctl status kubelet`, `crictl ps -a`, then `crictl logs` for a stopped container or `journalctl -u kubelet` for a missing one.
+- `kubectl` answers, but nothing happens: Pods stay `Pending` (scheduler), or no Pods are created (controller manager). Read the Pods in `kube-system`.
+- Repair the file in `/etc/kubernetes/manifests`. The kubelet creates the Pod again. Keep copies in another directory.
+- Work from left to right: kubelet and containerd, etcd, API server, then the other components.
+- Finish with `kubectl get nodes` and `kubectl -n kube-system get pods`.
