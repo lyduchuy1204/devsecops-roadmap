@@ -1,93 +1,294 @@
 ---
-title: Create Helm Charts
-description: Build a small chart for a web application with helm create, values, templates, helpers, notes, and a values schema, then test it with lint and template.
+title: Create a Helm Chart
+description: Turn the manifests of a small web application into a chart in six steps, look at the output after every step, then check and install the chart.
 ---
 
-A chart turns a set of manifests into a reusable package. You write the manifests once as templates, and the people who install the chart change them through values. This lesson builds a chart for a web application, step by step, and tests it without a cluster.
+Until now you installed charts from other people. In this lesson you turn your own manifests into a chart. You start with a plain Deployment and add one feature of Helm at a time. After every step, `helm template` shows what comes out.
 
-The CKA curriculum asks you to install charts, not to write them. If you take only the CKA, continue with [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize) and read this lesson later.
+The CKA and CKAD curricula ask you to install charts, not to write them. If you study for an exam, go to [Kustomize](/learn/kubernetes/helm-and-kustomize/kustomize) first and read this lesson later.
 
-## How values reach the templates
+## Build the chart
 
-Helm renders a chart in a fixed order. It first merges all values into one object, checks the result against `values.schema.json` if the chart has one, and then runs every file in `templates/` through the template engine.
+<Steps>
 
-<Diagram name="values-to-templates" />
+### Put a plain manifest into a chart
 
-The template language is the Go `text/template` language plus functions from the Sprig library and a few Helm functions. Everything between `{{` and `}}` is an action. Everything else is copied to the output as it is.
-
-## Start with helm create
+A chart needs only two things: the file `Chart.yaml` and a folder `templates` with manifests.
 
 ```bash
-helm create webapp
+mkdir -p webapp/templates
 ```
-
-The command creates a working chart for nginx:
-
-```text
-webapp/
-├── .helmignore            # files that helm package leaves out
-├── Chart.yaml
-├── values.yaml
-├── charts/
-└── templates/
-    ├── NOTES.txt
-    ├── _helpers.tpl
-    ├── deployment.yaml
-    ├── hpa.yaml
-    ├── httproute.yaml
-    ├── ingress.yaml
-    ├── service.yaml
-    ├── serviceaccount.yaml
-    └── tests/
-        └── test-connection.yaml
-```
-
-The generated chart is a good reference, but it has many options. In this lesson you replace the templates with smaller ones, so you can see each part. Run `helm create` again in another directory when you want to copy a pattern from the full scaffold.
-
-```bash
-rm -rf webapp/templates/*
-```
-
-## Chart.yaml
 
 ```yaml title="webapp/Chart.yaml"
 apiVersion: v2
 name: webapp
 description: A small web application
-type: application
 version: 0.1.0
 appVersion: "1.30"
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `apiVersion` | Chart API version. `v2` is the format for Helm 3 and Helm 4. Required. |
-| `name` | Chart name. Use the same name as the directory. Required. |
-| `version` | Version of the chart, in SemVer. Change it on every change to the chart. Required. |
-| `appVersion` | Version of the application that the chart deploys. Information only. Quote it, so YAML does not read `1.30` as the number 1.3. |
-| `type` | `application` (default) or `library`. A library chart holds only helpers and cannot be installed. |
-| `dependencies` | Other charts that this chart needs. See [Helm Advanced](/learn/kubernetes/helm-and-kustomize/helm-advanced). |
-| `kubeVersion` | Optional SemVer range of supported Kubernetes versions. Helm refuses to install on other versions. |
+- `apiVersion: v2` is the format of the chart. Helm 3 and Helm 4 use it.
+- `name` is the same as the name of the folder.
+- `version` is the version of the chart. Raise it each time you change the chart.
+- `appVersion` is the version of the application in the chart. The quotes are necessary, because YAML reads `1.30` without quotes as the number 1.3.
 
-Other fields such as `keywords`, `home`, `sources`, `maintainers`, `icon`, and `annotations` describe the chart. Do not invent your own fields. Put extra metadata in `annotations`.
+```yaml title="webapp/templates/deployment.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webapp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: webapp
+  template:
+    metadata:
+      labels:
+        app: webapp
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.30
+          ports:
+            - containerPort: 80
+```
 
-Helm 4 also has chart `apiVersion: v3`. It is experimental: you must set the environment variable `HELM_EXPERIMENTAL_CHART_V3` and run `helm create --chart-api-version=v3`, and its features can still change. Use `v2` for real charts.
+```bash
+helm template demo webapp
+```
 
-## values.yaml
+The output is your Deployment, without a change. This is already a chart that you can install. `demo` is the name of the release, and `webapp` is the folder of the chart.
 
-`values.yaml` holds the defaults and is the documentation of your chart. Users read it with `helm show values`.
+### Turn fixed text into values
+
+Two things are missing. The number of replicas and the image should be settings. And when you install the chart twice in one namespace, both releases would use the name `webapp`. Put the settings with their defaults into `values.yaml`:
 
 ```yaml title="webapp/values.yaml"
 replicaCount: 2
 
 image:
   repository: nginx
-  # Empty tag: the template falls back to appVersion from Chart.yaml
+  # Empty: the template uses appVersion from Chart.yaml
   tag: ""
-  pullPolicy: IfNotPresent
+```
+
+Then replace the fixed text in the Deployment:
+
+```yaml title="webapp/templates/deployment.yaml" {4,6,9,13,17}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-webapp
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-webapp
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-webapp
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          ports:
+            - containerPort: 80
+```
+
+```bash
+helm template demo webapp --set replicaCount=3 | grep -E 'name:|replicas:|image:'
+```
+
+```text
+  name: demo-webapp
+  replicas: 3
+        - name: web
+          image: "nginx:1.30"
+```
+
+Helm replaces everything between `{{` and `}}`. The text inside starts with a dot and names a place:
+
+- `.Values` holds the values: the defaults from `values.yaml` and what the user passes.
+- `.Release` holds facts about the installation, for example `.Release.Name` and `.Release.Namespace`.
+- `.Chart` holds the content of `Chart.yaml`. The names start with a capital letter here: `appVersion` becomes `.Chart.AppVersion`.
+
+The image shows one more thing. `|` works as in the shell: it passes the value on the left to the function on the right. `default` replaces an empty value. The tag is empty, so the output uses `appVersion`.
+
+### Make an object optional
+
+Some users need a Service, others do not. Add a switch to the values:
+
+```yaml title="webapp/values.yaml" {8-10}
+replicaCount: 2
+
+image:
+  repository: nginx
+  # Empty: the template uses appVersion from Chart.yaml
+  tag: ""
 
 service:
-  type: ClusterIP
+  enabled: true
+  port: 80
+```
+
+Everything between `if` and `end` appears only when the value is true:
+
+```yaml title="webapp/templates/service.yaml" {1,12}
+{{ if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-webapp
+spec:
+  selector:
+    app: {{ .Release.Name }}-webapp
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+{{ end }}
+```
+
+```bash
+helm template demo webapp | grep '^kind:'
+helm template demo webapp --set service.enabled=false | grep '^kind:'
+```
+
+The first command prints `Service` and `Deployment`, the second one only `Deployment`. For `if`, these values also count as false: `0`, an empty text, an empty list, and an empty map (`{}`). A map is a block of keys and values.
+
+### Write the name only once
+
+`{{ .Release.Name }}-webapp` now stands in five places. If you change one of them and forget another, the Service does not find its Pods. So give this text a name. A piece of template with a name is called a **named template**. It is like a function: `define` creates it, and `include` calls it.
+
+```yaml title="webapp/templates/_helpers.tpl"
+{{ define "webapp.fullname" -}}
+{{ .Release.Name }}-{{ .Chart.Name }}
+{{- end }}
+```
+
+The dashes in `-}}` and `{{-` remove extra whitespace. The next step explains them, for now copy them as they are.
+
+Helm does not make a manifest from a file whose name starts with `_`. By convention, the named templates are in `_helpers.tpl`, and their names start with the name of the chart.
+
+Now replace `{{ .Release.Name }}-webapp` by `{{ include "webapp.fullname" . }}` in both files. Your editor can do this, or these commands. Save the output before and after the change to compare it:
+
+```bash
+helm template demo webapp > before.yaml
+for file in deployment service; do
+  sed 's/{{ .Release.Name }}-webapp/{{ include "webapp.fullname" . }}/' webapp/templates/$file.yaml > new.yaml
+  mv new.yaml webapp/templates/$file.yaml
+done
+helm template demo webapp > after.yaml
+diff before.yaml after.yaml && echo "no difference"
+```
+
+```text
+no difference
+```
+
+The dot at the end of `include` is important. It passes `.Values`, `.Release`, and `.Chart` to the named template. Without the dot, the named template finds no release name.
+
+### Get the spaces right
+
+A named template can have several lines. All objects should get the same three labels, so add them to the helper file:
+
+```yaml title="webapp/templates/_helpers.tpl" {5-9}
+{{ define "webapp.fullname" -}}
+{{ .Release.Name }}-{{ .Chart.Name }}
+{{- end }}
+
+{{ define "webapp.labels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+```
+
+The function `quote` puts the version into quotes, for the same reason as in `Chart.yaml`.
+
+Now the Service needs these labels under `metadata.labels`. In YAML, the spaces at the start of a line matter, but Helm does not know this. It inserts the text exactly where the braces stand. Suppose you write this:
+
+```yaml
+metadata:
+  name: demo-webapp
+  labels:
+    {{ include "webapp.labels" . }}
+```
+
+Then only the first line gets the 4 spaces that stand before the braces:
+
+```text
+metadata:
+  name: demo-webapp
+  labels:
+    app.kubernetes.io/name: webapp
+app.kubernetes.io/instance: demo
+app.kubernetes.io/version: "1.30"
+```
+
+Two of the labels are now outside of `metadata`. This is the way to write it:
+
+```yaml
+metadata:
+  name: demo-webapp
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+```
+
+```text
+metadata:
+  name: demo-webapp
+  labels:
+    app.kubernetes.io/name: webapp
+    app.kubernetes.io/instance: demo
+    app.kubernetes.io/version: "1.30"
+```
+
+Two parts work together here:
+
+1. The dash in `{{-` deletes all spaces and line breaks before the braces. So the text continues directly after `labels:`.
+2. `nindent 4` starts a new line and puts 4 spaces before every line of the text.
+
+Remember this pair: `{{-` in front, `nindent` at the end, and as many spaces as the lines need. A dash on the other side, `-}}`, deletes the spaces and line breaks after the braces. The helper file uses both, so that no empty lines come out.
+
+This is the finished Service. The `if` line also has a dash now, so the output does not start with an empty line:
+
+```yaml title="webapp/templates/service.yaml" {1,6-7,14}
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: {{ include "webapp.fullname" . }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+{{- end }}
+```
+
+```bash
+helm template demo webapp --show-only templates/service.yaml
+```
+
+### Pass whole blocks and lists
+
+A user wants to set resources and environment variables, and you do not know in advance which ones. Add two blocks to the values:
+
+```yaml title="webapp/values.yaml" {12-19}
+replicaCount: 2
+
+image:
+  repository: nginx
+  # Empty: the template uses appVersion from Chart.yaml
+  tag: ""
+
+service:
+  enabled: true
   port: 80
 
 resources:
@@ -95,148 +296,14 @@ resources:
     cpu: 50m
     memory: 64Mi
 
-ingress:
-  enabled: false
-  className: ""
-  hosts:
-    - webapp.example.com
-
-httpRoute:
-  enabled: false
-  gateway: ""
-  hostnames:
-    - webapp.example.com
+env:
+  LOG_LEVEL: info
+  MAX_USERS: 100
 ```
 
-Rules that make values easy to use:
+This is the finished Deployment. It also has the labels from the last step:
 
-- Start names with a lower case letter and use camelCase: `replicaCount`, not `ReplicaCount` or `replica-count`.
-- Prefer flat structures, and group only what belongs together, like `image` or `service`. Deep nesting makes `--set` long.
-- Give every key a default, so the chart renders without extra input. An optional feature gets a flag such as `ingress.enabled: false`.
-- Put a comment above keys whose meaning is not obvious.
-
-## Template language essentials
-
-These objects are available in every template:
-
-| Object | Contents |
-| --- | --- |
-| `.Values` | The merged values |
-| `.Release` | `.Release.Name`, `.Release.Namespace`, `.Release.Revision`, `.Release.IsInstall`, `.Release.IsUpgrade` |
-| `.Chart` | The fields of `Chart.yaml`, for example `.Chart.Name`, `.Chart.Version`, `.Chart.AppVersion` |
-| `.Capabilities` | The Kubernetes version and the API versions of the cluster |
-| `.Files` | Other files in the chart, for example `.Files.Get "config.ini"` |
-
-Functions take arguments after the name, and pipelines pass a value from left to right with `|`:
-
-```yaml title="templates/settings.yaml (example)"
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ .Release.Name }}-settings
-  namespace: {{ .Release.Namespace }}
-data:
-  chart: {{ .Chart.Name }}-{{ .Chart.Version }}
-  revision: {{ .Release.Revision | quote }}
-  mode: {{ .Values.mode | default "production" | quote }}
-  level: {{ .Values.logLevel | upper | quote }}
-```
-
-With the release name `web`, `logLevel: info`, and no `mode`, this renders to:
-
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: web-settings
-  namespace: demo
-data:
-  chart: webapp-0.1.0
-  revision: "1"
-  mode: "production"
-  level: "INFO"
-```
-
-- `quote` wraps the value in double quotes. ConfigMap data and environment variables must be strings, so quote values that look like numbers or booleans.
-- `default "production"` replaces an empty or missing value.
-- `toYaml` turns a map or list from the values into YAML. `nindent 4` adds a new line and indents every line by 4 spaces.
-
-Control structures:
-
-```yaml
-{{- if .Values.ingress.enabled }}
-# rendered only when the value is true
-{{- else }}
-# rendered otherwise
-{{- end }}
-
-{{- with .Values.resources }}
-resources:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
-
-hosts:
-{{- range .Values.ingress.hosts }}
-  - {{ . | quote }}
-{{- end }}
-```
-
-- `if` treats `false`, `0`, an empty string, an empty list, and an empty map as false.
-- `with` renders its block only when the value is not empty, and inside the block `.` is that value.
-- `range` repeats its block for every item, and `.` is the current item. Use `$` to reach the top level inside `range` or `with`, for example `$.Release.Name`.
-- `range $key, $value := .Values.labels` loops over a map. Inside the block, `{{ $key }}` and `{{ $value }}` are the current pair.
-
-### Whitespace control
-
-Template tags leave their line in the output. `{{-` removes all spaces and new lines before the tag, and `-}}` removes them after it. The usual pattern for a block of YAML is `{{-` at the start and `nindent` at the end:
-
-```yaml
-metadata:
-  labels:
-    {{- include "webapp.labels" . | nindent 4 }}
-```
-
-`{{-` removes the new line and the spaces in front of the tag. `nindent 4` then starts a new line and indents each line of the result by 4 spaces. With `{{ include "webapp.labels" . | indent 4 }}`, the first line gets the spaces of the template plus 4 more, and the YAML breaks. With `{{-` and `indent` together, the first label lands on the same line as `labels:`, which is also invalid YAML.
-
-## Named templates in _helpers.tpl
-
-Files that start with `_` are not rendered as manifests. They hold named templates: `define` creates one, `include` inserts its output.
-
-```yaml title="webapp/templates/_helpers.tpl"
-{{/* Name shared by all resources of one release. */}}
-{{- define "webapp.fullname" -}}
-{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" }}
-{{- end }}
-
-{{/* Labels used in selectors. They must stay the same across upgrades. */}}
-{{- define "webapp.selectorLabels" -}}
-app.kubernetes.io/name: {{ .Chart.Name }}
-app.kubernetes.io/instance: {{ .Release.Name }}
-{{- end }}
-
-{{/* Labels for every resource. */}}
-{{- define "webapp.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
-{{ include "webapp.selectorLabels" . }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-{{- end }}
-```
-
-- Prefix every template name with the chart name. Named templates are global, and a subchart can have a helper with the same short name.
-- The release name goes into every object name, so two releases of the chart in one namespace do not collide. `trunc 63` keeps names inside the Kubernetes length limit.
-- Pass the context with `.` as the last argument of `include`. Without it, the helper sees no `.Release` and no `.Chart`.
-- Keep selector labels stable. The `selector` of a Deployment cannot change after creation, so an upgrade that changes it fails.
-
-Use `include`, not `template`. `include` returns a string that you can pipe into `nindent`.
-
-## Build the chart
-
-<Steps>
-
-### Deployment
-
-```yaml title="webapp/templates/deployment.yaml"
+```yaml title="webapp/templates/deployment.yaml" {5-6,22-29}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -247,68 +314,118 @@ spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "webapp.selectorLabels" . | nindent 6 }}
+      app: {{ include "webapp.fullname" . }}
   template:
     metadata:
       labels:
-        {{- include "webapp.selectorLabels" . | nindent 8 }}
+        app: {{ include "webapp.fullname" . }}
     spec:
       containers:
         - name: web
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
-            - name: http
-              containerPort: 80
-          readinessProbe:
-            httpGet:
-              path: /
-              port: http
-          {{- with .Values.resources }}
+            - containerPort: 80
           resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            {{- range $name, $value := .Values.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
 ```
 
-The image tag falls back to `appVersion`. A new chart version with a new `appVersion` then updates the image, and a user can still pin a tag with `--set image.tag=...`.
+- `toYaml` copies a whole block from the values into the manifest. The chart does not have to know what is in it.
+- `range` repeats the lines up to `end` for every entry. `$name` and `$value` are the key and the value of the current entry.
+- `quote` is necessary here, because the value of an environment variable must be text. Without the quotes, the API server rejects the number `100`.
 
-### Service
-
-```yaml title="webapp/templates/service.yaml"
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ include "webapp.fullname" . }}
-  labels:
-    {{- include "webapp.labels" . | nindent 4 }}
-spec:
-  type: {{ .Values.service.type }}
-  selector:
-    {{- include "webapp.selectorLabels" . | nindent 4 }}
-  ports:
-    - name: http
-      port: {{ .Values.service.port }}
-      targetPort: http
+```bash
+helm template demo webapp --show-only templates/deployment.yaml | tail -n 10
 ```
 
-The Service selects the Pods with the same helper as the Deployment, so the labels always match.
+```text
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          env:
+            - name: LOG_LEVEL
+              value: "info"
+            - name: MAX_USERS
+              value: "100"
+```
 
-### Optional Ingress and HTTPRoute
+</Steps>
 
-The whole file sits inside an `if`. When the value is `false`, the template renders nothing and Helm creates no object.
+The diagram shows the whole way from the values to the manifest. The schema check runs only when the chart has a file `values.schema.json`. Your chart has none, and the closed block below describes it:
 
-```yaml title="webapp/templates/ingress.yaml"
+<Diagram name="values-to-templates" />
+
+## Check and install the chart
+
+Go from the fast checks to the real installation:
+
+```bash
+helm lint webapp
+kubectl create namespace demo
+helm template demo webapp | kubectl apply -n demo --dry-run=server -f -
+helm install demo webapp -n demo --wait
+kubectl get deployment,service -n demo
+kubectl exec -n demo deployment/demo-webapp -- printenv LOG_LEVEL MAX_USERS
+```
+
+- `helm lint` finds mistakes in the structure of the chart.
+- The dry run sends the manifests to the API server, and the API server checks every field. It finds wrong field names, which Helm does not notice.
+- The last command prints `info` and `100` from the running container.
+
+If a template produces broken YAML, `helm template` prints only an error. Add `--debug`, and Helm also prints the broken text, so you can see the wrong line.
+
+Two more tips. Give every setting a default, so that the chart works without any input. And raise `version` in `Chart.yaml` for each change, because two different charts with the same version confuse everyone.
+
+`helm create NAME` writes a complete example chart with all of this and much more, such as an Ingress and autoscaling. It is a good place to copy from, now that you can read it.
+
+<More title="Notes for the user, and a check of the values">
+
+`templates/NOTES.txt` is a template too. Helm prints it after `helm install`, `helm upgrade`, and in `helm status`:
+
+```text
+{{ .Chart.Name }} is installed as release {{ .Release.Name }}. Try it:
+  kubectl port-forward -n {{ .Release.Namespace }} service/{{ include "webapp.fullname" . }} 8080:{{ .Values.service.port }}
+```
+
+`webapp/values.schema.json` checks the values before Helm renders anything. It uses the format JSON Schema:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 1 }
+  }
+}
+```
+
+With this file, `helm template demo webapp --set replicaCount=0` stops with a clear message:
+
+```text
+Error: values don't meet the specifications of the schema(s) in the following chart(s):
+webapp:
+- at '/replicaCount': minimum: got 0, want 1
+```
+
+</More>
+
+<More title="A list inside a template: the dollar sign, and required">
+
+This Ingress gets one rule for each host in a list. It needs the values `ingress.enabled`, `ingress.className`, and `ingress.hosts`:
+
+```yaml
 {{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ include "webapp.fullname" . }}
-  labels:
-    {{- include "webapp.labels" . | nindent 4 }}
 spec:
-  {{- with .Values.ingress.className }}
-  ingressClassName: {{ . }}
-  {{- end }}
+  ingressClassName: {{ required "ingress.className is required" .Values.ingress.className }}
   rules:
     {{- range .Values.ingress.hosts }}
     - host: {{ . | quote }}
@@ -320,158 +437,47 @@ spec:
               service:
                 name: {{ include "webapp.fullname" $ }}
                 port:
-                  name: http
+                  number: {{ $.Values.service.port }}
     {{- end }}
 {{- end }}
 ```
 
-Inside `range`, `.` is a host name, so the helper gets `$`, the top-level context.
+Inside `range`, the dot is the current entry of the list, here one host name. So `.Values` does not work there. `$` always means the outermost level, and `$.Values` and `include "webapp.fullname" $` work everywhere.
 
-An HTTPRoute needs the name of an existing Gateway. `required` stops the rendering with a clear message when the user forgets it:
+`required` stops with your message when a value is empty.
 
-```yaml title="webapp/templates/httproute.yaml"
-{{- if .Values.httpRoute.enabled }}
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: {{ include "webapp.fullname" . }}
-  labels:
-    {{- include "webapp.labels" . | nindent 4 }}
-spec:
-  parentRefs:
-    - name: {{ required "httpRoute.gateway is required when httpRoute.enabled is true" .Values.httpRoute.gateway }}
-  {{- with .Values.httpRoute.hostnames }}
-  hostnames:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
-  rules:
-    - backendRefs:
-        - name: {{ include "webapp.fullname" . }}
-          port: {{ .Values.service.port }}
-{{- end }}
-```
-
-See [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api) for the resources themselves.
-
-### NOTES.txt
-
-`templates/NOTES.txt` is a template too. Helm prints it after `helm install` and `helm upgrade`, and `helm status` shows it again.
-
-```text title="webapp/templates/NOTES.txt"
-{{ .Chart.Name }} {{ .Chart.Version }} is installed as release {{ .Release.Name }} (revision {{ .Release.Revision }}).
-{{- if .Values.ingress.enabled }}
-Open http://{{ first .Values.ingress.hosts }}/
-{{- else }}
-Test the Service from your machine:
-  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "webapp.fullname" . }} 8080:{{ .Values.service.port }}
-{{- end }}
-```
-
-### values.schema.json
-
-A JSON Schema checks the merged values before Helm renders anything. `helm install`, `helm upgrade`, `helm lint`, and `helm template` all run the check.
-
-```json title="webapp/values.schema.json"
-{
-  "$schema": "https://json-schema.org/draft-07/schema#",
-  "type": "object",
-  "required": ["replicaCount", "image"],
-  "properties": {
-    "replicaCount": { "type": "integer", "minimum": 1 },
-    "image": {
-      "type": "object",
-      "required": ["repository"],
-      "properties": {
-        "repository": { "type": "string" },
-        "tag": { "type": "string" },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
-      }
-    },
-    "service": {
-      "type": "object",
-      "properties": {
-        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
-      }
-    }
-  }
-}
-```
-
-</Steps>
-
-## Test the chart
-
-Test from fast and local to slow and real:
-
-```bash
-helm lint webapp
-helm template demo webapp
-helm template demo webapp --set ingress.enabled=true --show-only templates/ingress.yaml
-helm install demo webapp --dry-run=client --debug
-helm install demo webapp -n demo --create-namespace --wait
-```
-
-- `helm lint` checks the structure of the chart, renders the templates, and reports errors and warnings. `--strict` turns warnings into errors.
-- `helm template` prints the manifests. Use it after every change, with the values that you want to test.
-- `helm install --dry-run=client --debug` also shows the computed values and the notes. `--dry-run=server` also reads the API versions and the results of `lookup` from a real cluster, but it does not submit the objects.
-- A real install is the final test: the API server can still reject objects that render without errors. `helm template demo webapp | kubectl apply --dry-run=server -f -` finds most of these errors before the install.
-
-The checks find mistakes early:
-
-```bash
-helm template demo webapp --set replicaCount=0
-```
-
-```text
-Error: values don't meet the specifications of the schema(s) in the following chart(s):
-webapp:
-- at '/replicaCount': minimum: got 0, want 1
-```
-
-```bash
-helm template demo webapp --set httpRoute.enabled=true
-```
-
-```text
-Error: execution error at (webapp/templates/httproute.yaml:10:15): httpRoute.gateway is required when httpRoute.enabled is true
-```
-
-When the output is not valid YAML, `helm template --debug` prints the rendered text anyway, so you can see the broken line.
-
-<Callout type="tip">
-Change `version` in `Chart.yaml` on every change to the chart, even a small one. Helm and every chart repository identify a package by its name and version, so two different charts with the same version cause confusion.
-</Callout>
+</More>
 
 ## Practice
 
-<Lab title="Add a ConfigMap and a toggle to the chart">
+<Lab title="Add a ConfigMap to the chart">
 
-Start from the `webapp` chart of this lesson.
+The release `demo` from this lesson still runs. The application now needs a configuration file. Extend the chart `webapp`:
 
-1. Add the values `config.enabled` (default `false`) and `config.data` (default an empty map).
-2. When `config.enabled` is `true`, the chart creates a ConfigMap with the same name as the Deployment. Its data comes from `config.data`, and every value is a string.
-3. The container gets all keys of the ConfigMap as environment variables.
-4. When the data changes, `helm upgrade` must restart the Pods.
-5. With `config.enabled: false`, the output of `helm template` must not change compared to the chart before the lab.
-6. Install the chart as release `demo` in namespace `demo` with `APP_MODE=dev`, and check the variable in the container.
-
-A Deployment starts a rollout only when its Pod template changes. For step 4, put a hash of the rendered ConfigMap into an annotation of the Pod template. This expression renders the file and prints its hash: `{{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}`.
+1. The user sets the files of a ConfigMap in the values under `config.files`. Each key is a file name, and each value is the content. The default is empty: `files: {}`.
+2. If `config.files` is not empty, the chart creates a ConfigMap with the name `<release>-webapp` and the labels of the chart, and it mounts the ConfigMap in the container at `/etc/webapp`.
+3. With the default values, the output of `helm template` is the same as before your change.
+4. Raise the chart version to `0.2.0`. Upgrade the release `demo` with a file `app.ini` that contains `mode=dev`, and read this file in the container.
 
 <Solution>
 
-Add the values at the end of `values.yaml`:
+Save the output of the old chart first. You need it for the third task:
 
-```yaml title="webapp/values.yaml (end)"
-config:
-  enabled: false
-  data: {}
+```bash
+helm template demo webapp > before.yaml
 ```
 
-Create the template. `quote` makes every value a string:
+Add the value to the end of `values.yaml`:
+
+```yaml
+config:
+  files: {}
+```
+
+The ConfigMap uses `if` for the whole file, `include` for the name and the labels, and `range` for the data. An empty map counts as false:
 
 ```yaml title="webapp/templates/configmap.yaml"
-{{- if .Values.config.enabled }}
+{{- if .Values.config.files }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -479,72 +485,57 @@ metadata:
   labels:
     {{- include "webapp.labels" . | nindent 4 }}
 data:
-  {{- range $key, $value := .Values.config.data }}
-  {{ $key }}: {{ $value | quote }}
+  {{- range $name, $content := .Values.config.files }}
+  {{ $name }}: {{ $content | quote }}
   {{- end }}
 {{- end }}
 ```
 
-Change the Pod template in `deployment.yaml`. When the data changes, the hash in the annotation changes with it, and the Deployment starts a rollout:
+Add the mount to the end of `deployment.yaml`. `volumeMounts` belongs to the container, and `volumes` is on the same level as `containers`:
 
-```yaml title="webapp/templates/deployment.yaml (changed parts)"
-  template:
-    metadata:
-      {{- if .Values.config.enabled }}
-      annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-      {{- end }}
-      labels:
-        {{- include "webapp.selectorLabels" . | nindent 8 }}
-    spec:
-      containers:
-        - name: web
-          # image, ports, probe, and resources stay as before
-          {{- if .Values.config.enabled }}
-          envFrom:
-            - configMapRef:
-                name: {{ include "webapp.fullname" . }}
+```yaml
+          {{- if .Values.config.files }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/webapp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "webapp.fullname" . }}
           {{- end }}
 ```
 
-Test without a cluster:
+Check that nothing changes with the default values:
 
 ```bash
-cat > values-dev.yaml <<'EOF'
-config:
-  enabled: true
-  data:
-    APP_MODE: dev
-    LOG_LEVEL: debug
-EOF
+helm template demo webapp > after.yaml
+diff before.yaml after.yaml && echo "no difference"
+```
 
+Write `version: 0.2.0` into `Chart.yaml`. Then create a values file and look at the ConfigMap before the upgrade:
+
+```yaml title="values-dev.yaml"
+config:
+  files:
+    app.ini: |
+      mode=dev
+```
+
+```bash
 helm lint webapp -f values-dev.yaml
 helm template demo webapp -f values-dev.yaml --show-only templates/configmap.yaml
-helm template demo webapp | grep -c -E 'ConfigMap|envFrom|checksum'
+helm upgrade demo webapp -n demo -f values-dev.yaml --wait
+helm list -n demo
+kubectl exec -n demo deployment/demo-webapp -- cat /etc/webapp/app.ini
 ```
 
-The last command prints `0`: with the default values nothing new is rendered.
-
-Install and check:
+The last command prints `mode=dev`, and `helm list` shows the chart `webapp-0.2.0`. Clean up:
 
 ```bash
-helm upgrade --install demo ./webapp -n demo --create-namespace -f values-dev.yaml --wait
-kubectl exec -n demo deploy/demo-webapp -- printenv APP_MODE
+helm uninstall demo -n demo
+kubectl delete namespace demo
+rm before.yaml after.yaml
 ```
-
-```text
-dev
-```
-
-Change the data and upgrade. The checksum changes and the Deployment replaces its Pods:
-
-```bash
-helm upgrade demo ./webapp -n demo -f values-dev.yaml --set config.data.APP_MODE=staging --wait
-kubectl rollout history deployment/demo-webapp -n demo
-kubectl exec -n demo deploy/demo-webapp -- printenv APP_MODE
-```
-
-Clean up with `helm uninstall demo -n demo` and `kubectl delete namespace demo`.
 
 </Solution>
 
@@ -552,8 +543,8 @@ Clean up with `helm uninstall demo -n demo` and `kubectl delete namespace demo`.
 
 ## Summary
 
-- `helm create` gives a complete starting chart. `Chart.yaml` needs `apiVersion: v2`, `name`, and `version`. `appVersion` describes the application.
-- `values.yaml` holds the defaults and documents the chart. Users override it with `-f` and `--set`, and `values.schema.json` checks the merged result.
-- Templates use `.Values`, `.Release`, and `.Chart`, pipelines with `default`, `quote`, `toYaml`, and `nindent`, and the structures `if`, `with`, and `range`. `{{-` controls whitespace.
-- Named templates in `_helpers.tpl` keep names and labels in one place. Call them with `include` and pass `.` or `$`.
-- Test with `helm lint`, `helm template`, and `helm install --dry-run`, then with a real install.
+- A chart is a folder with `Chart.yaml`, `values.yaml`, and manifests in `templates/`. `version` is the version of the chart, `appVersion` the version of the application.
+- Helm replaces `{{ ... }}` with values from `.Values`, `.Release`, and `.Chart`. `|` passes a value to a function such as `default` or `quote`.
+- `if` makes a part optional, `range` repeats lines for a list or a map, and `toYaml` copies a whole block.
+- `define` and `include` keep a name or a block of labels in one place. For several lines, write `{{-` in front and `nindent` at the end.
+- Check a chart with `helm lint`, `helm template`, and a dry run on the server before you install it.
