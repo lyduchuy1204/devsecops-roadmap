@@ -1,55 +1,32 @@
 ---
 title: PersistentVolume và PersistentVolumeClaim
-description: Giữ dữ liệu lâu hơn vòng đời của Pod. Tạo PersistentVolume, xin storage bằng PersistentVolumeClaim, nắm quy tắc binding, access mode và reclaim policy.
+description: Giữ dữ liệu lâu hơn vòng đời của Pod. Tạo PersistentVolume, xin storage bằng PersistentVolumeClaim, và biết dữ liệu còn hay mất sau khi bạn xóa claim.
 ---
 
-Volume `emptyDir` bị xóa cùng Pod. Dữ liệu cần giữ lại, ví dụ các file của database, cần storage có vòng đời riêng. Kubernetes chia việc này cho hai object. **PersistentVolume** (PV) mô tả một phần storage thật. **PersistentVolumeClaim** (PVC) là yêu cầu xin storage.
+Khi bạn xóa một Pod, volume `emptyDir` của nó cũng mất. Dữ liệu của một database thì phải còn, kể cả khi một Pod khác thay thế Pod cũ. Vì vậy, Kubernetes tách storage ra khỏi Pod bằng hai object:
+
+- **PersistentVolume** (PV) mô tả một phần storage có thật: nằm ở đâu và lớn bao nhiêu. PV thuộc về cả cluster.
+- **PersistentVolumeClaim** (PVC) là yêu cầu xin storage: ứng dụng cần bao nhiêu. PVC nằm trong một namespace.
+
+Trong bài này, bạn tạo một PV, một PVC và một Pod, rồi xóa từng thứ một để xem dữ liệu còn hay mất.
 
 ## Hai object, hai vai trò
 
-| | PersistentVolume | PersistentVolumeClaim |
-| --- | --- | --- |
-| Scope | Cluster | Namespace |
-| Người tạo | Cluster administrator hoặc một provisioner | Người chạy ứng dụng |
-| Nội dung | Storage nằm ở đâu: một NFS server, một CSI volume ID, một path trên node | Ứng dụng cần gì: kích thước, access mode, class |
-
-Pod chỉ nêu tên của claim. Pod không biết storage nào đứng sau claim, nên cùng một Pod manifest chạy được trên mọi cluster.
+Hãy hình dung một khách sạn. PV là một phòng có thật, còn PVC là phiếu đặt phòng. Khách chỉ ghi mình cần phòng cỡ nào, rồi lễ tân chọn một phòng phù hợp. Trong cluster, một controller của control plane làm việc của lễ tân: nó ghép mỗi PVC với đúng một PV. Bước ghép này gọi là **bind**.
 
 <Diagram name="pod-to-storage" />
 
-## Vòng đời của volume và claim
-
-<Steps>
-
-### Provisioning
-
-Với static provisioning, administrator tự tay tạo từng PV, như trong bài này. Với dynamic provisioning, một StorageClass tạo PV khi có claim mới. Xem bài [StorageClass và Dynamic Provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
-
-### Binding
-
-Một controller trong control plane tìm PV đáp ứng được claim mới rồi bind hai object với nhau. Claim ở trạng thái `Pending` cho tới khi có PV phù hợp.
-
-### Using
-
-Pod nằm cùng namespace với claim và khai báo claim đó dưới `volumes`. Kubelet mount storage vào các container.
-
-### Reclaiming
-
-Khi người dùng xóa PVC, reclaim policy của PV quyết định điều gì xảy ra với PV và dữ liệu của nó.
-
-</Steps>
-
-Cột `STATUS` của PV cho biết PV đang ở đâu trong vòng đời này:
-
-<Diagram name="pv-phases" />
-
-PV ở phase `Released` đã mất claim, nhưng cluster chưa thu hồi storage, nên không claim nào khác bind được vào nó. PVC có ba phase là `Pending`, `Bound` và `Lost`. `Lost` nghĩa là PV đứng sau claim không còn tồn tại.
+Thường thì quản trị viên cluster tạo PV, còn người triển khai ứng dụng tạo PVC. Pod chỉ nêu tên claim, không cần biết storage nằm ở đâu.
 
 ## Tạo PV, PVC và Pod
 
-PV dưới đây dùng một thư mục của node. Như vậy là đủ để thực hành với một Pod.
+<Steps>
 
-```yaml title="pv.yaml"
+### Tạo PV
+
+PV này là một thư mục 2Gi trên node `kind-worker`. Trên cluster khác, hãy thay `kind-worker` bằng tên một worker node của bạn.
+
+```yaml title="pv.yaml" {15-22}
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -57,17 +34,43 @@ metadata:
 spec:
   capacity:
     storage: 2Gi
-  volumeMode: Filesystem
   accessModes:
     - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
   storageClassName: manual
+  persistentVolumeReclaimPolicy: Retain
   hostPath:
     path: /mnt/data
     type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-worker
 ```
 
-Claim xin 1Gi thuộc class `manual`:
+| Field | Ý nghĩa |
+| --- | --- |
+| `accessModes` | `ReadWriteOnce` nghĩa là mỗi lúc một node được đọc và ghi. |
+| `storageClassName` | Tên của loại storage, ở đây do bạn tự đặt. Claim phải ghi cùng tên này. |
+| `persistentVolumeReclaimPolicy` | `Retain` nghĩa là giữ lại PV sau khi claim bị xóa. |
+| `hostPath` | Storage thật: thư mục `/mnt/data` trên node. |
+| `nodeAffinity` | Chỉ node `kind-worker` dùng được PV này. |
+
+Vì sao cần `nodeAffinity`? Thư mục chỉ nằm trên một node, và scheduler không tự biết điều đó. Nhờ field này, scheduler đặt mọi Pod dùng PV lên `kind-worker`. Nếu thiếu nó, Pod có thể chạy ở node khác và thấy một thư mục rỗng.
+
+```bash
+kubectl apply -f pv.yaml
+kubectl get pv pv-data
+```
+
+Cột `STATUS` là `Available`, nghĩa là chưa claim nào dùng PV. Cột `VOLUMEATTRIBUTESCLASS` thuộc về một tính năng ít gặp, bạn có thể bỏ qua.
+
+### Tạo PVC
+
+Claim nằm trong namespace của ứng dụng. Nó xin 1Gi thuộc loại `manual`:
 
 ```yaml title="pvc.yaml"
 apiVersion: v1
@@ -84,9 +87,25 @@ spec:
       storage: 1Gi
 ```
 
-Pod dùng claim như một volume:
+```bash
+kubectl create namespace demo
+kubectl apply -f pvc.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Bound pvc/data --timeout=60s
+kubectl get pvc data -n demo
+```
 
-```yaml title="pod.yaml"
+```text
+NAME   STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data   Bound    pv-data   2Gi        RWO            manual         <unset>                 1s
+```
+
+Claim đã `Bound` với `pv-data`. Bạn xin 1Gi mà cột `CAPACITY` ghi 2Gi, vì claim luôn nhận trọn cả PV. Không claim nào khác dùng được phần còn lại.
+
+### Dùng claim trong Pod
+
+Trong Pod, claim là một volume loại `persistentVolumeClaim`:
+
+```yaml title="pod.yaml" {13-16}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -105,233 +124,166 @@ spec:
         claimName: data
 ```
 
+Hãy ghi một file vào volume, xóa Pod, rồi tạo lại Pod:
+
 ```bash
-kubectl create namespace demo
-kubectl apply -f pv.yaml -f pvc.yaml -f pod.yaml
+kubectl apply -f pod.yaml
 kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
-kubectl get pv,pvc -n demo
+kubectl exec -n demo app -- sh -c 'echo "order 1" > /usr/share/nginx/html/orders.txt'
+kubectl delete pod app -n demo
+kubectl apply -f pod.yaml
+kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
+kubectl exec -n demo app -- cat /usr/share/nginx/html/orders.txt
 ```
 
-```text
-NAME                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
-persistentvolume/pv-data   2Gi        RWO            Retain           Bound    demo/data   manual         <unset>                          20s
+Lệnh cuối in ra `order 1`. Pod là Pod mới, còn dữ liệu vẫn là dữ liệu cũ.
 
-NAME                         STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
-persistentvolumeclaim/data   Bound    pv-data   2Gi        RWO            manual         <unset>                 15s
-```
+</Steps>
 
-Claim xin 1Gi nhưng hiển thị 2Gi. Claim luôn nhận trọn cả PV, và không claim nào khác dùng được phần còn lại. Bài tiếp theo giải thích cột `VOLUMEATTRIBUTESCLASS`.
+## Điều gì xảy ra khi bạn xóa claim
 
-<Callout type="note">
-PV loại `hostPath` chỉ dành cho việc thử nghiệm trên một node. Khi cluster có nhiều node, scheduler không biết node nào chứa thư mục, nên Pod mới có thể start trên node khác và thấy một thư mục rỗng. Hãy dùng PV loại `local` (được trình bày ở phần dưới) hoặc network storage.
-</Callout>
-
-### Dùng claim trong Deployment
-
-Trong Deployment, volume chứa claim nằm trong Pod template:
-
-```yaml
-spec:
-  template:
-    spec:
-      containers:
-        - name: web
-          volumeMounts:
-            - name: data
-              mountPath: /usr/share/nginx/html
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: data
-```
-
-Lệnh `kubectl describe pvc <name>` liệt kê các Pod đang dùng claim ở dòng `Used By`.
-
-Mọi replica dùng chung một claim này. Với access mode `ReadWriteOnce`, các Pod phải chạy trên cùng một node. Nếu mỗi Pod cần claim riêng, hãy dùng [StatefulSet](/learn/kubernetes/workloads/statefulsets).
-
-## Quy tắc binding
-
-Claim chỉ bind vào PV khi tất cả các điểm sau đều khớp:
-
-- **Class**: `storageClassName` giống nhau trên cả hai object.
-- **Access mode**: PV cung cấp mọi mode mà claim yêu cầu.
-- **Capacity**: dung lượng của PV bằng hoặc lớn hơn mức claim xin.
-- **Volume mode**: cả hai cùng dùng `Filesystem` hoặc cùng dùng `Block`. `Filesystem` là mặc định và mount volume thành một thư mục. `Block` đưa disk thô vào container, và bạn hiếm khi cần nó.
-- **Selector**: nếu claim có `selector`, label của PV phải khớp với selector đó.
-- **State**: PV đang ở phase `Available`.
-
-Mỗi binding là độc quyền, theo quan hệ một đối một. Nếu nhiều PV cùng khớp, control plane chọn PV nhỏ nhất mà vẫn đủ dung lượng. Nếu không PV nào khớp, claim chờ cho tới khi có PV phù hợp.
-
-### Class rỗng, không đặt class và class có tên
-
-Giá trị của `storageClassName` trên claim có ba trường hợp:
-
-| Claim | Kết quả |
-| --- | --- |
-| `storageClassName: manual` | Chỉ bind vào PV có class `manual`. Với static binding, tên chỉ cần giống nhau trên hai object. Không cần có StorageClass object nào tên `manual`. |
-| `storageClassName: ""` | Chỉ bind vào PV không có class. Dynamic provisioning bị tắt đối với claim này. |
-| Không đặt field | Cluster gán default StorageClass cho claim, nếu cluster có class này. Sau đó claim nhận một volume mới từ dynamic provisioning. |
-
-Trong cluster có default StorageClass, claim không đặt field này sẽ không bind vào PV bạn tự tạo. Hãy đặt `storageClassName: ""` trên cả hai object, hoặc dùng cùng một tên class trên cả hai.
-
-### Bind vào một PV cụ thể
-
-Hãy đặt `volumeName` trên claim để xin đúng một PV theo tên. Control plane vẫn kiểm tra class, access mode và kích thước. Để claim khác không lấy mất PV trước, hãy giữ chỗ bằng `claimRef` trên PV:
-
-```yaml
-spec:
-  claimRef:
-    name: data
-    namespace: demo
-```
-
-## Access mode
-
-| Mode | Viết tắt | Ý nghĩa |
-| --- | --- | --- |
-| `ReadWriteOnce` | RWO | Một node được mount volume ở chế độ read-write. Nhiều Pod trên node đó có thể cùng dùng volume. |
-| `ReadOnlyMany` | ROX | Nhiều node được mount volume ở chế độ read-only. |
-| `ReadWriteMany` | RWX | Nhiều node được mount volume ở chế độ read-write. |
-| `ReadWriteOncePod` | RWOP | Chỉ một Pod trong cả cluster được dùng volume. Chỉ CSI volume hỗ trợ mode này. |
-
-Mode nào dùng được còn tùy vào storage. Tài liệu chỉ ghi RWO cho `hostPath`, còn NFS thì có RWO, ROX và RWX. Với CSI, điều này tùy vào driver.
-
-API server không kiểm tra mode có hợp với storage hay không. Nếu một task yêu cầu PV loại `hostPath` với `ReadWriteMany`, hãy ghi đúng như vậy. PV vẫn được tạo và bind như bình thường.
-
-Access mode là quy tắc để ghép claim với PV. Chúng không bảo vệ storage khỏi thao tác ghi sau khi mount. Ngoại lệ là RWOP, mode được Kubernetes bắt buộc áp dụng.
-
-## Reclaim policy
-
-Field `persistentVolumeReclaimPolicy` cho biết điều gì xảy ra sau khi claim bị xóa.
-
-| Policy | Tác dụng | Mặc định cho |
-| --- | --- | --- |
-| `Retain` | PV chuyển sang `Released`. PV và dữ liệu được giữ nguyên cho tới khi administrator xử lý. | PV do bạn tự tạo |
-| `Delete` | Kubernetes xóa PV object và cả storage đứng sau nó. | PV sinh ra từ dynamic provisioning |
-| `Recycle` | Đã deprecated. Hãy dùng dynamic provisioning. | |
-
-Bất cứ lúc nào bạn cũng có thể đổi policy của một PV đang tồn tại, ví dụ để giữ lại một volume đáng lẽ sẽ bị xóa:
-
-```bash
-kubectl patch pv pv-data -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-```
-
-PV ở phase `Released` vẫn giữ dữ liệu và tham chiếu tới claim cũ. Để dùng lại storage, bạn có hai cách:
-
-- Xóa PV, dọn dữ liệu trên storage rồi tạo một PV mới cho storage đó.
-- Giữ dữ liệu và gỡ tham chiếu cũ. PV trở lại phase `Available`:
-
-```bash
-kubectl patch pv pv-data --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
-```
-
-<Callout type="warning" title="Claim kế tiếp thấy dữ liệu cũ">
-Kubernetes không dọn dữ liệu của volume ở phase `Released`. Nếu bạn gỡ `claimRef` mà không dọn dẹp, claim kế tiếp bind vào PV này có thể đọc mọi thứ mà chủ cũ đã ghi.
-</Callout>
-
-## Bảo vệ storage đang được dùng
-
-Kubernetes không xóa PVC đang được Pod dùng, cũng không xóa PV đang bound với một claim. Hai finalizer `kubernetes.io/pvc-protection` và `kubernetes.io/pv-protection` giữ các object này lại.
+Hãy thử xóa claim trong lúc Pod vẫn dùng nó. `--wait=false` để lệnh không chờ:
 
 ```bash
 kubectl delete pvc data -n demo --wait=false
 kubectl get pvc data -n demo
 ```
 
-Claim hiện status `Terminating` và Pod vẫn giữ được dữ liệu. Claim biến mất khi Pod cuối cùng dùng nó không còn nữa. Đừng tự tay gỡ các finalizer này.
+Claim hiện `Terminating` nhưng chưa biến mất, và Pod vẫn đọc ghi bình thường. Finalizer `kubernetes.io/pvc-protection` giữ claim lại cho tới khi không còn Pod nào dùng nó. PV đang bound cũng được bảo vệ như vậy. Đừng tự tay gỡ các finalizer này.
 
-Hãy xóa Pod để thấy điều đó: claim biến mất và PV chuyển sang `Released`. Sau đó xóa nốt các object ví dụ, vì các lab sau dùng lại những tên này:
+Khi bạn xóa Pod, claim biến mất theo:
 
 ```bash
 kubectl delete pod app -n demo
-kubectl get pv,pvc -n demo
+kubectl get pvc -n demo
+kubectl get pv pv-data
+```
+
+```text
+No resources found in demo namespace.
+NAME      CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-data   2Gi        RWO            Retain           Released   demo/data   manual         <unset>                          60s
+```
+
+PV vẫn còn, và file `orders.txt` vẫn nằm trên node. Nhưng PV đã chuyển sang `Released`, không phải `Available`. Khách đã trả phòng, còn phòng thì chưa được dọn. PV vẫn nhớ claim cũ trong field `claimRef`, nên không claim nào khác bind vào được.
+
+<Diagram name="pv-phases" />
+
+### Dùng lại một PV đang Released
+
+Để một claim mới bind vào được PV này, hãy gỡ `claimRef`. PV trở lại `Available`:
+
+```bash
+kubectl patch pv pv-data --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+kubectl get pv pv-data
+```
+
+<Callout type="warning" title="Claim mới đọc được dữ liệu cũ">
+Kubernetes không xóa dữ liệu trên PV `Released`. Claim mới sẽ đọc được mọi thứ mà chủ cũ đã ghi. Nếu không muốn vậy, hãy xóa dữ liệu trên storage trước khi gỡ `claimRef`.
+</Callout>
+
+### Retain hay Delete
+
+Reclaim policy của PV quyết định dữ liệu còn hay mất sau khi claim bị xóa:
+
+- `Retain`: PV chuyển sang `Released`, **dữ liệu còn**. Đây là mặc định cho PV bạn tự tạo.
+- `Delete`: Kubernetes xóa PV và cả storage thật, **dữ liệu mất**. Đây là mặc định cho PV do cluster tự tạo, như trong bài tiếp theo. PV `hostPath` là ngoại lệ: Kubernetes không xóa được một thư mục như `/mnt/data`, nên PV chuyển sang `Failed` và file vẫn còn trên node.
+
+Bạn đổi được policy của một PV bất cứ lúc nào. Để giữ lại dữ liệu trước khi xóa claim, hãy chạy `kubectl patch pv <name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`.
+
+Hãy xóa các object ví dụ:
+
+```bash
 kubectl delete pv pv-data
 kubectl delete namespace demo
 ```
 
-## Local volume và node affinity
+## Claim bind vào PV nào
 
-PV loại `local` là một disk, một partition hoặc một thư mục trên một node. PV này bắt buộc phải có `nodeAffinity`. Scheduler đọc field đó và đặt mọi Pod dùng PV lên đúng node ấy.
+Control plane so sánh claim với từng PV đang `Available`. Mọi dòng trong bảng đều phải khớp:
 
-```yaml title="local-pv.yaml"
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: pv-local
-spec:
-  capacity:
-    storage: 10Gi
-  accessModes:
-    - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-storage
-  local:
-    path: /mnt/disks/ssd1
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - worker1
-```
-
-Các loại PV khác cũng nhận field `nodeAffinity`, chỉ khác là không bắt buộc. Khi bạn thêm field này vào PV loại `hostPath`, mọi Pod dùng PV cũng chạy trên đúng node chứa thư mục. Bài lab thứ nhất cần cách này.
-
-Path của local volume phải có sẵn trên node. Local volume không có dynamic provisioning, nên bạn tự tạo từng PV. Nếu node hỏng, Pod không chạy được ở nơi nào khác.
-
-### NFS volume
-
-Với network storage như NFS, hãy dùng `nfs` thay cho `local` và `nodeAffinity`. Mọi node đều truy cập được server, nên PV này không cần `nodeAffinity`:
-
-```yaml
-spec:
-  accessModes:
-    - ReadWriteMany
-  nfs:
-    server: 10.0.0.50
-    path: /exports/data
-```
-
-## Vì sao claim kẹt ở Pending
-
-Hãy chạy `kubectl describe pvc <name>` và đọc các event.
-
-| Event message | Nguyên nhân | Cách sửa |
+| Field | Quy tắc | Ví dụ không khớp |
 | --- | --- | --- |
-| `no persistent volumes available for this claim and no storage class is set` | Không có PV `Available` nào khớp về class, kích thước, access mode hoặc volume mode. | So sánh PVC với kết quả `kubectl get pv`. Tạo PV phù hợp, hoặc tạo lại claim với giá trị đúng. |
-| `storageclass.storage.k8s.io "manual" not found` | Không PV nào thuộc class này khớp, và không có StorageClass nào mang tên này để tạo PV. | Tạo một PV phù hợp, hoặc tạo lại claim với tên class đúng. |
-| `volume "pv-data" already bound to a different claim.` | `volumeName` trỏ tới PV đang có `claimRef` tới một claim khác. Trường hợp này gồm cả PV ở phase `Released`. | Gỡ `claimRef` cũ hoặc chọn PV khác. |
-| `waiting for first consumer to be created before binding` | StorageClass hoãn việc binding. Đây là hành vi bình thường. | Tạo Pod dùng claim. |
+| `storageClassName` | Hai bên giống hệt nhau | PV ghi `manual`, claim ghi `manuel` |
+| `accessModes` | PV có mọi mode mà claim xin | PV có `ReadWriteOnce`, claim xin `ReadWriteMany` |
+| Dung lượng | PV bằng hoặc lớn hơn mức claim xin | PV 1Gi, claim xin 2Gi |
+| `volumeMode` | Hai bên giống nhau, mặc định là `Filesystem` | PV là `Block`, tức disk thô, còn claim là `Filesystem` |
 
-Pod dùng claim đang `Pending` thì cũng `Pending`, kèm event `pod has unbound immediate PersistentVolumeClaims`. Event `node(s) didn't match PersistentVolume's node affinity` nghĩa là PV bị gắn với một node mà Pod không chạy được trên đó.
+Nếu nhiều PV cùng khớp, control plane chọn PV nhỏ nhất mà vẫn đủ. Nếu không PV nào khớp, claim ở lại `Pending` cho tới khi có PV phù hợp.
+
+Để chọn đúng một PV, hãy ghi tên PV đó vào `volumeName` dưới `spec` của claim. Các quy tắc trong bảng vẫn áp dụng. Claim cũng có thể chọn PV theo label bằng field `selector`.
+
+### Ba cách ghi storageClassName
+
+Field `storageClassName` của claim có ba trường hợp:
+
+| Trong claim | Kết quả |
+| --- | --- |
+| `storageClassName: manual` | Chỉ bind vào PV có class `manual`. |
+| `storageClassName: ""` | Chỉ bind vào PV không có class. |
+| Không có field này | Cluster điền class mặc định của nó, gọi là default StorageClass. |
+
+Trường hợp cuối hay gây lỗi. Cluster kind có một default StorageClass, nên claim thiếu `storageClassName` không bind vào PV bạn tự tạo. Nó nhận một volume mới, như bài tiếp theo giải thích.
+
+Với PV bạn tự tạo, tên class chỉ cần giống nhau ở hai bên. Cluster không cần có object StorageClass nào tên `manual`.
+
+## Access mode
+
+| Mode | Viết tắt | Ai dùng được volume |
+| --- | --- | --- |
+| `ReadWriteOnce` | RWO | Một node, đọc và ghi |
+| `ReadOnlyMany` | ROX | Nhiều node, chỉ đọc |
+| `ReadWriteMany` | RWX | Nhiều node, đọc và ghi |
+| `ReadWriteOncePod` | RWOP | Một Pod duy nhất trong cả cluster |
+
+Ba mode đầu tính theo **node**, không tính theo Pod. Mọi replica của một Deployment dùng chung một claim, nên với `ReadWriteOnce`, chúng phải chạy trên cùng một node. Nếu mỗi Pod cần claim riêng, hãy dùng [StatefulSet](/learn/kubernetes/workloads/statefulsets).
+
+Storage thật phải hỗ trợ mode đó: `hostPath` chỉ có RWO, NFS có RWO, ROX và RWX. Nhưng API server không kiểm tra điều này. Khi một task yêu cầu PV `hostPath` với `ReadWriteMany`, bạn cứ ghi như vậy, và PV vẫn bind bình thường.
+
+## Các loại storage đứng sau PV
+
+`hostPath` tiện để luyện tập. Trong cluster thật, khối `hostPath` trong `pv.yaml` được thay bằng một loại khác, ví dụ:
+
+- `local` với field `path`: một disk hoặc một thư mục trên node. Path phải có sẵn, và PV bắt buộc phải có `nodeAffinity`.
+- `nfs` với các field `server` và `path`: một thư mục trên NFS server. PV không cần `nodeAffinity`, vì node nào cũng truy cập được server.
+
+## Khi claim kẹt ở Pending
+
+Pod dùng một claim đang `Pending` thì cũng `Pending`, với event `pod has unbound immediate PersistentVolumeClaims`. Hãy đọc event của claim bằng `kubectl describe pvc <name>`:
+
+| Event của claim | Nguyên nhân |
+| --- | --- |
+| `no persistent volumes available for this claim and no storage class is set` | Claim không có class, và không PV nào khớp. |
+| `storageclass.storage.k8s.io "manual" not found` | Không PV nào của class `manual` khớp. Hãy so sánh class, access mode và dung lượng. |
+| `volume "pv-data" already bound to a different claim.` | `volumeName` trỏ tới PV còn giữ `claimRef` của claim khác, ví dụ một PV đang `Released`. |
+
+Event thứ hai dễ gây hiểu lầm. Bạn không cần tạo StorageClass `manual`, mà cần sửa claim hoặc PV cho khớp nhau.
+
+Đôi khi claim đã `Bound` mà Pod vẫn `Pending`, với event `node(s) didn't match PersistentVolume's node affinity`. Khi đó Pod chỉ được phép chạy ở một node khác với node của PV, ví dụ vì một `nodeSelector`.
 
 ### Sửa một claim đang Pending
 
-Bạn không sửa trực tiếp được class, access mode hay kích thước của một claim đang `Pending`. API server từ chối thay đổi với lỗi `spec is immutable after creation`. Hãy tạo lại claim:
+Khi bạn sửa class, access mode hay dung lượng của claim `Pending`, API server trả lời `spec is immutable after creation`. Hãy tạo lại claim:
 
-1. Lưu claim bằng `kubectl get pvc <name> -o yaml > claim.yaml`.
+1. Lưu claim ra file: `kubectl get pvc <name> -o yaml > claim.yaml`.
 2. Sửa giá trị sai trong file.
-3. Chạy `kubectl replace --force -f claim.yaml`. Lệnh này xóa claim rồi tạo lại từ file. Pod đang `Pending` vì chờ claim sẽ tự start khi claim mới được bind.
+3. Chạy `kubectl replace --force -f claim.yaml`. Lệnh này xóa claim cũ rồi tạo claim mới.
 
-Chỉ làm như vậy với claim đang `Pending`. Khi bạn xóa một claim đã `Bound`, reclaim policy của PV quyết định điều gì xảy ra với dữ liệu.
+Pod đang chờ claim không cản việc xóa, vì nó chưa nằm trên node nào. Khi claim mới đã `Bound`, Pod tự start. Đừng làm như vậy với claim đã `Bound`, vì claim đó có dữ liệu. Bài [StorageClass và Dynamic Provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) trình bày cách mở rộng một claim.
 
-## Mở rộng claim
-
-Claim có thể mở rộng nhưng không bao giờ thu nhỏ được. Bạn chỉ mở rộng được claim sinh ra từ dynamic provisioning và có StorageClass đặt `allowVolumeExpansion: true`. Bài [StorageClass và Dynamic Provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) trình bày các bước, và cả cách copy dữ liệu sang một claim lớn hơn.
+<Callout type="exam">
+`kubectl create` không tạo được PV và PVC. Hãy copy manifest từ trang "Configure a Pod to Use a PersistentVolume for Storage" trong tài liệu Kubernetes rồi sửa các giá trị. Sau mỗi bước, hãy chạy `kubectl get pv,pvc`.
+</Callout>
 
 ## Thực hành
 
-<Lab title="Tạo, giữ lại và dùng lại một PersistentVolume">
+<Lab title="Giữ lại dữ liệu khi claim bị xóa">
 
-Hãy thay `worker1` bằng tên một node chạy được Pod trong cluster của bạn, ví dụ `kind-worker` trên kind. Lệnh `kubectl get nodes` cho biết các tên này.
-
-1. Tạo PV `pv-log`: 1Gi, `ReadWriteOnce`, class `manual`, reclaim policy `Delete`, `hostPath` là `/mnt/pv-log`, gắn với node `worker1`.
+1. Tạo PV `pv-log`: 1Gi, `ReadWriteOnce`, class `manual`, reclaim policy `Delete`, `hostPath` là `/mnt/pv-log`. PV chỉ dùng được trên node `kind-worker`.
 2. Trong namespace `demo`, tạo PVC `log-claim` xin 500Mi từ PV này.
-3. Tạo Pod `logger` (`busybox:1.36`) mount claim tại `/log` và ghi một dòng vào `/log/app.log`.
-4. Dữ liệu phải còn sau khi claim bị xóa. Hãy sửa PV để nó không bị xóa cùng claim, rồi xóa Pod và claim.
-5. Làm cho chính PV đó dùng lại được mà không xóa nó. Bind một PVC mới tên `log-claim-2` vào PV và start một Pod `reader` để in ra nội dung `/log/app.log`.
+3. Tạo Pod `logger` (`busybox:1.36`) mount claim tại `/log`. Mỗi lần start, Pod ghi thêm một dòng vào `/log/app.log`.
+4. Sửa PV để dữ liệu còn lại khi claim bị xóa. Sau đó xóa Pod và claim.
+5. Làm cho chính PV đó dùng lại được mà không xóa nó. Tạo PVC `log-claim-2` bind vào đúng PV này, rồi tạo lại Pod `logger` với claim mới. File `/log/app.log` phải có hai dòng.
 
 <Solution>
 
@@ -359,7 +311,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - worker1
+                - kind-worker
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -385,7 +337,7 @@ spec:
   containers:
     - name: logger
       image: busybox:1.36
-      command: ["sh", "-c", "echo first run >> /log/app.log; sleep 3600"]
+      command: ["sh", "-c", "echo start >> /log/app.log; sleep 3600"]
       volumeMounts:
         - name: log
           mountPath: /log
@@ -398,12 +350,11 @@ spec:
 ```bash
 kubectl create namespace demo
 kubectl apply -f pv-log.yaml -f logger.yaml
-kubectl wait -n demo --for=condition=Ready pod/logger
-kubectl get pv pv-log
+kubectl wait -n demo --for=condition=Ready pod/logger --timeout=120s
 kubectl exec -n demo logger -- cat /log/app.log
 ```
 
-PV đang `Bound` với `demo/log-claim`. Bây giờ hãy bảo vệ dữ liệu, rồi xóa Pod và claim:
+Lệnh cuối in ra một dòng `start`. Hãy đổi policy **trước**, rồi mới xóa Pod và claim:
 
 ```bash
 kubectl patch pv pv-log -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
@@ -412,16 +363,16 @@ kubectl delete pvc log-claim -n demo
 kubectl get pv pv-log
 ```
 
-Status lúc này là `Released`. Hãy gỡ tham chiếu tới claim cũ để PV trở lại `Available`:
+PV đang `Released`. Gỡ tham chiếu tới claim cũ để PV trở lại `Available`:
 
 ```bash
 kubectl patch pv pv-log --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
 kubectl get pv pv-log
 ```
 
-Bind claim mới vào PV này theo tên rồi đọc file:
+Claim mới chọn PV này bằng `volumeName`:
 
-```yaml title="reader.yaml"
+```yaml title="log-claim-2.yaml" {10}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -435,36 +386,22 @@ spec:
   resources:
     requests:
       storage: 500Mi
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: reader
-  namespace: demo
-spec:
-  containers:
-    - name: reader
-      image: busybox:1.36
-      command: ["sh", "-c", "cat /log/app.log; sleep 3600"]
-      volumeMounts:
-        - name: log
-          mountPath: /log
-  volumes:
-    - name: log
-      persistentVolumeClaim:
-        claimName: log-claim-2
 ```
+
+Trong `logger.yaml`, chỉ tên claim phải đổi. Ở đây `sed` đổi tên đó:
 
 ```bash
-kubectl apply -f reader.yaml
-kubectl wait -n demo --for=condition=Ready pod/reader
+kubectl apply -f log-claim-2.yaml
+sed -i 's/claimName: log-claim$/claimName: log-claim-2/' logger.yaml
+kubectl apply -f logger.yaml
+kubectl wait -n demo --for=condition=Ready pod/logger --timeout=60s
 kubectl get pvc log-claim-2 -n demo
-kubectl logs -n demo reader
+kubectl exec -n demo logger -- cat /log/app.log
 ```
 
-Claim đang `Bound` với `pv-log` và log in ra `first run`.
+Claim đang `Bound` với `pv-log`, và file có hai dòng `start`. Dòng đầu là của Pod cũ.
 
-Dọn dẹp. Reclaim policy là `Retain`, nên thư mục `/mnt/pv-log` vẫn nằm trên node cho tới khi bạn tự xóa nó ở đó:
+Dọn dẹp. Thư mục `/mnt/pv-log` vẫn nằm trên node, vì policy là `Retain`:
 
 ```bash
 kubectl delete namespace demo
@@ -475,7 +412,7 @@ kubectl delete pv pv-log
 
 </Lab>
 
-<Lab title="Sửa một claim và dùng nó trong Deployment">
+<Lab title="Sửa một claim kẹt ở Pending">
 
 Tạo trạng thái ban đầu:
 
@@ -507,66 +444,57 @@ spec:
   resources:
     requests:
       storage: 500Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.29
+      volumeMounts:
+        - name: site
+          mountPath: /usr/share/nginx/html
+  volumes:
+    - name: site
+      persistentVolumeClaim:
+        claimName: site
 ```
 
 ```bash
 kubectl create namespace demo
 kubectl apply -f site.yaml
-kubectl create deployment web -n demo --image=nginx:1.29
 ```
 
-1. Claim `site` đang `Pending`. Hãy tìm nguyên nhân và sửa claim để nó bind vào `pv-site`. Không thay đổi PV.
-2. Deployment `web` có sẵn mount claim này tại `/usr/share/nginx/html`, và Pod của nó ở trạng thái `Running`.
+Pod `web` đang `Pending`. Tìm nguyên nhân và làm cho Pod chạy. Không đổi PV và không đổi Pod.
 
 <Solution>
 
-Đọc event của claim rồi so sánh class với PV:
+Pod chờ claim `site`. Hãy đọc event của claim rồi so sánh class với PV:
 
 ```bash
+kubectl get pod,pvc -n demo
 kubectl describe pvc site -n demo
 kubectl get pv pv-site
 ```
-
-Event nêu tên class sai:
 
 ```text
 Warning  ProvisioningFailed  persistentvolume-controller  storageclass.storage.k8s.io "manuel" not found
 ```
 
-PV có class `manual`, nghĩa là tên class trong claim bị gõ sai. Hãy lưu claim, sửa class rồi tạo lại claim. Bạn cũng có thể sửa file bằng editor:
+PV có class `manual`, còn claim bị gõ sai thành `manuel`. Hãy lưu claim, sửa tên class rồi tạo lại claim:
 
 ```bash
 kubectl get pvc site -n demo -o yaml > claim.yaml
 sed -i 's/storageClassName: manuel/storageClassName: manual/' claim.yaml
 kubectl replace --force -f claim.yaml
-kubectl wait -n demo --for=jsonpath='{.status.phase}'=Bound pvc/site --timeout=60s
-kubectl get pvc site -n demo
+kubectl wait -n demo --for=condition=Ready pod/web --timeout=120s
+kubectl get pod,pvc -n demo
 ```
 
-Claim đã `Bound` với `pv-site`. Bây giờ hãy thêm claim vào Pod template. Bạn cũng có thể gõ chính các dòng này bằng `kubectl edit deployment web -n demo`:
-
-```yaml title="web-claim.yaml"
-spec:
-  template:
-    spec:
-      containers:
-        - name: nginx
-          volumeMounts:
-            - name: site
-              mountPath: /usr/share/nginx/html
-      volumes:
-        - name: site
-          persistentVolumeClaim:
-            claimName: site
-```
-
-```bash
-kubectl patch deployment web -n demo --patch-file web-claim.yaml
-kubectl rollout status deployment web -n demo
-kubectl describe pvc site -n demo | grep 'Used By'
-```
-
-`Used By` hiện Pod mới của Deployment.
+Claim đã `Bound` với `pv-site`, và Pod tự start mà bạn không phải làm gì thêm.
 
 Dọn dẹp:
 
@@ -579,14 +507,11 @@ kubectl delete pv pv-site
 
 </Lab>
 
-<Callout type="exam">
-`kubectl create` không có generator cho PV và PVC. Hãy copy manifest từ trang "Configure a Pod to Use a PersistentVolume for Storage" trong tài liệu Kubernetes rồi sửa các giá trị. Sau mỗi bước, hãy chạy `kubectl get pv,pvc`. Nếu claim đang `Pending`, hãy so sánh `storageClassName`, `accessModes` và kích thước trên cả hai object.
-</Callout>
-
 ## Tóm tắt
 
-- PV là storage ở phạm vi cluster. PVC là yêu cầu xin storage trong một namespace. Pod tham chiếu PVC theo tên.
-- Claim bind vào một PV khi class, access mode, kích thước và volume mode đều khớp. Claim nhận trọn cả PV. Muốn sửa một claim đang `Pending`, hãy tạo lại nó bằng `kubectl replace --force`.
-- `storageClassName: ""` nghĩa là không có class và không có dynamic provisioning. Thiếu field này nghĩa là dùng default StorageClass.
-- Với `Retain`, PV chuyển sang `Released` và giữ dữ liệu. Với `Delete`, PV và storage đều bị xóa.
-- PVC đang được dùng và PV đang bound được finalizer bảo vệ. Khi bạn xóa, chúng ở trạng thái `Terminating` cho tới khi không còn được dùng nữa.
+- PV là storage có thật, PVC là yêu cầu xin storage, và Pod chỉ nêu tên claim.
+- Claim bind vào một PV khi class, access mode, dung lượng và volume mode đều khớp, và nhận trọn PV đó.
+- `storageClassName: ""` nghĩa là không có class. Thiếu field này thì claim nhận default StorageClass.
+- Sau khi claim bị xóa, `Retain` giữ PV ở trạng thái `Released` cùng dữ liệu, còn `Delete` xóa cả hai. Gỡ `claimRef` để dùng lại PV `Released`.
+- PV nằm trên một node cần `nodeAffinity`, để scheduler đặt Pod lên đúng node đó.
+- Muốn sửa một claim đang `Pending`, hãy tạo lại nó bằng `kubectl replace --force`.

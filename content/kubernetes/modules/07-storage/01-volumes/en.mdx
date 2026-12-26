@@ -1,24 +1,19 @@
 ---
 title: Volumes
-description: Give containers a directory that survives restarts and can be shared. Covers emptyDir, projected, hostPath, other volume types, subPath, and read-only mounts.
+description: Give a Pod a directory that survives container restarts and that its containers can share, then choose the right volume type for each kind of data.
 ---
 
-A container writes files to its own writable layer. When the container crashes, the kubelet starts it again from the image, and those files are gone. A **volume** is a directory that Kubernetes gives to the Pod. It survives container restarts, and the containers of the Pod can share it.
+A container writes files to a temporary layer of its own. When the container crashes, the kubelet starts it again from the image, and those files are gone. Another container in the same Pod cannot read them either. A **volume** solves both problems: it is a directory that belongs to the Pod, not to one container.
 
-## Volume and volumeMount
+After this lesson you can add a volume to a Pod and to a Deployment, and you can choose the volume type that fits.
 
-You declare a volume in two places of the Pod spec:
+## Two containers share one directory
 
-- `spec.volumes` says **what** the storage is: a name and a volume type.
-- `spec.containers[*].volumeMounts` says **where** a container sees it: the name of the volume and a `mountPath`.
-
-Each container mounts a volume on its own. Two containers can mount the same volume at different paths. A container that does not list the volume cannot see it.
+The Pod `web` has two containers. The container `writer` writes a web page every 5 seconds, and the container `nginx` serves this page. Both use the volume `html`:
 
 <Diagram name="pod-volumes" />
 
-The manifest below builds the `html` part of the diagram. The `writer` container creates a web page and the `nginx` container serves it:
-
-```yaml title="shared-volume.yaml"
+```yaml title="shared-volume.yaml" {10-12,17-20,21-23}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -44,29 +39,83 @@ spec:
       emptyDir: {}
 ```
 
+You declare a volume in two places:
+
+- `volumes` says which volumes the Pod **has**. Here the volume has the name `html` and the type `emptyDir`, a directory that is empty at the start.
+- `volumeMounts` says where a container **sees** the volume. `writer` sees it at `/data`, and `nginx` sees it at `/usr/share/nginx/html`.
+
+The `name` connects the two places. If `volumeMounts` uses a name that is not in `volumes`, the API server rejects the Pod. A container without `volumeMounts` does not see the volume.
+
+`readOnly: true` stops `nginx` from writing to the volume. `writer` can still write, because each container has its own setting.
+
+Create the Pod and read the web page from the container `nginx`:
+
 ```bash
 kubectl apply -f shared-volume.yaml
-kubectl wait --for=condition=Ready pod/web
+kubectl wait --for=condition=Ready pod/web --timeout=120s
 kubectl exec web -c nginx -- cat /usr/share/nginx/html/index.html
 ```
 
-The last command prints the date that `writer` wrote. The `name` of a volume mount must match the `name` of a volume in the same Pod. If it does not, the API server rejects the Pod.
+The last command prints the date that `writer` just wrote.
 
-### Add a volume to a workload that already runs
+### The data survives a container restart
 
-You cannot add a volume to a running Pod. Save its manifest, add `volumes` and `volumeMounts` in the file, and create the Pod again:
+Write a file to the volume, then stop nginx. The kubelet starts a new container:
 
 ```bash
-kubectl get pod web -o yaml > web.yaml
-# Add the volume in web.yaml
-kubectl replace --force -f web.yaml
+kubectl exec web -c writer -- sh -c 'echo "still here" > /data/note.txt'
+kubectl exec web -c nginx -- nginx -s stop
+sleep 5
+kubectl get pod web
+kubectl exec web -c nginx -- cat /usr/share/nginx/html/note.txt
 ```
 
-`replace --force` deletes the old Pod, so the data in its `emptyDir` volumes is lost. The command waits until the old Pod is gone, here about 30 seconds.
+```text
+2026/12/26 08:07:41 [notice] 52#52: signal process started
+NAME   READY   STATUS    RESTARTS     AGE
+web    2/2     Running   1 (4s ago)   20s
+still here
+```
 
-In a Deployment, the volume belongs to the Pod template. `volumes` is at the level of `containers`, and `volumeMounts` is inside the container:
+The first line comes from nginx and says that it got the stop command. `RESTARTS` is 1, but the file is still there. It is different when you delete the whole Pod: Kubernetes deletes an `emptyDir` volume together with the Pod.
 
-```yaml title="cache.yaml"
+### See the volumes of a Pod
+
+`kubectl describe pod web` prints the mounts of each container, and then the volumes of the Pod. These are the lines to read:
+
+```text
+    Mounts:
+      /usr/share/nginx/html from html (ro)
+Volumes:
+  html:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:
+    SizeLimit:  <unset>
+```
+
+`ro` means read-only, and `rw` means that the container can read and write.
+
+## Choose a volume type
+
+`emptyDir` is only one of many types. Choose by the job that you have:
+
+| You need | Volume type | When the Pod is deleted |
+| --- | --- | --- |
+| A place for temporary files, or for files that containers exchange | `emptyDir` | The data is gone |
+| Configuration as files in a container | `configMap`, `secret`, `downwardAPI`, `projected` | The files are gone, the original object stays |
+| Files of the node | `hostPath` | The files stay on the node |
+| Application data that lives longer than the Pod | `persistentVolumeClaim` | The data stays |
+
+With every type, the data survives a container restart. The last type is for databases and other real data, so it has its own lesson: [PersistentVolumes and PersistentVolumeClaims](/learn/kubernetes/storage/persistent-volumes-and-claims).
+
+
+## Add a volume to a Deployment
+
+The data of an `emptyDir` is on the disk of the node, in the directory `/var/lib/kubelet`. A small cache can live in RAM instead, which is faster. This example adds such a cache to a running Deployment.
+
+In a Deployment, `volumes` and `volumeMounts` are in the Pod template. `volumes` is at the level of `containers`, and `volumeMounts` is inside the container:
+
+```yaml title="cache.yaml" {6-13}
 spec:
   template:
     spec:
@@ -77,85 +126,66 @@ spec:
               mountPath: /var/cache/nginx
       volumes:
         - name: cache
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
 ```
-
-Add these lines with `kubectl edit deployment <name>`, or save them in a file and run `kubectl patch deployment <name> --patch-file cache.yaml`. Both ways start a rollout, and the new Pods have the volume.
-
-## How long the data lives
-
-The volume type decides where the directory comes from and how long the data lives.
-
-| Group | Volume types | Lifetime of the data |
-| --- | --- | --- |
-| Shares the life of the Pod | `emptyDir`, `configMap`, `secret`, `downwardAPI`, `projected`, `image`, `ephemeral` | Created when the Pod starts on a node, deleted when the Pod is removed. |
-| Points to storage by location | `hostPath`, `nfs`, `iscsi`, `fc` | The data stays after the Pod is removed. |
-| Uses a claim | `persistentVolumeClaim` | The data lives as long as the PersistentVolume behind the claim. |
-
-With every type, the data survives a container restart. The last group is the normal way to keep application data. It has its own lesson: [PersistentVolumes and PersistentVolumeClaims](/learn/kubernetes/storage/persistent-volumes-and-claims).
-
-Kubernetes no longer includes the old drivers for cloud disks, such as `awsElasticBlockStore`. Vendor storage now comes from a **CSI driver**. CSI (Container Storage Interface) is the common standard that connects a storage system to Kubernetes, and the driver is the software that you install in the cluster for that system. You use this storage through a PersistentVolumeClaim.
-
-## emptyDir
-
-An `emptyDir` volume starts as an empty directory. Kubernetes creates it when the Pod is assigned to a node. It deletes the volume and all its data when the Pod is removed from that node. A container crash does not remove the Pod, so the data is safe across container restarts.
-
-Use it for scratch space, a cache, or files that one container prepares for another, as in [Multi-container Pods](/learn/kubernetes/workloads/multi-container-pods).
-
-By default the data is on the disk of the node, under the kubelet directory (usually `/var/lib/kubelet`). Two fields change this:
 
 | Field | Effect |
 | --- | --- |
-| `medium: Memory` | Kubernetes mounts a tmpfs, a file system in RAM. It is fast, but the files count against the memory limit of the container that wrote them. |
-| `sizeLimit` | The largest size of the volume, for example `500Mi`. The kubelet evicts a Pod that writes more than the limit to a disk-backed `emptyDir`. |
+| `medium: Memory` | Puts the volume in RAM, as a file system of the type `tmpfs`. Its files count against the memory limit of the container that wrote them. |
+| `sizeLimit` | The largest size of the volume. For a volume on disk, the kubelet evicts a Pod that writes more than this. |
 
-```yaml
-  volumes:
-    - name: cache
-      emptyDir:
-        sizeLimit: 500Mi
-    - name: scratch
-      emptyDir:
-        medium: Memory
-        sizeLimit: 64Mi
+Always set `sizeLimit` together with `medium: Memory`. Without it, the volume can use RAM up to the memory limit of the Pod. If the Pod has no limit either, the volume can use all the memory of the node.
+
+The file above has only the part that you add. `kubectl patch` merges this part into the Deployment, and the Deployment replaces its Pods:
+
+```bash
+kubectl create deployment shop --image=nginx:1.29
+kubectl patch deployment shop --patch-file cache.yaml
+kubectl rollout status deployment shop
+kubectl exec deployment/shop -- df -h /var/cache/nginx
 ```
 
-Always set `sizeLimit` on a memory-backed volume. Without it, the volume can grow up to the memory limit of the Pod, or up to all allocatable memory of the node if the Pod has no memory limit.
+```text
+Filesystem      Size  Used Avail Use% Mounted on
+tmpfs            64M     0   64M   0% /var/cache/nginx
+```
 
-## Volumes that Kubernetes fills with data
+You can also run `kubectl edit deployment shop` and type the same lines. The result is the same.
 
-### configMap, secret, and downwardAPI
+<Callout type="note" title="A running Pod cannot get a new volume">
+For a Pod that does not belong to a Deployment, save the manifest with `kubectl get pod web -o yaml > web.yaml`, add the volume to the file, and run `kubectl replace --force -f web.yaml`. This command deletes the old Pod and creates a new one, so the data in the `emptyDir` volumes of the old Pod is lost.
+</Callout>
 
-These types mount API data as read-only files:
+## Put API data into files
 
-- `configMap`: one file for each key of a ConfigMap. See [ConfigMaps](/learn/kubernetes/configuration/configmaps).
-- `secret`: one file for each key of a Secret. The files are on a tmpfs, so they are never written to the disk of the node. See [Secrets](/learn/kubernetes/configuration/secrets).
-- `downwardAPI`: files with information about the Pod itself, such as its labels. See [Commands, args, and env](/learn/kubernetes/configuration/commands-args-and-env).
+You already used three volume types that take their data from the API: `configMap` in [ConfigMaps](/learn/kubernetes/configuration/configmaps), `secret` in [Secrets](/learn/kubernetes/configuration/secrets), and `downwardAPI` in [Commands, args, and env](/learn/kubernetes/configuration/commands-args-and-env). Their files are read-only. When the object changes, the kubelet updates the files after a short delay.
 
-The referenced object must be in the namespace of the Pod. When it changes, the kubelet updates the files after a short delay.
+A mount with `subPath` is the exception. `subPath` mounts only one file of the volume, so the other files in the target directory stay visible. In return, this file keeps the old content until the Pod is restarted.
 
-### projected
+### Combine sources with projected
 
-A `projected` volume puts several sources into one directory. The sources can be `configMap`, `secret`, `downwardAPI`, `serviceAccountToken`, `clusterTrustBundle`, and `podCertificate`.
+An application wants to see its configuration, a password, and the labels of the Pod in the same directory, `/etc/bundle`. You cannot mount three volumes at one path. A `projected` volume solves this: it puts several sources into one directory.
 
-```yaml title="projected.yaml"
+```yaml title="bundle.yaml" {18-31}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: app
+  name: bundle
   labels:
-    app: demo
+    tier: backend
 spec:
   containers:
     - name: app
       image: busybox:1.36
       command: ["sleep", "3600"]
       volumeMounts:
-        - name: all-in-one
-          mountPath: /etc/app
+        - name: bundle
+          mountPath: /etc/bundle
           readOnly: true
   volumes:
-    - name: all-in-one
+    - name: bundle
       projected:
         sources:
           - configMap:
@@ -170,36 +200,41 @@ spec:
                 - path: labels
                   fieldRef:
                     fieldPath: metadata.labels
-          - serviceAccountToken:
-              path: token
-              expirationSeconds: 3600
 ```
 
-This manifest needs the ConfigMap `app-config` and the Secret `app-secret`, so do not apply it yet. The second lab at the end creates both objects in the namespace `demo` and runs a similar Pod.
+- The source `configMap` has no `items`, so each key of the ConfigMap becomes a file.
+- The source `secret` takes only the key `password` and writes it to the file `credentials/password`. Here the name of the Secret is in the field `name`. In a separate `secret` volume, this field is `secretName`.
+- The source `downwardAPI` writes the labels of the Pod to the file `labels`.
 
-Two details differ from the single volume types:
+Create the ConfigMap and the Secret first, then the Pod. The Secret gets a random value:
 
-- A Secret source uses the field `name`. A `secret` volume uses `secretName`.
-- You set `defaultMode` once for the whole projected volume, not for each source.
+```bash
+kubectl create configmap app-config --from-literal=mode=production
+kubectl create secret generic app-secret --from-literal=password="$(openssl rand -hex 12)"
+kubectl apply -f bundle.yaml
+kubectl wait --for=condition=Ready pod/bundle --timeout=60s
+kubectl exec bundle -- ls /etc/bundle /etc/bundle/credentials/
+kubectl exec bundle -- cat /etc/bundle/labels
+```
 
-The `serviceAccountToken` source asks for a short-lived token of the ServiceAccount of the Pod. The kubelet replaces the token before it expires. `expirationSeconds` is 3600 by default and cannot be less than 600. The token that every Pod gets under `/var/run/secrets/kubernetes.io/serviceaccount` comes from a projected volume of this kind. See [ServiceAccounts](/learn/kubernetes/security/service-accounts).
+```text
+/etc/bundle:
+credentials
+labels
+mode
 
-## hostPath
+/etc/bundle/credentials/:
+password
+tier="backend"
+```
 
-A `hostPath` volume mounts a file or a directory of the node into the Pod. The data stays on that node. If the Pod moves to another node, it sees a different directory.
+Every Pod already has a volume of this type. Kubernetes uses the source `serviceAccountToken` to give the container a short-lived token for the Kubernetes API. [ServiceAccounts](/learn/kubernetes/security/service-accounts) explains this token.
 
-The optional `type` field tells the kubelet what to check before it mounts the path:
+## Read files of the node with hostPath
 
-| `type` | Behavior |
-| --- | --- |
-| `""` (default) | No check. |
-| `DirectoryOrCreate` | Creates an empty directory with mode 0755 if nothing exists at the path. |
-| `Directory` | A directory must exist. |
-| `FileOrCreate` | Creates an empty file with mode 0644 if nothing exists. It does not create the parent directory. |
-| `File` | A file must exist. |
-| `Socket`, `CharDevice`, `BlockDevice` | A UNIX socket, a character device, or a block device must exist. |
+A log collector must read the log files on the node. A `hostPath` volume mounts a directory or a file of the node into the Pod:
 
-```yaml title="hostpath.yaml"
+```yaml title="hostpath.yaml" {14-18}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -220,17 +255,52 @@ spec:
         type: Directory
 ```
 
+```bash
+kubectl apply -f hostpath.yaml
+kubectl wait --for=condition=Ready pod/log-reader --timeout=60s
+kubectl exec log-reader -- ls /host/var/log
+```
+
+You see the directories `containers` and `pods`, where the kubelet keeps the logs of the containers on this node. A Pod on another node sees the files of that node.
+
+The field `type` tells the kubelet what to check before the mount:
+
+| `type` | When the path does not exist on the node |
+| --- | --- |
+| `Directory`, `File` | The mount fails and the container does not start. |
+| `DirectoryOrCreate` | The kubelet creates an empty directory. |
+| `FileOrCreate` | The kubelet creates an empty file, but not the parent directory. |
+| Not set | The kubelet checks nothing. |
+
+Use `Directory` when the data must already be on the node. With a typing error in the path and `DirectoryOrCreate`, the Pod runs, but it sees an empty directory.
+
 <Callout type="warning" title="hostPath is a security risk">
-A Pod with a `hostPath` volume can read node files such as kubelet credentials or the container runtime socket, and can use them to take over the node. Use it only for node agents and static Pods, and mount it read-only. The `baseline` Pod Security Standard forbids `hostPath` volumes, see [Pod Security Standards](/learn/kubernetes/security/pod-security-standards). For application data on a node disk, use a `local` PersistentVolume.
+A Pod with `hostPath` can read the credentials of the kubelet or the socket of the container runtime, and use them to take over the node. Use this type only for node agents and static Pods, and mount it read-only. A cluster can also forbid it, see [Pod Security Standards](/learn/kubernetes/security/pod-security-standards).
 </Callout>
 
-## Other ephemeral types
+## When a volume cannot be mounted
 
-### Generic ephemeral volumes
+A Pod that waits for a volume stays in `ContainerCreating`. The reason is in the event `FailedMount`, at the end of the output of `kubectl describe pod`. Two examples are a ConfigMap that does not exist yet and a wrong path in `hostPath`:
 
-An `ephemeral` volume holds a claim template inside the Pod spec. Kubernetes creates a PersistentVolumeClaim named `<pod name>-<volume name>`. The Pod owns that claim, so the claim is deleted with the Pod. Use it when scratch space must come from a storage driver, for example on a network disk. It needs dynamic provisioning, see [StorageClasses and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
+```text
+Warning  FailedMount  kubelet  MountVolume.SetUp failed for volume "bundle" : configmap "app-config" not found
+Warning  FailedMount  kubelet  MountVolume.SetUp failed for volume "node-logs" : hostPath type check failed, /var/lgo is not a directory, ...
+```
 
-The fields in `volumeClaimTemplate` are the fields of a PersistentVolumeClaim. The next two lessons explain them, so you can come back to this part later:
+The kubelet tries again and again. After you create the missing ConfigMap, the Pod starts by itself.
+
+Delete the example objects before the labs:
+
+```bash
+kubectl delete pod web bundle log-reader
+kubectl delete deployment shop
+kubectl delete configmap app-config
+kubectl delete secret app-secret
+```
+
+<More title="Two rare volume types: ephemeral and image">
+
+An `ephemeral` volume is deleted with the Pod, like `emptyDir`, but a storage driver provides the space, for example on a network disk. Kubernetes creates a PersistentVolumeClaim with the name `<pod name>-<volume name>` for it. The next two lessons explain the fields in `volumeClaimTemplate`:
 
 ```yaml
   volumes:
@@ -245,9 +315,7 @@ The fields in `volumeClaimTemplate` are the fields of a PersistentVolumeClaim. T
                 storage: 1Gi
 ```
 
-### Image volumes
-
-An `image` volume mounts the files of a container image or OCI artifact as a read-only directory. This feature is stable since Kubernetes v1.36, and the container runtime must support it. Use it to ship data, such as static files, apart from the application image.
+An `image` volume mounts the files of a container image as a read-only directory. With it, you ship data apart from the image of the application. This type is stable since Kubernetes v1.36, and the container runtime must support it:
 
 ```yaml
   volumes:
@@ -257,65 +325,23 @@ An `image` volume mounts the files of a container image or OCI artifact as a rea
         pullPolicy: IfNotPresent
 ```
 
-## Mount options
+</More>
 
-These fields belong to an item of `volumeMounts`, so each container sets them for its own mount.
+<More title="Rare fields of volumeMounts">
 
-### subPath
+- `subPathExpr` is like `subPath`, but it builds the path from environment variables with the syntax `$(VAR_NAME)`. You cannot set both on one mount.
+- `recursiveReadOnly: Enabled` goes together with `readOnly: true`. If the node has another disk mounted in a subdirectory, for example `/var/log/audit` below `/var/log`, a container with only `readOnly: true` can still write to that disk.
+- `mountPropagation` decides whether mounts that are made later on the node appear in the container. Storage drivers need this field. Applications do not.
 
-`subPath` mounts one sub-directory or one file of the volume instead of its root. Use it to add one file to a directory without hiding the other files in it:
+</More>
 
-```yaml
-      volumeMounts:
-        - name: config
-          mountPath: /etc/nginx/conf.d/default.conf
-          subPath: default.conf
-          readOnly: true
-```
-
-A `subPath` mount of a `configMap`, `secret`, `downwardAPI`, or `projected` volume does not get updates when the source changes. You must restart the Pod. The related field `subPathExpr` builds the path from environment variables with the `$(VAR_NAME)` syntax. You cannot set both fields on one mount.
-
-### readOnly
-
-`readOnly: true` stops this container from writing to the mount. Another container of the Pod can still mount the same volume read-write.
-
-On Linux, `readOnly: true` applies only to the mount itself. If the node has another disk mounted in a subdirectory, for example `/var/log/audit` below `/var/log`, the container can still write there. Also set `recursiveReadOnly: Enabled` to make the subdirectory read-only.
-
-### mountPropagation
-
-`mountPropagation` controls whether mounts made on the node later appear inside the container, and the other way round. The values are `None` (default), `HostToContainer`, and `Bidirectional`. Only privileged containers can use `Bidirectional`. Storage drivers need this field. Applications do not.
-
-## Check the volumes of a Pod
-
-```bash
-kubectl describe pod web
-kubectl get pod web -o jsonpath='{.spec.volumes[*].name}{"\n"}'
-kubectl exec web -c nginx -- df -h /usr/share/nginx/html
-```
-
-`kubectl describe pod` lists the mounts of each container and, under `Volumes`, the type and source of each volume. These are the lines to read:
-
-```text
-    Mounts:
-      /usr/share/nginx/html from html (ro)
-Volumes:
-  html:
-    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
-    Medium:
-    SizeLimit:  <unset>
-```
-
-`ro` means read-only and `rw` means read-write.
-
-A Pod that waits for a volume stays in `ContainerCreating`. The events show the reason, for example a ConfigMap that does not exist:
-
-```text
-Warning  FailedMount  kubelet  MountVolume.SetUp failed for volume "config" : configmap "app-config" not found
-```
+<Callout type="exam">
+`kubectl run` cannot add volumes. Generate the manifest with `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > pod.yaml`, then add `volumes` and `volumeMounts` by hand. If you forget a field name, run `kubectl explain pod.spec.volumes.emptyDir` or `kubectl explain pod.spec.containers.volumeMounts`.
+</Callout>
 
 ## Practice
 
-<Lab title="Give an existing Deployment a shared volume">
+<Lab title="Add a shared volume to an existing Deployment">
 
 Create the start state:
 
@@ -327,12 +353,12 @@ kubectl create deployment web -n demo --image=nginx:1.29
 Change the Deployment `web` without deleting it:
 
 1. Add a second container `writer` with the image `busybox:1.36`. It writes the current date to `/work/index.html` every 5 seconds.
-2. Both containers share one volume named `html`. It is stored in memory and limited to 32Mi.
+2. Both containers share one volume named `html`. The volume is in RAM and has at most 32Mi.
 3. The container `nginx` serves the file from `/usr/share/nginx/html` and cannot write to the volume.
 
 <Solution>
 
-Put the container, the mounts, and the volume in a patch file. `kubectl edit deployment web -n demo` with the same lines works too:
+Put the new container, the mounts, and the volume into a patch file:
 
 ```yaml title="web-html.yaml"
 spec:
@@ -363,7 +389,7 @@ kubectl rollout status deployment web -n demo
 kubectl get pods -n demo
 ```
 
-When only the new Pod with two containers is left, check the result:
+When only the new Pod with two containers (`2/2`) is left, check the result:
 
 ```bash
 kubectl exec -n demo deployment/web -c nginx -- cat /usr/share/nginx/html/index.html
@@ -371,58 +397,97 @@ kubectl exec -n demo deployment/web -c nginx -- touch /usr/share/nginx/html/test
 kubectl exec -n demo deployment/web -c nginx -- df -h /usr/share/nginx/html
 ```
 
-The first command prints the date that `writer` wrote. The `touch` command fails with `Read-only file system`. The `df` command shows a `tmpfs` file system.
+The first command prints the date that `writer` wrote. The `touch` command fails with `Read-only file system`. The `df` command shows a `tmpfs` file system with a size of 32M.
+
+Clean up:
+
+```bash
+kubectl delete namespace demo
+```
 
 </Solution>
 
 </Lab>
 
-<Lab title="Combine a ConfigMap, a Secret, and Pod labels in one directory">
+<Lab title="Repair a Pod that stays in ContainerCreating">
 
-In the namespace `demo`:
+Create the start state:
 
-1. Create a ConfigMap `app-config` with the key `mode` and the value `production`.
-2. Create a Secret `app-secret` with the key `password`. Any value is fine.
-3. Create a Pod `bundle` with the image `busybox:1.36`, the command `sleep 3600`, and the label `tier=backend`.
-4. The Pod mounts one read-only volume at `/etc/bundle`. The directory holds the file `mode` from the ConfigMap, the file `credentials/password` from the Secret, and the file `labels` with the labels of the Pod.
-
-<Solution>
-
-Create the two sources. The Secret gets a random value, so no password is written in a file or in the shell history:
-
-```bash
-kubectl create configmap app-config -n demo --from-literal=mode=production
-kubectl create secret generic app-secret -n demo --from-literal=password="$(openssl rand -hex 12)"
-```
-
-```yaml title="bundle.yaml"
+```yaml title="report.yaml"
 apiVersion: v1
 kind: Pod
 metadata:
-  name: bundle
+  name: report
   namespace: demo
   labels:
-    tier: backend
+    team: finance
 spec:
   containers:
     - name: app
       image: busybox:1.36
       command: ["sleep", "3600"]
       volumeMounts:
-        - name: bundle
-          mountPath: /etc/bundle
+        - name: settings
+          mountPath: /etc/report
           readOnly: true
   volumes:
-    - name: bundle
+    - name: settings
       projected:
         sources:
           - configMap:
-              name: app-config
-          - secret:
-              name: app-secret
-              items:
-                - key: password
-                  path: credentials/password
+              name: report-confg
+```
+
+```bash
+kubectl create namespace demo
+kubectl create configmap report-config -n demo --from-literal=mode=daily
+kubectl apply -f report.yaml
+```
+
+1. The Pod `report` does not start. Find the reason and repair the Pod. Do not change the ConfigMap.
+2. The directory `/etc/report` must also have a file `labels` with the labels of the Pod.
+
+<Solution>
+
+Read the events of the Pod:
+
+```bash
+sleep 5
+kubectl get pod report -n demo
+kubectl describe pod report -n demo | tail -n 5
+```
+
+The event names a ConfigMap that does not exist:
+
+```text
+MountVolume.SetUp failed for volume "settings" : configmap "report-confg" not found
+```
+
+The right name is `report-config`. Correct the name in the file, and add a second source for the labels:
+
+```yaml title="report.yaml" {22-27}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+  namespace: demo
+  labels:
+    team: finance
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: settings
+          mountPath: /etc/report
+          readOnly: true
+  volumes:
+    - name: settings
+      projected:
+        sources:
+          - configMap:
+              name: report-config
           - downwardAPI:
               items:
                 - path: labels
@@ -430,34 +495,32 @@ spec:
                     fieldPath: metadata.labels
 ```
 
+The volumes of an existing Pod cannot be changed, so create the Pod again from the file:
+
 ```bash
-kubectl apply -f bundle.yaml
-kubectl wait -n demo --for=condition=Ready pod/bundle
-kubectl exec -n demo bundle -- ls /etc/bundle /etc/bundle/credentials/
-kubectl exec -n demo bundle -- cat /etc/bundle/mode /etc/bundle/labels
+kubectl replace --force -f report.yaml
+kubectl wait --for=condition=Ready pod/report -n demo --timeout=60s
+kubectl exec -n demo report -- ls /etc/report
+kubectl exec -n demo report -- cat /etc/report/labels
 ```
 
-The first `exec` lists `credentials`, `labels`, and `mode`, then `password`. The second one prints `productiontier="backend"`: the value `production` from the ConfigMap has no line break at the end, so the labels follow on the same line.
+The `ls` command prints `labels` and `mode`. The file `labels` contains `team="finance"`.
 
-Clean up both labs and the Pod `web` from the first example:
+Clean up:
 
 ```bash
 kubectl delete namespace demo
-kubectl delete pod web
 ```
 
 </Solution>
 
 </Lab>
 
-<Callout type="exam">
-`kubectl run` cannot add volumes. Generate the Pod with `kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > pod.yaml`, then add `volumes` and `volumeMounts` by hand. If you forget a field name, run `kubectl explain pod.spec.volumes.emptyDir` or `kubectl explain pod.spec.containers.volumeMounts`. Check that both names match.
-</Callout>
-
 ## Summary
 
-- A volume is declared in `spec.volumes` and mounted per container in `volumeMounts`. In a Deployment, both are in the Pod template. Data in any volume survives a container restart.
-- `emptyDir` lives as long as the Pod stays on its node. `medium: Memory` uses RAM that counts against the memory limit, and `sizeLimit` caps the size.
-- `configMap`, `secret`, `downwardAPI`, and `projected` volumes mount API data as read-only files. A `subPath` mount of them does not get updates.
-- `hostPath` uses the file system of one node. It is a security risk, so keep it for node agents and static Pods.
-- For data that must outlive the Pod, use a `persistentVolumeClaim`, the topic of the next lesson.
+- You declare a volume in `volumes` and mount it into each container with `volumeMounts`. In a Deployment, both are in the Pod template.
+- The data in a volume survives a container restart. An `emptyDir` is gone when the Pod is deleted.
+- `medium: Memory` puts an `emptyDir` in RAM, and its files count against the memory limit. Set `sizeLimit` too.
+- `projected` combines a ConfigMap, a Secret, Pod labels, and a token in one directory. A mount with `subPath` gets no updates.
+- `hostPath` reads files of the node and is a security risk. For data that must live longer than the Pod, use a `persistentVolumeClaim`.
+- When a Pod stays in `ContainerCreating`, read the event `FailedMount`.

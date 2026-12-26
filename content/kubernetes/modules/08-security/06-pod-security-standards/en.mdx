@@ -1,188 +1,239 @@
 ---
 title: Pod Security Standards
-description: Block dangerous Pods in a namespace with the levels privileged, baseline, and restricted, and fix a Pod that the check rejects.
+description: Use one label to make a namespace refuse dangerous Pods, read the message, and repair a Pod or a Deployment so that it can run.
 ---
 
-The `PodSecurity` plugin is the built-in way to stop dangerous Pods. It is enabled by default and replaces PodSecurityPolicy, which was removed in v1.25. It checks each Pod against one of three **Pod Security Standards**:
+In [Security contexts](/learn/kubernetes/security/security-contexts), you hardened a Pod yourself. But nothing forces your colleagues to do the same. The API server has the built-in admission plugin `PodSecurity` for this. With only one label on the namespace, the plugin refuses every Pod that is not safe enough.
 
-| Level | What it allows |
-| --- | --- |
-| `privileged` | Everything. For system workloads such as CNI plugins and storage drivers. |
-| `baseline` | A Pod with default settings. Blocks known privilege escalations: privileged containers, host namespaces (`hostNetwork`, `hostPID`, `hostIPC`), `hostPath` volumes, host ports, extra capabilities. |
-| `restricted` | Only hardened Pods. Adds to `baseline`: run as non-root, `allowPrivilegeEscalation: false`, drop `ALL` capabilities, a seccomp profile, and a short list of volume types. |
+After this lesson you can protect a namespace, and you can repair a Pod or a Deployment that this namespace refuses.
 
-You choose a level for each namespace with labels. There are three modes, and each mode can use a different level:
+## A Pod is refused
 
-| Mode | Label | Effect of a violation |
-| --- | --- | --- |
-| `enforce` | `pod-security.kubernetes.io/enforce` | The Pod is rejected. |
-| `audit` | `pod-security.kubernetes.io/audit` | The Pod is allowed. An annotation is added to the audit log event. |
-| `warn` | `pod-security.kubernetes.io/warn` | The Pod is allowed. The client sees a warning. |
-
-<Diagram name="pod-security-check" />
-
-A namespace without these labels is not restricted, unless the cluster administrator changed the defaults of the plugin.
-
-### Label a namespace
-
-```yaml title="namespace-demo.yaml"
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: demo
-  labels:
-    pod-security.kubernetes.io/enforce: baseline
-    pod-security.kubernetes.io/enforce-version: v1.38
-    pod-security.kubernetes.io/warn: restricted
-    pod-security.kubernetes.io/audit: restricted
-```
-
-The optional `-version` label pins the rules to a Kubernetes minor version. Without it the value is `latest`.
-
-For an existing namespace, use `kubectl label`. A server-side dry run changes nothing, but it shows which running Pods break the new level. The Pod `old` in this example has no security settings:
+Create the namespace `demo`, add the label, and create a normal Pod:
 
 ```bash
-kubectl -n demo run old --image=nginx:1.27
-kubectl label --dry-run=server --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
-kubectl label --overwrite namespace demo pod-security.kubernetes.io/enforce=restricted
-```
-
-```text
-Warning: existing pods in namespace "demo" violate the new PodSecurity enforce level "restricted:latest"
-Warning: old: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
-namespace/demo labeled (server dry run)
-```
-
-The second `label` command prints the same warnings and really sets the label. It does not delete the Pods that already run in the namespace. The level applies to Pods that are created or updated after the change.
-
-### A rejected Pod
-
-With `enforce=restricted` on the namespace, a plain Pod does not pass:
-
-```bash
-kubectl -n demo run web --image=nginx:1.27
+kubectl create namespace demo
+kubectl label namespace demo pod-security.kubernetes.io/enforce=restricted
+kubectl run web --image=busybox:1.36 -n demo -- sleep 3600
 ```
 
 ```text
 Error from server (Forbidden): pods "web" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
 ```
 
-The message lists every field to fix. Each one is a `securityContext` setting, explained in [Security contexts](/learn/kubernetes/security/security-contexts).
+The message is long, but it is easy to read. Each part names one violation, and then the field to set in parentheses:
 
-<Callout type="note">
-`enforce` checks Pod objects only. A Deployment with a bad Pod template is created without an error, but its ReplicaSet cannot create Pods. You find the `Forbidden` message in `kubectl describe replicaset <name>` and in the events of the namespace. The `warn` and `audit` modes also check workload objects, so `warn` shows the problem at the moment you create the Deployment.
-</Callout>
+| Violation | Field to set | Where |
+| --- | --- | --- |
+| `allowPrivilegeEscalation != false` | `allowPrivilegeEscalation: false` | Container |
+| `unrestricted capabilities` | `capabilities.drop: ["ALL"]` | Container |
+| `runAsNonRoot != true` | `runAsNonRoot: true` | Pod or container |
+| `seccompProfile` | `seccompProfile.type: RuntimeDefault` | Pod or container |
 
-Remove the examples. The policy and the `restricted` level would also reject objects of later lessons:
+These are the fields of the last lesson.
 
-```bash
-kubectl delete -f replica-limit.yaml
-kubectl delete namespace demo
-```
+## Repair the Pod
 
-## Practice
-
-<Lab title="Enforce Pod Security Standards and enable an admission plugin">
-
-You need a kubeadm cluster and shell access to the control plane node for part 3.
-
-1. Create the namespace `team-a`. It must enforce the `baseline` level and warn at the `restricted` level.
-2. Create the Pod below in `team-a` and read the warning. Then change the manifest so that the Pod is `Running` and `kubectl apply` prints no warning. Put every field that the warning names into a `securityContext` block of the container, at the level of `image`. The `busybox` image runs as root, so also add `runAsUser: 1000`. The next lesson, [Security contexts](/learn/kubernetes/security/security-contexts), explains these fields.
-
-```yaml title="api.yaml"
+```yaml title="web.yaml" {7-11,16-19}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: api
-  namespace: team-a
+  name: web
+  namespace: demo
 spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
   containers:
-  - name: api
-    image: busybox:1.36
-    command: ["sleep", "3600"]
-```
-
-3. Enable the admission plugin `AlwaysPullImages` on the API server. Prove that it works: a new Pod created with `imagePullPolicy: IfNotPresent` must end with `Always`.
-
-<Solution>
-
-**Part 1.** Create the namespace and add the labels:
-
-```bash
-kubectl create namespace team-a
-kubectl label namespace team-a pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted
-```
-
-**Part 2.** Create the Pod. It passes `baseline`, but the command prints a warning that starts with `Warning: would violate PodSecurity "restricted:latest"`:
-
-```bash
-kubectl apply -f api.yaml
-```
-
-Add the fields that the warning names, and `runAsUser`:
-
-```yaml title="api.yaml"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: api
-  namespace: team-a
-spec:
-  containers:
-  - name: api
+  - name: web
     image: busybox:1.36
     command: ["sleep", "3600"]
     securityContext:
-      runAsNonRoot: true
-      runAsUser: 1000
       allowPrivilegeEscalation: false
       capabilities:
         drop: ["ALL"]
-      seccompProfile:
-        type: RuntimeDefault
 ```
-
-Most `securityContext` fields of a running Pod cannot be changed, so delete the Pod and create it again:
 
 ```bash
-kubectl delete pod api -n team-a
-kubectl apply -f api.yaml
-kubectl wait -n team-a --for=condition=Ready pod/api --timeout=60s
-kubectl get pod api -n team-a
+kubectl apply -f web.yaml
+kubectl wait -n demo --for=condition=Ready pod/web --timeout=60s
+kubectl get pod web -n demo
 ```
 
-The second `apply` prints only `pod/api created`. Without `runAsUser: 1000`, the warning is gone too, but the Pod shows `CreateContainerConfigError`: `runAsNonRoot: true` does not let the root user of the image start.
+This time the API server accepts the Pod, and the Pod is `Running`.
 
-**Part 3.** On the control plane node, save a copy of the manifest outside the manifests folder and edit the file:
+The message does not mention `runAsUser`, but this Pod still needs it. The image `busybox` runs as root. Without `runAsUser: 1000`, the API server accepts the Pod, but the kubelet does not start the container, and the Pod shows `CreateContainerConfigError`.
+
+## Three levels
+
+`restricted` is the strictest of three **Pod Security Standards**:
+
+| Level | What it blocks |
+| --- | --- |
+| `privileged` | Nothing. For system components such as CNI plugins. |
+| `baseline` | Pods that can take over the node: `privileged` containers, `hostPath` volumes, `hostNetwork`, `hostPID`, `hostIPC`, host ports, and extra capabilities. |
+| `restricted` | Everything that `baseline` blocks, and also Pods without the four fields above. |
+
+A normal Pod without security settings passes `baseline`, but not `restricted`. A namespace without a label has no limits, unless the cluster administrator changed the defaults of the plugin.
+
+## Three modes
+
+The last part of the label is the mode, which says what the plugin does with a Pod that breaks the rules:
+
+| Label | When a Pod violates the level |
+| --- | --- |
+| `pod-security.kubernetes.io/enforce` | The Pod is refused. |
+| `pod-security.kubernetes.io/warn` | The Pod is created, and `kubectl` prints a warning. |
+| `pod-security.kubernetes.io/audit` | The Pod is created, and the violation is written to the audit log of the API server. kubeadm does not turn on the audit log by default. |
+
+<Diagram name="pod-security-check" />
+
+Each mode can use a different level. A common choice is to block the most dangerous Pods and to warn about the rest: `enforce=baseline` together with `warn=restricted`.
+
+The rules of a level can change with the Kubernetes version. To keep the rules of one version, add the label `pod-security.kubernetes.io/enforce-version`, for example with the value `v1.37`.
+
+## The Deployment is created, but it has no Pods
+
+This is the most common problem in a namespace with `enforce`. Create a Deployment in `demo`:
 
 ```bash
-sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
-sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl create deployment api --image=busybox:1.36 -n demo -- sleep 3600
+kubectl get deployment api -n demo
 ```
-
-Add the plugin to the existing flag:
 
 ```text
-    - --enable-admission-plugins=NodeRestriction,AlwaysPullImages
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "busybox" must set securityContext.allowPrivilegeEscalation=false), ...
+deployment.apps/api created
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+api    0/1     0            0           3s
 ```
 
-Wait until the new API server answers, then test. The loop ends when the running Pod has the new flag. If it does not end after two minutes, press `Ctrl+C` and read the container log with `crictl`:
+The Deployment is created, but it has no Pod. The reason: `enforce` refuses only **Pods**, not Deployments. Later, when the ReplicaSet creates a Pod, the API server refuses that Pod. The line `Warning` is the only sign at the moment when you create the Deployment.
+
+If you did not see this warning, read the events of the ReplicaSet:
 
 ```bash
-until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev/null | grep -q AlwaysPullImages; do sleep 3; done
-kubectl run pull-test --image=busybox:1.36 --image-pull-policy=IfNotPresent -- sleep 3600
-kubectl get pod pull-test -o jsonpath='{.spec.containers[0].imagePullPolicy}'
+kubectl describe replicaset -n demo -l app=api --show-events=true | grep FailedCreate | tail -n 1
 ```
 
-The last command prints `Always`. The mutating plugin changed the Pod before it was saved.
+```text
+  Warning  FailedCreate  2s    replicaset-controller  Error creating: pods "api-5566b8db7-ts7zl" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false ...
+```
 
-Clean up. The `cp` command restores the original flags, and the API server restarts once more. The loop at the end waits until it answers again. The scheduler needs some more time to connect, so the next new Pod can stay `Pending` for about 20 seconds:
+To repair it, add the fields to the Pod template of the Deployment, under `spec.template.spec`. You do this in the lab.
+
+Delete the example namespace:
 
 ```bash
-kubectl delete pod pull-test
+kubectl delete namespace demo
+```
+
+## Protect a namespace that already has Pods
+
+Before you label a namespace that is in use, you must know which Pods will have a problem. The namespace `shop` below has two running Pods, and the Pod `agent` is a `privileged` container:
+
+```bash
+kubectl create namespace shop
+kubectl run agent --image=busybox:1.36 --privileged -n shop -- sleep 3600
+kubectl run cart --image=busybox:1.36 -n shop -- sleep 3600
+kubectl label --dry-run=server --overwrite namespace shop pod-security.kubernetes.io/enforce=baseline
+kubectl label --dry-run=server --overwrite namespace shop pod-security.kubernetes.io/enforce=restricted
+```
+
+`--dry-run=server` sends the request to the API server, but saves nothing. The API server still compares the running Pods with the new level:
+
+```text
+Warning: existing pods in namespace "shop" violate the new PodSecurity enforce level "baseline:latest"
+Warning: agent: privileged
+namespace/shop labeled (server dry run)
+Warning: existing pods in namespace "shop" violate the new PodSecurity enforce level "restricted:latest"
+Warning: agent: privileged, allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+Warning: cart: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/shop labeled (server dry run)
+```
+
+Only `agent` violates `baseline`, but both Pods violate `restricted`.
+
+When you set the label for real, Kubernetes does not delete the running Pods. The new level applies only to Pods that are created later. So the problem can appear late, for example at the next rollout.
+
+```bash
+kubectl delete namespace shop
+```
+
+<Callout type="exam">
+When a Deployment has `0/1` Pods and `kubectl get pods` shows no Pod, look at the events of the ReplicaSet. If the event says `violates PodSecurity`, correct the Pod template with the fields from the message. Do not remove the label of the namespace, unless the task asks for it.
+</Callout>
+
+## Practice
+
+<Lab title="Bring an existing Deployment into a restricted namespace">
+
+Create the start state:
+
+```bash
+kubectl create namespace team-a
+kubectl create deployment api --image=busybox:1.36 -n team-a -- sleep 3600
+kubectl rollout status deployment api -n team-a
+```
+
+1. Without any change in the cluster, find the points where the Pod of `api` violates the level `restricted`.
+2. Make `team-a` refuse every Pod that does not pass `restricted`.
+3. Change the Deployment `api`, so that its new Pods can run in this namespace. Do not delete the Deployment and do not change the image.
+4. Prove that the new Pod is `Running` and that its process does not run as root.
+
+<Solution>
+
+Test the label with a server-side dry run:
+
+```bash
+kubectl label --dry-run=server --overwrite namespace team-a pod-security.kubernetes.io/enforce=restricted
+```
+
+The warning names all four points: `allowPrivilegeEscalation`, `capabilities`, `runAsNonRoot`, and `seccompProfile`. Now set the label for real:
+
+```bash
+kubectl label namespace team-a pod-security.kubernetes.io/enforce=restricted
+```
+
+The old Pod still runs, but the Deployment cannot create new Pods. Add the four fields to the Pod template, together with `runAsUser`, because `busybox` runs as root. `kubectl create deployment` gives the container the name of the image, so here it is `busybox`:
+
+```yaml title="api-security.yaml"
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: busybox
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+```
+
+```bash
+kubectl patch deployment api -n team-a --patch-file api-security.yaml
+kubectl rollout status deployment api -n team-a --timeout=120s
+kubectl get pods -n team-a
+```
+
+The `patch` command prints no warning, and the rollout finishes. The old Pod needs about 30 seconds to stop. When only the new Pod is left, check its user:
+
+```bash
+kubectl exec deployment/api -n team-a -- id
+```
+
+The output starts with `uid=1000`.
+
+Clean up:
+
+```bash
 kubectl delete namespace team-a
-sudo cp /root/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
-until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev/null | grep -q 'admission-plugins=NodeRestriction$'; do sleep 3; done
 ```
 
 </Solution>
@@ -191,5 +242,8 @@ until kubectl get pods -n kube-system -l component=kube-apiserver -o yaml 2>/dev
 
 ## Summary
 
-- Pod Security Admission applies the `privileged`, `baseline`, or `restricted` standard to a namespace through `pod-security.kubernetes.io/` labels in the modes `enforce`, `audit`, and `warn`.
-- `enforce` rejects Pods, not Deployments. Look at the ReplicaSet events when a Deployment has no Pods.
+- The label `pod-security.kubernetes.io/enforce=<level>` on a namespace makes the API server refuse Pods that violate this level.
+- `privileged` blocks nothing, `baseline` blocks Pods that can take over the node, and `restricted` also requires four fields of the `securityContext`.
+- The message names each field to set. If the image runs as root, set `runAsUser` too.
+- `enforce` refuses Pods, not Deployments. The error is in the events of the ReplicaSet.
+- `kubectl label --dry-run=server` shows which running Pods violate a level, without any change.

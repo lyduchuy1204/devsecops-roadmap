@@ -1,0 +1,299 @@
+---
+title: Sửa certificate của cluster
+description: Cấp client certificate mới cho kubelet khi certificate của nó không còn dùng được, và thêm tên mới vào certificate của API server.
+---
+
+`kubeadm certs renew` giải quyết phần lớn vấn đề về certificate, như bạn đã thấy trong bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates). Còn lại hai vấn đề. Một node bị tắt quá lâu nên certificate của kubelet trên đó đã hết hạn. Hoặc API server có thêm tên mới mà certificate của nó chưa chứa tên này. Học xong bài này, bạn sửa được cả hai.
+
+Bạn cần cluster kubeadm có `cp1` và `worker1`. Cả hai cách sửa đều dựa vào một điều: `cp1` giữ private key của cluster CA, nên nó ký được mọi certificate mà cluster cần.
+
+## Kubelet không có certificate dùng được
+
+Kubelet tự gia hạn client certificate của mình, và nó dùng certificate cũ để xin certificate mới. Khi certificate đã hết hạn, kubelet không xin được nữa. `kubeadm certs renew` cũng không giúp được, vì nó không đụng tới file của kubelet. Vì vậy node cứ nằm ở trạng thái `NotReady`.
+
+Bạn không cần chờ một năm để thấy lỗi này. Với kubelet, mất certificate và certificate hết hạn là cùng một vấn đề. Trên `worker1`, hãy xóa link tới certificate rồi start lại kubelet:
+
+```bash
+sudo systemctl stop kubelet
+sudo rm /var/lib/kubelet/pki/kubelet-client-current.pem
+sudo systemctl start kubelet
+sleep 5
+sudo journalctl -u kubelet --no-pager | grep 'command failed' | tail -n 1
+```
+
+Kubelet vừa start đã dừng. Phần cuối của dòng log cho biết lý do:
+
+```text
+"command failed" err="failed to run Kubelet: unable to load bootstrap kubeconfig: stat /etc/kubernetes/bootstrap-kubelet.conf: no such file or directory"
+```
+
+Kubelet không tìm thấy certificate dùng được, nên nó muốn join cluster như một node mới. File dành cho việc đó chỉ tồn tại trong lúc `kubeadm join` chạy. Trong trường hợp certificate đã hết hạn, một dòng phía trên nói rõ điều này: `client certificate in /etc/kubernetes/kubelet.conf is expired`.
+
+Sau khoảng một phút, `kubectl get nodes` trên `cp1` hiện `worker1` là `NotReady`.
+
+### Cách sửa
+
+`cp1` ký một certificate cho `worker1` rồi đặt nó vào một file `kubelet.conf` mới. Có certificate này, kubelet kết nối lại được và xin certificate của riêng nó.
+
+<Diagram name="kubelet-certificate-repair" />
+
+<Steps>
+
+### Tạo kubelet.conf trên cp1
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+sudo kubeadm kubeconfig user --config kubeadm.yaml --org system:nodes --client-name system:node:worker1 > kubelet.conf
+```
+
+- Lệnh đầu tiên lưu cấu hình kubeadm của cluster. kubeadm cần nó để biết địa chỉ của API server.
+- `--client-name` và `--org` là user và group trong certificate. API server chỉ chấp nhận kubelet có tên `system:node:<tên node>` thuộc group `system:nodes`.
+
+Copy file sang `worker1`. File chứa private key, vì vậy hãy xóa các bản copy không cần nữa. `scp` cần đăng nhập SSH được từ `cp1` vào `worker1`. Máy Multipass không có sẵn kết nối này, nên ở đó máy tính của bạn chuyển file giúp:
+
+<Tabs labels={["scp trên cp1", "Multipass, trên máy tính của bạn"]}>
+<Tab>
+
+```bash
+scp kubelet.conf worker1:
+rm kubelet.conf
+```
+
+</Tab>
+<Tab>
+
+```bash
+multipass transfer cp1:kubelet.conf .
+multipass transfer kubelet.conf worker1:.
+rm kubelet.conf
+multipass exec cp1 -- rm /home/ubuntu/kubelet.conf
+```
+
+</Tab>
+</Tabs>
+
+### Start kubelet với file này
+
+Trên `worker1`, chuyển các file cũ đi. Sau đó đặt `kubelet.conf` mới vào chỗ của nó và start kubelet:
+
+```bash
+sudo systemctl stop kubelet
+sudo mkdir -p /root/kubelet-old
+sudo sh -c 'mv /etc/kubernetes/kubelet.conf /var/lib/kubelet/pki/kubelet-client* /root/kubelet-old/'
+sudo install -m 600 kubelet.conf /etc/kubernetes/kubelet.conf
+rm kubelet.conf
+sudo systemctl start kubelet
+sleep 10
+sudo ls /var/lib/kubelet/pki
+```
+
+```text
+kubelet-client-2026-12-25-21-37-40.pem  kubelet-client-current.pem  kubelet.crt  kubelet.key
+```
+
+`kubelet-client-current.pem` đã có lại. Kubelet đã dùng certificate từ `cp1` để xin certificate của riêng nó.
+
+### Trỏ kubelet.conf tới certificate mới
+
+Còn một bước nữa. `kubelet.conf` vẫn chứa certificate từ `cp1`, và không có gì gia hạn certificate đó. Hãy thay hai dòng dữ liệu bằng đường dẫn tới file mà kubelet tự gia hạn:
+
+```bash
+sudo sed -i -E 's#client-(certificate|key)-data: .*#client-\1: /var/lib/kubelet/pki/kubelet-client-current.pem#' /etc/kubernetes/kubelet.conf
+sudo grep kubelet-client /etc/kubernetes/kubelet.conf
+sudo systemctl restart kubelet
+```
+
+```text
+    client-certificate: /var/lib/kubelet/pki/kubelet-client-current.pem
+    client-key: /var/lib/kubelet/pki/kubelet-client-current.pem
+```
+
+### Kiểm tra node
+
+Trên `cp1`, chờ tới khi `worker1` chuyển sang `Ready`:
+
+```bash
+kubectl wait --for=condition=Ready node/worker1 --timeout=120s
+kubectl get nodes
+```
+
+Trên `worker1`, xóa các file cũ bằng `sudo rm -r /root/kubelet-old`.
+
+</Steps>
+
+`cp1` cũng có kubelet. Trên một cluster đã hơn một năm không upgrade, mọi certificate có thể đều đã hết hạn, kể cả của kubelet trên `cp1`. Khi đó hãy làm theo thứ tự này:
+
+1. Trên `cp1`, chạy `sudo kubeadm certs renew all` rồi copy lại `admin.conf` vào kubeconfig của bạn.
+2. Sửa kubelet của `cp1` theo các bước ở trên, rồi sửa từng worker.
+3. Dừng và start lại control plane như trong bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates). Bước này cần kubelet của `cp1`, vì vậy nó đứng cuối.
+
+Với worker, bạn còn một cách khác: [reset node rồi join lại](/learn/kubernetes/troubleshooting/troubleshoot-nodes).
+
+## Tên mới cho API server
+
+Team của bạn muốn truy cập API server bằng tên `k8s-api.example.com`. Hãy thử trên `cp1`. Dòng đầu tiên thay cho DNS record. Nếu `cp1` của bạn có địa chỉ khác, hãy dùng địa chỉ đó:
+
+```bash
+echo '10.0.0.11 k8s-api.example.com' | sudo tee -a /etc/hosts
+kubectl --server=https://k8s-api.example.com:6443 get nodes
+```
+
+Kết nối tới được API server, nhưng `kubectl` không tin câu trả lời. Đây là dòng cuối của output:
+
+```text
+Unable to connect to the server: tls: failed to verify certificate: x509: certificate is valid for cp1, k8s-api, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, not k8s-api.example.com
+```
+
+Thông báo liệt kê các tên có trong certificate, và tên mới không có ở đó. `kubeadm certs renew` copy lại các tên cũ nên không giúp được. Bạn cần sửa cấu hình rồi tạo certificate mới từ cấu hình đó.
+
+<Steps>
+
+### Thêm tên vào cấu hình
+
+Lưu cấu hình hiện tại của cluster ra file:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+```
+
+Mở `kubeadm.yaml` và thay dòng `apiServer: {}` bằng các dòng sau:
+
+```yaml
+apiServer:
+  certSANs:
+    - k8s-api.example.com
+```
+
+Bạn không phải liệt kê những tên còn lại. kubeadm tự thêm các tên mặc định.
+
+### Tạo certificate mới
+
+kubeadm không ghi đè lên certificate đã có. Vì vậy hãy chuyển các file cũ đi trước:
+
+```bash
+sudo mkdir -p /root/pki-old
+sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old/
+sudo kubeadm init phase certs apiserver --config kubeadm.yaml
+```
+
+```text
+[certs] Generating "apiserver" certificate and key
+[certs] apiserver serving cert is signed for DNS names [cp1 k8s-api k8s-api.example.com kubernetes kubernetes.default kubernetes.default.svc kubernetes.default.svc.cluster.local] and IPs [10.96.0.1 10.0.0.11]
+```
+
+Hãy đọc output. Tên mới đã có. Danh sách IP vẫn phải chứa địa chỉ mà các node khác dùng để gọi node này, ở đây là `10.0.0.11`.
+
+### Kiểm tra API server đang chạy
+
+API server tự nạp `apiserver.crt` mới trong khoảng một phút. Vòng lặp sau thử cho tới khi tên mới dùng được:
+
+```bash
+until kubectl --server=https://k8s-api.example.com:6443 get nodes 2>/dev/null; do sleep 5; done
+```
+
+Vòng lặp kết thúc bằng danh sách node. Nếu sau hai phút nó vẫn chạy, hãy dừng nó bằng Ctrl+C rồi restart API server, như trong bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates).
+
+### Lưu cấu hình vào cluster
+
+```bash
+sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
+```
+
+Cluster lưu cấu hình kubeadm của nó trong ConfigMap `kubeadm-config`. Control plane node tiếp theo khi join sẽ đọc cấu hình này, nhờ đó certificate của nó cũng có tên mới.
+
+</Steps>
+
+Các control plane node đã có sẵn đều có file `apiserver.crt` riêng. Hãy lặp lại bước hai và bước ba trên từng node đó với cùng file `kubeadm.yaml`.
+
+<More title="Certificate mới thiếu địa chỉ của node">
+
+kubeadm dùng địa chỉ của network interface có default route. Trên máy có hai interface, cluster có thể dùng interface kia. `sudo grep advertise-address /etc/kubernetes/manifests/kube-apiserver.yaml` cho biết địa chỉ mà cluster dùng. Nếu output của kubeadm thiếu địa chỉ đó, hãy thêm đoạn sau vào cuối `kubeadm.yaml` với địa chỉ của bạn rồi tạo lại certificate:
+
+```yaml
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: 10.0.0.11
+```
+
+</More>
+
+<Callout type="exam">
+Hãy đọc kỹ thông báo lỗi rồi mới làm. `certificate has expired` thì cần gia hạn. `certificate is valid for ..., not ...` thì cần certificate mới, tạo bằng `kubeadm init phase certs apiserver`. Các bước chính thức nằm ở trang "Troubleshooting kubeadm" và "Reconfiguring a kubeadm cluster" trong tài liệu Kubernetes, và bạn được mở tài liệu này khi thi.
+</Callout>
+
+## Thực hành
+
+<Lab title="Thêm tên thứ hai vào certificate của API server">
+
+Một team khác truy cập API server bằng tên `cluster.internal.example`. Làm việc trên `cp1`. Hãy chuẩn bị tên này:
+
+```bash
+echo '10.0.0.11 cluster.internal.example' | sudo tee -a /etc/hosts
+kubectl --server=https://cluster.internal.example:6443 get nodes
+```
+
+1. Làm cho lệnh cuối chạy được. Không dùng flag tắt bước kiểm tra certificate.
+2. Mọi tên đã dùng được trước đó vẫn phải dùng được, kể cả `k8s-api.example.com`.
+3. Control plane node join sau này cũng phải nhận được tên mới.
+
+<Solution>
+
+Lỗi ghi `certificate is valid for ..., not cluster.internal.example`, tức là tên này chưa có trong danh sách SAN. Hãy lưu cấu hình của cluster:
+
+```bash
+kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > kubeadm.yaml
+```
+
+File đã có `certSANs` với tên bạn thêm ở phần trên. Hãy thêm tên thứ hai ngay bên dưới. Nếu bạn thay cả danh sách, tên thứ nhất sẽ mất:
+
+```yaml
+apiServer:
+  certSANs:
+  - k8s-api.example.com
+  - cluster.internal.example
+```
+
+Chuyển các file cũ đi rồi tạo certificate. Lần này cần một thư mục khác, vì `/root/pki-old` đã có file từ phần trên:
+
+```bash
+sudo mkdir -p /root/pki-old-2
+sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-old-2/
+sudo kubeadm init phase certs apiserver --config kubeadm.yaml
+sudo openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName
+```
+
+Chờ tới khi tên mới dùng được, rồi thử tên còn lại và cách gọi bình thường:
+
+```bash
+until kubectl --server=https://cluster.internal.example:6443 get nodes 2>/dev/null; do sleep 5; done
+kubectl --server=https://k8s-api.example.com:6443 get nodes
+kubectl get nodes
+```
+
+Lưu cấu hình cho các control plane node join sau này, rồi kiểm tra:
+
+```bash
+sudo kubeadm init phase upload-config kubeadm --config kubeadm.yaml
+kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -A 3 certSANs
+```
+
+Dọn dẹp. Hai tên này có thể nằm lại trong certificate, chúng không gây hại gì:
+
+```bash
+sudo sed -i '/k8s-api.example.com/d; /cluster.internal.example/d' /etc/hosts
+sudo rm -r /root/pki-old /root/pki-old-2
+rm kubeadm.yaml
+```
+
+</Solution>
+
+</Lab>
+
+## Tóm tắt
+
+- Kubelet có client certificate đã hết hạn hoặc bị mất thì không xin được certificate mới. Log của nó ghi `unable to load bootstrap kubeconfig`, và node ở trạng thái `NotReady`.
+- Trên control plane node, `kubeadm kubeconfig user --org system:nodes --client-name system:node:<node>` tạo một file `kubelet.conf` mới. Kubelet dùng nó một lần để xin certificate của riêng mình, sau đó `kubelet.conf` phải trỏ lại tới `kubelet-client-current.pem`.
+- `certificate is valid for ..., not <name>` nghĩa là tên này chưa có trong danh sách SAN. Gia hạn không thêm tên.
+- Muốn có tên mới, hãy sửa `certSANs`, chuyển các file cũ đi, chạy `kubeadm init phase certs apiserver --config <file>`, rồi lưu cấu hình bằng `upload-config`.

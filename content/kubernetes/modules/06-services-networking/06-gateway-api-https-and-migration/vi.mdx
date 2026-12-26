@@ -1,29 +1,272 @@
 ---
 title: "Gateway API: HTTPS, namespace và chuyển từ Ingress"
-description: Kết thúc TLS tại Gateway, dùng chung một Gateway cho nhiều namespace, redirect và rewrite request, và chuyển một Ingress sang Gateway API.
+description: Kết thúc TLS tại Gateway, dùng chung một Gateway giữa nhiều namespace, và chuyển một Ingress cùng certificate và path của nó sang Gateway API.
 ---
 
-## Gắn route giữa các namespace
+Gateway trong bài [Gateway API](/learn/kubernetes/services-networking/gateway-api) trả lời HTTP request cho các Service nằm cùng namespace với nó. Một Gateway dùng thật cần thêm ba thứ: HTTPS, route từ các namespace khác, và rule của những Ingress cũ. Trong bài này, bạn lần lượt thêm cả ba vào một ví dụ đang chạy.
 
-Việc gắn route cần cả hai bên đồng ý. Người sở hữu route yêu cầu bằng `parentRefs`. Người sở hữu Gateway cho phép bằng `allowedRoutes`.
+Hãy dùng cluster kind để luyện tập.
+
+## Trạng thái ban đầu
+
+Bạn cần Envoy Gateway và GatewayClass `eg` của bài trước. Block sau tạo cả hai nếu chúng chưa có. Nếu đã có, bạn vẫn chạy được block này: `helm upgrade --install` cài chart, hoặc giữ nguyên version đang có:
+
+```bash
+helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+kubectl apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+EOF
+```
+
+Ví dụ là một cửa hàng có một ứng dụng. Ứng dụng này trả lời mọi request bằng tên Pod của nó:
+
+```bash
+kubectl create namespace shop
+kubectl create deployment web -n shop --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+  -- /agnhost serve-hostname --http=true --port=8080
+kubectl expose deployment web -n shop --port=80 --target-port=8080
+kubectl wait -n shop --for=condition=Available deployment/web --timeout=120s
+```
+
+## Thêm HTTPS
+
+Với HTTPS, Gateway là nơi giải mã request, nên nó cần một certificate. Hãy tạo một self-signed certificate cho mọi tên thuộc `example.com` rồi đưa nó vào một Secret:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout tls.key -out tls.crt \
+  -subj "/CN=example.com" -addext "subjectAltName=DNS:*.example.com"
+kubectl create secret tls example-tls -n shop --cert=tls.crt --key=tls.key
+```
+
+Ingress khai báo certificate trong `spec.tls`. Gateway khai báo nó trong một listener. Gateway dưới đây có listener `http` mà bạn đã biết, và listener thứ hai cho HTTPS:
+
+```yaml title="gateway.yaml" {12-20}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gw
+  namespace: shop
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: example-tls
+```
+
+- `hostname` giới hạn listener trong những tên này. `*.example.com` khớp với `shop.example.com`. Giá trị này cần dấu nháy, vì `*` có ý nghĩa riêng trong YAML.
+- `mode: Terminate` nghĩa là TLS kết thúc tại Gateway. Đây là giá trị mặc định. Mode còn lại là `Passthrough`, gửi nguyên dữ liệu đã mã hóa tới các Pod và cần kind TLSRoute.
+- `certificateRefs` chỉ ra một Secret type `kubernetes.io/tls`. Mặc định, Secret này phải nằm cùng namespace với Gateway.
+
+Route vẫn như trước. Nó chỉ ghi tên Gateway, không ghi listener nào:
+
+```yaml title="web-route.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - backendRefs:
+    - name: web
+      port: 80
+```
+
+Apply cả hai file. Sau đó hỏi Gateway xem mỗi listener đang có bao nhiêu route:
+
+```bash
+kubectl apply -f gateway.yaml -f web-route.yaml
+sleep 2
+kubectl get gateway web-gw -n shop -o jsonpath='{range .status.listeners[*]}{.name}={.attachedRoutes}{"\n"}{end}'
+```
+
+```text
+http=1
+https=1
+```
+
+Route đã gắn vào cả hai listener. Hãy mở đường tới proxy trong terminal thứ hai và cứ để nó chạy, lần này với hai port:
+
+```bash
+kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=web-gw --timeout=180s
+SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=web-gw -o name)
+kubectl port-forward -n envoy-gateway-system $SVC 8888:80 8443:443
+```
+
+Gửi một HTTPS request ở terminal thứ nhất. `--resolve` cho `curl` biết địa chỉ ứng với một tên và một port, còn `-k` chấp nhận self-signed certificate:
+
+```bash
+curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/
+```
+
+Câu trả lời là tên của một Pod `web`. Khi request thất bại, hãy xem listener `https` trong `kubectl describe gateway web-gw -n shop`. Nếu thiếu Secret, listener có condition `ResolvedRefs` với status `False` và reason `InvalidCertificateRef`.
+
+## Nhận route từ namespace khác
+
+Team tài liệu làm việc trong namespace `docs`. Trang `docs.example.com` của họ phải dùng chung Gateway này, vì địa chỉ và certificate đã có sẵn ở đó. Team tạo ứng dụng của mình và một route:
+
+```yaml title="docs-route.yaml" {7-10}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: docs
+  namespace: docs
+spec:
+  parentRefs:
+  - name: web-gw
+    namespace: shop
+    sectionName: https
+  hostnames:
+  - docs.example.com
+  rules:
+  - backendRefs:
+    - name: docs
+      port: 80
+```
+
+Trong `parentRefs` có hai field mới. Cần `namespace` vì Gateway nằm ở namespace khác. `sectionName` chọn một listener theo tên, nên trang này chỉ chạy với HTTPS.
+
+```bash
+kubectl create namespace docs
+kubectl create deployment docs -n docs --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+  -- /agnhost serve-hostname --http=true --port=8080
+kubectl expose deployment docs -n docs --port=80 --target-port=8080
+kubectl wait -n docs --for=condition=Available deployment/docs --timeout=120s
+kubectl apply -f docs-route.yaml
+sleep 2
+kubectl get httproute docs -n docs -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=False NotAllowedByListeners: No listeners included by this parent ref allowed this attachment.
+ResolvedRefs=True ResolvedRefs: Resolved all the Object references for the Route
+```
+
+Gateway từ chối route. Muốn gắn được thì **cả hai phía** phải đồng ý: route xin gắn bằng `parentRefs`, còn listener cho phép bằng `allowedRoutes`. Field `allowedRoutes.namespaces.from` có ba giá trị:
+
+| `from` | Route nào gắn được |
+| --- | --- |
+| `Same` (mặc định) | Route cùng namespace với Gateway |
+| `All` | Route ở mọi namespace |
+| `Selector` | Route ở những namespace có label nhất định |
+
+Với `All`, bất kỳ team nào trong cluster cũng gắn được một route có host name `shop.example.com` và lấy mất request của cửa hàng. Vì vậy hãy dùng `Selector`, và chỉ gắn label `gateway-access=true` cho những namespace bạn tin tưởng:
+
+```yaml title="gateway.yaml" {21-26}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gw
+  namespace: shop
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: example-tls
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
+```
+
+Selector áp dụng cho mọi namespace, kể cả `shop`, nơi đặt Gateway. Vì vậy cả hai namespace đều cần label:
+
+```bash
+kubectl apply -f gateway.yaml
+kubectl label namespace shop docs gateway-access=true
+sleep 2
+kubectl get httproute docs -n docs -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+curl -k -w '\n' --resolve docs.example.com:8443:127.0.0.1 https://docs.example.com:8443/
+```
+
+```text
+Accepted=True Accepted
+ResolvedRefs=True ResolvedRefs
+docs-5f47b5bb6d-vbn7q
+```
 
 <Diagram name="cross-namespace-route" />
 
-Để được gắn route vào `web-gw`, một namespace cần có label mà selector yêu cầu. Điều này áp dụng cho cả `infra`, namespace của chính Gateway, vì route redirect nằm ở đó:
+### Dùng Service ở namespace khác
 
-```bash
-kubectl label namespace shop gateway-access=true
-kubectl label namespace infra gateway-access=true
+`allowedRoutes` chỉ quyết định route nào được gắn vào Gateway. Khi một route trỏ tới Service ở namespace khác, bạn cần thêm một sự cho phép thứ hai. Ví dụ, một route trong `shop` muốn gửi `shop.example.com/docs` tới Service `docs` trong namespace `docs`. Để làm vậy, `backendRefs` cũng có field `namespace`:
+
+```yaml title="web-route.yaml" {12-19}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /docs
+    backendRefs:
+    - name: docs
+      namespace: docs
+      port: 80
+  - backendRefs:
+    - name: web
+      port: 80
 ```
 
-Tham chiếu từ route tới một **backend** ở namespace khác, hoặc từ Gateway tới một **Secret** ở namespace khác, cần một ReferenceGrant trong namespace đích. ReferenceGrant dưới đây cho phép các HTTPRoute trong `shop` dùng Service trong `payments`:
+```bash
+kubectl apply -f web-route.yaml
+sleep 2
+kubectl get httproute web -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+```text
+Accepted=True Accepted: Route is accepted
+ResolvedRefs=False RefNotPermitted: Failed to process route rule 0 backendRef 0: Backend ref to Service docs/docs not permitted by any ReferenceGrant.
+```
+
+Chủ của Service phải đồng ý. Người đó tạo một **ReferenceGrant** trong namespace của Service. Phần `from` ghi ai được tham chiếu, ở đây là các HTTPRoute trong `shop`. Phần `to` ghi họ được trỏ tới kind nào, ở đây là Service. Service thuộc group core, nên `group` là chuỗi rỗng:
 
 ```yaml title="referencegrant.yaml"
 apiVersion: gateway.networking.k8s.io/v1
 kind: ReferenceGrant
 metadata:
   name: allow-shop-routes
-  namespace: payments
+  namespace: docs
 spec:
   from:
   - group: gateway.networking.k8s.io
@@ -34,65 +277,296 @@ spec:
     kind: Service
 ```
 
-## Chuyển từ Ingress sang Gateway API
+```bash
+kubectl apply -f referencegrant.yaml
+sleep 2
+curl -k -w '\n' --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/docs
+```
 
-Gateway API không có kind Ingress, vì vậy bạn chuyển đổi mỗi Ingress một lần:
+Một Pod của `docs` trả lời. Gateway dùng Secret ở namespace khác cũng cần ReferenceGrant.
+
+<More title="Redirect HTTP sang HTTPS, và các filter khác">
+
+Một rule có thể có `filters`. Filter sửa request hoặc trả lời request ngay. Route sau chuyển mọi HTTP request tới `docs.example.com` sang địa chỉ HTTPS. Nó chỉ gắn vào listener `http`. Listener này vẫn chưa có `allowedRoutes`, nên route phải nằm trong namespace `shop`:
+
+```yaml title="docs-redirect.yaml" {13-17}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: docs-redirect
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    sectionName: http
+  hostnames:
+  - docs.example.com
+  rules:
+  - filters:
+    - type: RequestRedirect
+      requestRedirect:
+        scheme: https
+        statusCode: 301
+```
+
+```bash
+kubectl apply -f docs-redirect.yaml
+sleep 2
+curl -si -H "Host: docs.example.com" http://127.0.0.1:8888/start | grep -E "HTTP|location"
+```
+
+```text
+HTTP/1.1 301 Moved Permanently
+location: https://docs.example.com/start
+```
+
+Các filter khác là `RequestHeaderModifier` để thêm, đặt hoặc xóa header, và `URLRewrite` để đổi path trước khi request tới backend. Không phải implementation nào cũng hỗ trợ `URLRewrite`. Một rule không được dùng `RequestRedirect` và `URLRewrite` cùng lúc.
+
+</More>
+
+## Chuyển một Ingress sang Gateway API
+
+Cửa hàng còn một Ingress cũ cho `api.example.com`. Hãy tạo Ingress này cùng với Service của nó. Bạn không cần chạy Ingress controller nào:
+
+```yaml title="api-ingress.yaml" {24,26,30,35,37}
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: shop
+spec:
+  selector:
+    app: api
+  ports:
+  - name: http-api
+    port: 9000
+    targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  namespace: shop
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - api.example.com
+    secretName: example-tls
+  rules:
+  - host: api.example.com
+    http:
+      paths:
+      - path: /v1
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              name: http-api
+      - path: /status
+        pathType: Exact
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+```
+
+```bash
+kubectl create deployment api -n shop --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
+  -- /agnhost serve-hostname --http=true --port=8080
+kubectl apply -f api-ingress.yaml
+kubectl wait -n shop --for=condition=Available deployment/api --timeout=120s
+```
+
+Mỗi phần của Ingress đều có chỗ tương ứng trong Gateway API:
 
 | Ingress | Gateway API |
 | --- | --- |
-| IngressClass, `ingressClassName` | GatewayClass, và `parentRefs` tới một Gateway |
-| Port 80 và 443 ngầm định của controller | Listener khai báo rõ trên Gateway |
-| `spec.tls` với `secretName` | Listener có `tls.mode: Terminate` và `certificateRefs` |
-| `rules[].host` | `hostnames` trên HTTPRoute |
-| `pathType: Prefix` / `Exact` | `path.type: PathPrefix` / `Exact` |
+| `ingressClassName` | `gatewayClassName` của Gateway |
+| `tls[].secretName` | `tls.certificateRefs` của một HTTPS listener |
+| `rules[].host` | `hostname` của listener và `hostnames` của HTTPRoute |
+| `pathType: Prefix` | `type: PathPrefix` |
+| `pathType: Exact` | `type: Exact` |
 | `backend.service` | `backendRefs` |
-| `defaultBackend` | Một rule không có `matches` (prefix `/`) |
-| Annotation của controller cho redirect, rewrite, header match, canary | Filter, header match và `weight` trong HTTPRoute |
+| Port ghi bằng `name` | Số của port đó trong Service |
+| `defaultBackend` | Một rule không có `matches` |
+| Annotation của controller | Filter, header match và `weight` |
 
-Tool [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway) của Kubernetes SIG Network đọc Ingress object từ cluster hoặc từ file rồi in ra các object Gateway API. Nó còn chuyển đổi annotation của một số provider. Hãy cài tool từ [trang releases](https://github.com/kubernetes-sigs/ingress2gateway/releases) trước, và kiểm thử mọi kết quả trước khi dùng:
+Gateway `web-gw` đã có một HTTPS listener với certificate cho `*.example.com`. Vì vậy chỉ còn thiếu route. Ingress dùng tên port `http-api`. Hãy đọc số của port này trong Service, đó là `9000`:
+
+```yaml title="api-route.yaml" {11,15,19,22}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+  namespace: shop
+spec:
+  parentRefs:
+  - name: web-gw
+    sectionName: https
+  hostnames:
+  - api.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /v1
+    backendRefs:
+    - name: api
+      port: 9000
+  - matches:
+    - path:
+        type: Exact
+        value: /status
+    backendRefs:
+    - name: web
+      port: 80
+```
+
+Hãy thử route mới trước. Chỉ xóa Ingress khi mọi path đều hoạt động:
 
 ```bash
-ingress2gateway print --providers=ingress-nginx
+kubectl apply -f api-route.yaml
+sleep 2
+curl -k -w '\n' --resolve api.example.com:8443:127.0.0.1 https://api.example.com:8443/v1/users
+curl -k -w '\n' --resolve api.example.com:8443:127.0.0.1 https://api.example.com:8443/status
+kubectl delete ingress api -n shop
+```
+
+Câu trả lời đầu đến từ `api`, câu thứ hai đến từ `web`. Khi chuyển một hệ thống thật, còn một bước nữa trước khi xóa Ingress: đổi DNS record của `api.example.com` sang địa chỉ của Gateway.
+
+Nếu có nhiều Ingress, bạn có thể dùng tool [ingress2gateway](https://github.com/kubernetes-sigs/ingress2gateway). Tool này đọc các Ingress rồi in ra các object Gateway API. Hãy kiểm thử mọi kết quả trước khi dùng.
+
+## Tìm lỗi
+
+Đây là những reason mới trong bài này. Bạn thấy chúng bằng `kubectl describe`, trong các condition của object:
+
+| Object và condition | Reason | Cần kiểm tra |
+| --- | --- | --- |
+| Listener, `ResolvedRefs=False` | `InvalidCertificateRef` | Secret: tên, type và namespace của nó |
+| HTTPRoute, `Accepted=False` | `NotAllowedByListeners` | `allowedRoutes` của listener và label của namespace |
+| HTTPRoute, `Accepted=False` | `NoMatchingListenerHostname` | `hostnames` của route phải khớp với `hostname` của listener |
+| HTTPRoute, `Accepted=False` | `NoMatchingParent` | `sectionName` phải là tên của một listener |
+| HTTPRoute, `ResolvedRefs=False` | `RefNotPermitted` | ReferenceGrant trong namespace của Service |
+
+<Callout type="exam">
+Task có thể yêu cầu bạn thay một Ingress bằng Gateway và HTTPRoute. Trước tiên hãy lưu Ingress vào file bằng `kubectl get ingress NAME -o yaml > ingress.yaml`. Sau đó chép từng giá trị: Secret, host name, từng path cùng kiểu so khớp, từng Service cùng **số** port. So các object của bạn với file này trước khi xóa Ingress.
+</Callout>
+
+Dừng `port-forward` bằng `Ctrl+C` rồi xóa các ví dụ:
+
+```bash
+kubectl delete namespace shop docs
+rm tls.key tls.crt
 ```
 
 ## Thực hành
 
-<Lab title="Chuyển một Ingress có TLS sang Gateway API">
+<Lab title="Chuyển một Ingress có TLS và dùng chung Gateway mới">
 
-Ingress `books` publish hai Service qua HTTPS. Hãy tạo trạng thái ban đầu. Cluster không cần có Ingress controller:
+Bạn cần Envoy Gateway và GatewayClass `eg`. Ingress `books` đưa hai Service ra ngoài qua HTTPS. Team `reviews` đã viết sẵn một HTTPRoute cho một Gateway chưa tồn tại:
+
+```yaml title="books.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  namespace: books
+spec:
+  selector:
+    app: checkout
+  ports:
+  - name: http-pay
+    port: 7000
+    targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: books
+  namespace: books
+spec:
+  tls:
+  - hosts:
+    - books.example.com
+    secretName: books-tls
+  rules:
+  - host: books.example.com
+    http:
+      paths:
+      - path: /checkout
+        pathType: Exact
+        backend:
+          service:
+            name: checkout
+            port:
+              name: http-pay
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: web
+            port:
+              number: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: reviews
+  namespace: reviews
+spec:
+  parentRefs:
+  - name: books-gw
+    namespace: books
+  hostnames:
+  - books.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /reviews
+    backendRefs:
+    - name: reviews
+      port: 80
+```
 
 ```bash
 kubectl create namespace books
-for app in web api; do
-  kubectl create deployment $app -n books \
+kubectl create namespace reviews
+for app in books/web books/checkout reviews/reviews; do
+  kubectl create deployment ${app#*/} -n ${app%/*} \
     --image=registry.k8s.io/e2e-test-images/agnhost:2.39 \
     -- /agnhost serve-hostname --http=true --port=8080
-  kubectl expose deployment $app -n books --port=80 --target-port=8080
 done
+kubectl expose deployment web -n books --port=80 --target-port=8080
+kubectl expose deployment reviews -n reviews --port=80 --target-port=8080
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout books.key -out books.crt \
   -subj "/CN=books.example.com" -addext "subjectAltName=DNS:books.example.com"
 kubectl create secret tls books-tls -n books --cert=books.crt --key=books.key
-kubectl create ingress books -n books \
-  --rule="books.example.com/api*=api:80,tls=books-tls" \
-  --rule="books.example.com/*=web:80,tls=books-tls"
+kubectl apply -f books.yaml
 ```
 
 Task:
 
 1. Tạo Gateway `books-gw` trong namespace `books`. Gateway có một listener `https` trên port 443, dùng host name và certificate của Ingress.
-2. Tạo HTTPRoute `books` gửi các path giống như trong Ingress tới đúng các Service đó.
-3. Dùng request HTTPS để chứng minh `/` tới một Pod của `web` và `/api/list` tới một Pod của `api`.
-4. Xóa Ingress.
+2. Tạo HTTPRoute `books` gửi các path tới đúng các Service như trong Ingress. Mỗi path giữ nguyên kiểu so khớp.
+3. Gateway phải nhận route `reviews`. Nó phải từ chối route từ mọi namespace khác, trừ `books` và `reviews`.
+4. Dùng HTTPS request để chứng minh `/list` tới `web`, `/checkout` tới `checkout` và `/reviews` tới `reviews`.
+5. Xóa Ingress.
 
 <Solution>
 
-Đọc Ingress trước. Bạn cần host name, Secret, các path kèm `pathType`, và các Service kèm port:
+Lưu Ingress lại rồi đọc nó. Danh sách Service cho biết các số port:
 
 ```bash
-kubectl get ingress books -n books -o yaml
+kubectl get ingress books -n books -o yaml > ingress.yaml
+cat ingress.yaml
+kubectl get services -n books
 ```
 
-Secret chuyển vào listener, host name chuyển vào cả listener lẫn route, còn mỗi path trở thành một rule. Gateway, Secret và route nằm chung một namespace, nên bạn không cần `allowedRoutes` hay ReferenceGrant:
+Port `http-pay` của Service `checkout` có số `7000`. Secret chuyển vào listener, host name chuyển vào listener và route, còn mỗi path thành một rule. Với yêu cầu thứ ba, listener cần `allowedRoutes` kèm một selector:
 
 ```yaml title="books-gateway.yaml"
 apiVersion: gateway.networking.k8s.io/v1
@@ -110,7 +584,14 @@ spec:
     tls:
       mode: Terminate
       certificateRefs:
-      - name: books-tls
+      - kind: Secret
+        name: books-tls
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: "true"
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -126,11 +607,11 @@ spec:
   rules:
   - matches:
     - path:
-        type: PathPrefix
-        value: /api
+        type: Exact
+        value: /checkout
     backendRefs:
-    - name: api
-      port: 80
+    - name: checkout
+      port: 7000
   - matches:
     - path:
         type: PathPrefix
@@ -140,31 +621,53 @@ spec:
       port: 80
 ```
 
-Apply file, kiểm tra các condition, rồi forward một port local tới proxy mới:
+Gắn label cho cả hai namespace, rồi kiểm tra cả hai route đã được gắn:
 
 ```bash
 kubectl apply -f books-gateway.yaml
-kubectl get httproute books -n books -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+kubectl label namespace books reviews gateway-access=true
+sleep 2
+kubectl get gateway books-gw -n books -o jsonpath='{range .status.listeners[*]}{.name}={.attachedRoutes}{"\n"}{end}'
+kubectl get httproute reviews -n reviews -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+```
+
+```text
+https=2
+Accepted=True Accepted
+ResolvedRefs=True ResolvedRefs
+```
+
+Mở đường tới proxy mới trong terminal thứ hai:
+
+```bash
 kubectl wait -n envoy-gateway-system --for=condition=Available deployment -l gateway.envoyproxy.io/owning-gateway-name=books-gw --timeout=180s
 SVC=$(kubectl get service -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=books-gw -o name)
 kubectl port-forward -n envoy-gateway-system $SVC 8443:443
 ```
 
-Thử cả hai path ở terminal thứ hai:
+Thử các path ở terminal thứ nhất. Các câu trả lời là tên Pod bắt đầu bằng `web-`, `checkout-` và `reviews-`:
 
 ```bash
-curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/
-curl -k -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/api/list
+for path in list checkout reviews; do
+  curl -k -s -w '\n' --resolve books.example.com:8443:127.0.0.1 https://books.example.com:8443/$path
+done
 ```
 
-Câu trả lời đầu là tên Pod bắt đầu bằng `web-`, câu thứ hai bắt đầu bằng `api-`. Giờ bạn xóa được Ingress:
+Giờ có thể xóa Ingress:
 
 ```bash
 kubectl delete ingress books -n books
 kubectl get gateway,httproute,ingress -n books
 ```
 
-Dọn dẹp bằng `kubectl delete namespace books`, rồi xóa hai file `books.key` và `books.crt`. Envoy Gateway có thể ở lại trong cluster, nó không ảnh hưởng tới các bài sau. Muốn gỡ, hãy chạy `helm uninstall eg -n envoy-gateway-system`.
+Dừng `port-forward` rồi dọn dẹp:
+
+```bash
+kubectl delete namespace books reviews
+rm books.key books.crt
+```
+
+Envoy Gateway có thể ở lại trong cluster. Một bài lab trong module Troubleshooting còn dùng tới nó. Muốn gỡ, hãy chạy `helm uninstall eg -n envoy-gateway-system`.
 
 </Solution>
 
@@ -172,5 +675,8 @@ Dọn dẹp bằng `kubectl delete namespace books`, rồi xóa hai file `books.
 
 ## Tóm tắt
 
-- Gắn route giữa các namespace cần `allowedRoutes` trên listener. Tham chiếu tới backend và Secret ở namespace khác cần ReferenceGrant.
-- Debug bằng các condition `Accepted`, `Programmed` và `ResolvedRefs`, và chuyển Ingress cũ bằng bảng ánh xạ hoặc ingress2gateway.
+- HTTPS listener có `hostname`, `tls.mode: Terminate` và `certificateRefs` trỏ tới một Secret cùng namespace với Gateway.
+- Route gắn được khi cả hai phía đồng ý: `parentRefs` trong route và `allowedRoutes` trong listener. Mặc định chỉ namespace của Gateway được phép.
+- `sectionName` chọn một listener. Nếu thiếu field này, route gắn vào mọi listener chấp nhận nó.
+- Tham chiếu tới Service hoặc Secret ở namespace khác cần một ReferenceGrant tại namespace đó.
+- Để chuyển một Ingress, hãy đưa Secret vào listener, còn host name, các path và Service vào HTTPRoute. `backendRefs` cần số port.

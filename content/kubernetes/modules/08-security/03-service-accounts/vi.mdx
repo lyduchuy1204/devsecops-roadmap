@@ -1,92 +1,22 @@
 ---
 title: ServiceAccount
-description: Cấp danh tính riêng cho Pod bằng ServiceAccount, xem token ngắn hạn được đưa vào container như thế nào, và kiểm soát Pod nào được gọi Kubernetes API.
+description: Cấp danh tính riêng cho Pod bằng ServiceAccount, gọi Kubernetes API từ trong container, và tắt token ở những Pod không cần tới nó.
 ---
 
-ServiceAccount là danh tính dành cho workload. Con người authenticate bằng certificate hoặc qua một identity provider. Pod authenticate bằng token của ServiceAccount mà nó dùng. Bài này trình bày cách token được đưa vào container, cách dùng token và cách tắt token.
+Con người đăng nhập vào cluster bằng certificate, như trong bài [Authentication](/learn/kubernetes/security/authentication). Một Pod đôi khi cũng phải gọi Kubernetes API, ví dụ khi nó chạy một tool deploy hay monitoring. Lúc đó Pod dùng danh tính của một **ServiceAccount**.
 
-## ServiceAccount là gì
+Sau bài này, bạn cấp được cho một Pod đúng những quyền nó cần, và bỏ được token khỏi những Pod không cần gọi API.
 
-ServiceAccount là một API object thuộc namespace. Sau bước [Authentication](/learn/kubernetes/security/authentication), API server nhận diện nó bằng danh tính sau:
+## Một Pod gọi Kubernetes API
 
-- Username: `system:serviceaccount:<namespace>:<name>`
-- Group: `system:serviceaccounts` và `system:serviceaccounts:<namespace>`
-
-Namespace nào cũng có một ServiceAccount tên `default`. Control plane tạo nó cùng với namespace, và tạo lại nếu bạn xóa nó. Pod không chỉ định ServiceAccount sẽ chạy bằng `default`.
+Pod `api-client` dưới đây cần liệt kê các Pod trong namespace `demo`. Hãy tạo namespace và một ServiceAccount tên `app` cho nó:
 
 ```bash
 kubectl create namespace demo
-kubectl get serviceaccounts -n demo
-kubectl describe serviceaccount default -n demo
-```
-
-ServiceAccount `default` không có quyền nào ngoài API discovery. ServiceAccount nhận quyền giống như user, tức là qua RoleBinding hoặc ClusterRoleBinding. Xem bài [RBAC](/learn/kubernetes/security/rbac).
-
-## Pod nhận token như thế nào
-
-<Diagram name="pod-token-flow" />
-
-<Steps>
-
-### Admission chuẩn bị Pod
-
-ServiceAccount admission controller đặt `spec.serviceAccountName` thành `default` nếu field này trống. Nó từ chối Pod nếu ServiceAccount không tồn tại. Sau đó nó thêm một projected volume tên `kube-api-access-<suffix>` và mount volume này vào mọi container.
-
-### Kubelet yêu cầu token
-
-Kubelet gọi TokenRequest API cho ServiceAccount. API server trả về một JWT đã ký. Token này **bound** với Pod, nghĩa là nó chứa tên và UID của Pod, và ngừng hoạt động không lâu sau khi Pod bị xóa.
-
-### Container đọc các file
-
-Volume được mount tại `/var/run/secrets/kubernetes.io/serviceaccount`. Nó có ba file:
-
-| File | Nội dung |
-| --- | --- |
-| `token` | ServiceAccount token đã bound với Pod |
-| `ca.crt` | CA bundle để xác minh certificate của API server |
-| `namespace` | Namespace của Pod |
-
-### Kubelet thay token mới
-
-Pod yêu cầu một token có thời hạn khoảng một giờ. Kubelet thay file khi token đã qua 80% thời hạn, nên ứng dụng phải đọc lại file theo định kỳ. Các client library chính thức đã làm việc này.
-
-Có một ngoại lệ dành cho các client cũ chỉ đọc file một lần. Theo mặc định, API server vẫn chấp nhận token tự động này trong tối đa một năm (flag `--service-account-extend-token-expiration`). Vì vậy, nếu token bị lộ, đừng chờ nó hết hạn. Hãy xóa Pod hoặc ServiceAccount của nó.
-
-</Steps>
-
-Bạn có thể xem volume này trong bất kỳ Pod nào bằng `kubectl get pod <name> -o yaml`:
-
-```yaml
-  volumes:
-  - name: kube-api-access-x7k2p
-    projected:
-      defaultMode: 420
-      sources:
-      - serviceAccountToken:
-          expirationSeconds: 3607
-          path: token
-      - configMap:
-          items:
-          - key: ca.crt
-            path: ca.crt
-          name: kube-root-ca.crt
-      - downwardAPI:
-          items:
-          - fieldRef:
-              apiVersion: v1
-              fieldPath: metadata.namespace
-            path: namespace
-```
-
-Bound token có ba giới hạn mà loại token cũ lưu trong Secret không có. Đó là **thời hạn**, **audience** (bên được phép chấp nhận token, mặc định là API server) và **bound object** (chính Pod đó). API server kiểm tra chữ ký, thời hạn, audience, và kiểm tra Pod cùng ServiceAccount có còn tồn tại hay không.
-
-## Tạo và gán ServiceAccount
-
-```bash
 kubectl create serviceaccount app -n demo
 ```
 
-Đặt `serviceAccountName` trong Pod spec, hoặc trong Pod template của Deployment:
+Pod nêu tên ServiceAccount trong field `serviceAccountName`:
 
 ```yaml title="pod-api-client.yaml" {7}
 apiVersion: v1
@@ -102,61 +32,91 @@ spec:
     command: ["sleep", "3600"]
 ```
 
-Bạn không thể đổi `serviceAccountName` trên một Pod đang chạy. Với workload, hãy đổi trong Pod template. Thao tác này bắt đầu một rollout. Trong lệnh cuối, `web` là Deployment còn `app` là ServiceAccount:
-
-```bash
-kubectl create deployment web -n demo --image=nginx:1.29
-kubectl set serviceaccount deployment web app -n demo
-```
-
-## Gọi API từ bên trong Pod
-
-Tạo Pod rồi mở một shell trong container của nó:
-
 ```bash
 kubectl apply -f pod-api-client.yaml
-kubectl wait --for=condition=Ready pod/api-client -n demo
-kubectl exec -it api-client -n demo -- sh
+kubectl wait --for=condition=Ready pod/api-client -n demo --timeout=120s
+kubectl exec api-client -n demo -- ls /var/run/secrets/kubernetes.io/serviceaccount
 ```
 
-Bên trong container, đọc ba file rồi gọi API server. Có một Service tên `kubernetes` trong namespace `default` trỏ tới API server, nên API server có DNS name là `kubernetes.default.svc`:
+```text
+ca.crt
+namespace
+token
+```
+
+Manifest không nhắc tới thư mục này. Kubernetes tự mount nó vào container, và nó có đủ những thứ cần để gọi API:
+
+| File | Nội dung |
+| --- | --- |
+| `token` | Token chứng minh danh tính của ServiceAccount |
+| `ca.crt` | CA certificate để kiểm tra rằng server đúng là API server |
+| `namespace` | Tên namespace của Pod |
+
+Script sau dùng cả ba file để hỏi API server danh sách Pod. Trong cluster, API server có DNS name là `kubernetes.default.svc`:
+
+```bash title="call-api.sh"
+SA=/var/run/secrets/kubernetes.io/serviceaccount
+NAMESPACE=$(cat $SA/namespace)
+curl -s --cacert $SA/ca.crt \
+  -H "Authorization: Bearer $(cat $SA/token)" \
+  https://kubernetes.default.svc/api/v1/namespaces/$NAMESPACE/pods
+```
+
+Hãy lưu script trên máy của bạn rồi chạy nó bên trong container. `grep` chỉ giữ lại hai dòng cần đọc:
 
 ```bash
-SA=/var/run/secrets/kubernetes.io/serviceaccount
-TOKEN=$(cat $SA/token)
-NAMESPACE=$(cat $SA/namespace)
-curl --cacert $SA/ca.crt --header "Authorization: Bearer $TOKEN" https://kubernetes.default.svc/api/v1/namespaces/$NAMESPACE/pods
+kubectl exec -i api-client -n demo -- sh < call-api.sh | grep -E '"(message|code)"'
 ```
 
-Khi chưa có RoleBinding, câu trả lời là `403`. Thông báo cho thấy danh tính mà API server đọc được từ token:
-
-```json
-{
-  "kind": "Status",
-  "apiVersion": "v1",
-  "metadata": {},
-  "status": "Failure",
+```text
   "message": "pods is forbidden: User \"system:serviceaccount:demo:app\" cannot list resource \"pods\" in API group \"\" in the namespace \"demo\"",
-  "reason": "Forbidden",
-  "details": {
-    "kind": "pods"
-  },
   "code": 403
-}
 ```
 
-Thoát shell bằng `exit` rồi cấp cho ServiceAccount một Role. Sau đó, cùng lệnh gọi này từ trong Pod sẽ trả về danh sách Pod:
+Mã lỗi là `403`, không phải `401`. API server đã nhận ra ServiceAccount, nhưng chưa ai cấp quyền cho nó. ServiceAccount nhận quyền giống như user, bằng [RBAC](/learn/kubernetes/security/rbac):
 
 ```bash
 kubectl create role pod-reader --verb=get,list,watch --resource=pods -n demo
 kubectl create rolebinding app-pod-reader --role=pod-reader --serviceaccount=demo:app -n demo
+kubectl exec -i api-client -n demo -- sh < call-api.sh | grep '"kind": "PodList"'
 ```
 
-Các client library tìm API server qua hai environment variable `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT`, rồi đọc `token` và `ca.crt` trong cùng thư mục trên. `kubectl` chạy trong Pod cũng làm như vậy khi không có kubeconfig.
+```text
+  "kind": "PodList",
+```
 
-## Tắt việc mount token
+Cùng một request, giờ API server trả về danh sách Pod. Các client library chính thức, và cả `kubectl` chạy trong Pod, cũng đọc ba file này theo cách tương tự.
 
-Phần lớn ứng dụng không bao giờ gọi Kubernetes API. Token nằm trong container của chúng chỉ có lợi cho kẻ tấn công. Hãy đặt `automountServiceAccountToken: false` trên ServiceAccount, trên Pod, hoặc trên cả hai:
+## ServiceAccount là gì
+
+ServiceAccount là một object nằm trong namespace. API server nhận diện nó bằng một username và hai group:
+
+- Username: `system:serviceaccount:<namespace>:<name>`
+- Group: `system:serviceaccounts` và `system:serviceaccounts:<namespace>`
+
+Namespace nào cũng có sẵn một ServiceAccount tên `default`. Pod không ghi `serviceAccountName` thì dùng `default`. Nếu bạn xóa nó, control plane tạo lại.
+
+ServiceAccount `default` không đọc được object nào trong cluster cho tới khi bạn cấp quyền. Nếu Pod nêu tên một ServiceAccount không tồn tại, API server từ chối Pod.
+
+<Callout type="tip">
+Hãy tạo riêng một ServiceAccount cho mỗi ứng dụng có gọi API. Đừng cấp quyền cho `default`, vì mọi Pod trong namespace không ghi `serviceAccountName` cũng nhận quyền đó.
+</Callout>
+
+## Token vào container bằng cách nào
+
+<Diagram name="pod-token-flow" />
+
+1. Khi bạn tạo Pod, API server thêm vào Pod một volume tên `kube-api-access-<suffix>`. Đó là một volume `projected`, loại bạn đã gặp trong bài [Volume](/learn/kubernetes/storage/volumes).
+2. Kubelet xin API server một token cho ServiceAccount của Pod, rồi ghi token vào volume.
+3. Token có thời hạn khoảng một giờ. Kubelet thay file `token` trước khi token hết hạn, nên ứng dụng phải đọc lại file theo định kỳ. Các client library chính thức đã làm việc này.
+
+Token được gắn (**bound**) với đúng Pod đó. Khi Pod bị xóa, token ngừng hoạt động. Vì vậy, nếu token của một Pod bị lộ, hãy xóa Pod.
+
+## Bỏ token khỏi Pod không gọi API
+
+Phần lớn ứng dụng không bao giờ gọi Kubernetes API. Token trong container của chúng chỉ có ích cho kẻ tấn công. Field `automountServiceAccountToken: false` bảo Kubernetes đừng mount token.
+
+Hãy tạo Deployment `web` và một ServiceAccount riêng có field này:
 
 ```yaml title="serviceaccount-web.yaml" {6}
 apiVersion: v1
@@ -167,61 +127,50 @@ metadata:
 automountServiceAccountToken: false
 ```
 
-Trên Pod, field này là `spec.automountServiceAccountToken`, còn trong Deployment là `spec.template.spec.automountServiceAccountToken`. Nếu cả hai object đều đặt field, giá trị trong Pod spec được ưu tiên. Với giá trị `false`, Pod không có volume `kube-api-access`, và thư mục `/var/run/secrets/kubernetes.io/serviceaccount` không tồn tại.
-
-<Callout type="tip">
-Hãy tạo riêng một ServiceAccount cho mỗi ứng dụng có gọi API, và chỉ bind những quyền mà ứng dụng đó cần. Đừng bind role cho ServiceAccount `default`, vì mọi Pod cùng namespace mà không chỉ định ServiceAccount cũng nhận các quyền đó.
-</Callout>
-
-## Token bên ngoài Pod
-
-### Token ngắn hạn bằng kubectl create token
-
-Một CI job hoặc một script bên ngoài cluster cũng có thể hoạt động với danh tính của một ServiceAccount. `kubectl create token` gọi TokenRequest API và in ra một token:
+`kubectl set serviceaccount` gán ServiceAccount cho một Deployment. Trong lệnh, tên Deployment đứng trước, tên ServiceAccount đứng sau. Pod template thay đổi, nên Deployment thay các Pod của nó:
 
 ```bash
-kubectl create token app -n demo
-kubectl create token app -n demo --duration 10m
-kubectl create token app -n demo --audience https://example.com
-kubectl create token app -n demo --bound-object-kind Pod --bound-object-name api-client
+kubectl create deployment web -n demo --image=nginx:1.29
+kubectl apply -f serviceaccount-web.yaml
+kubectl set serviceaccount deployment web web -n demo
+kubectl rollout status deployment web -n demo
+kubectl get pods -n demo -l app=web
 ```
 
-Khi không có `--duration`, server tự chọn thời hạn. Khi bạn có yêu cầu thời hạn, server vẫn có thể trả về thời hạn ngắn hơn hoặc dài hơn mức đó. Token có audience riêng là token dành cho một service khác, và API server không chấp nhận nó. Token bound với một object sẽ ngừng hoạt động khi object đó bị xóa.
+Khi chỉ còn một Pod `web`, hãy tìm thư mục chứa token:
 
-Pod cũng có thể lấy token cho một audience khác bằng một projected volume của riêng nó:
-
-```yaml title="pod-vault-client.yaml" {19-22}
-apiVersion: v1
-kind: Pod
-metadata:
-  name: vault-client
-  namespace: demo
-spec:
-  serviceAccountName: app
-  containers:
-  - name: client
-    image: busybox:1.36
-    command: ["sleep", "3600"]
-    volumeMounts:
-    - name: vault-token
-      mountPath: /var/run/secrets/tokens
-  volumes:
-  - name: vault-token
-    projected:
-      sources:
-      - serviceAccountToken:
-          path: vault-token
-          audience: vault
-          expirationSeconds: 7200
+```bash
+kubectl exec deployment/web -n demo -- ls /var/run/secrets/kubernetes.io/serviceaccount
 ```
 
-Không có danh sách nào ghi lại các token đã cấp, nên bạn không thể thu hồi riêng một token ngắn hạn. Để vô hiệu mọi token của một ServiceAccount, hãy xóa nó rồi tạo lại. Object mới có UID mới, và các token cũ không còn dùng được.
+```text
+ls: cannot access '/var/run/secrets/kubernetes.io/serviceaccount': No such file or directory
+command terminated with exit code 2
+```
 
-### Secret chứa token dài hạn
+Bạn cũng đặt được field này ngay trên Pod, ở `spec.automountServiceAccountToken`. Trong Deployment, đường dẫn là `spec.template.spec.automountServiceAccountToken`. Nếu Pod và ServiceAccount ghi khác nhau, giá trị trên Pod được dùng.
 
-Trước v1.24, Kubernetes tạo cho mỗi ServiceAccount một Secret chứa token không bao giờ hết hạn. Các phiên bản hiện tại không làm vậy nữa. Nếu một hệ thống bên ngoài chỉ lưu được token cố định, bạn vẫn có thể tự tạo một Secret như thế:
+Với một Pod đang chạy, bạn không đổi được ServiceAccount. Hãy lưu YAML của Pod, sửa rồi tạo lại Pod.
 
-```yaml title="app-token-secret.yaml"
+## Token cho chương trình bên ngoài cluster
+
+Một CI job chạy ngoài cluster cũng có thể dùng danh tính của ServiceAccount. `kubectl create token` xin một token ngắn hạn và in nó ra:
+
+```bash
+SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+TOKEN=$(kubectl create token app -n demo --duration 10m)
+curl -sk -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/namespaces/demo/pods" | grep '"kind": "PodList"'
+```
+
+Câu trả lời lại là `"kind": "PodList"`. Request đi từ máy của bạn, nhưng mang danh tính `app`. Flag `--duration` là thời hạn bạn muốn, ít nhất là 10 phút. API server có thể trả về một thời hạn khác.
+
+Bạn không thu hồi được riêng một token ngắn hạn. Để vô hiệu mọi token của một ServiceAccount, hãy xóa ServiceAccount rồi tạo lại.
+
+### Token không hết hạn
+
+Một số hệ thống bên ngoài chỉ lưu được một token cố định. Với chúng, bạn tạo một Secret có type `kubernetes.io/service-account-token` và ghi tên ServiceAccount trong annotation:
+
+```yaml title="app-token-secret.yaml" {6-8}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -232,41 +181,54 @@ metadata:
 type: kubernetes.io/service-account-token
 ```
 
-Control plane điền giá trị cho các key `token`, `ca.crt` và `namespace`. Tạo Secret rồi đọc token:
-
 ```bash
 kubectl apply -f app-token-secret.yaml
-kubectl get secret app-token -n demo -o jsonpath='{.data.token}' | base64 -d
+kubectl get secret app-token -n demo
 ```
 
-<Callout type="warning" title="Token không bao giờ hết hạn">
-Bất kỳ ai đọc được Secret này đều có thể hoạt động với danh tính của ServiceAccount cho tới khi có người xóa Secret. Hãy ưu tiên `kubectl create token` có thời hạn. Nếu bạn cần token dài hạn, hãy cấp cho ServiceAccount của nó thật ít quyền và xóa Secret khi không còn cần nữa.
-</Callout>
+Cột `DATA` hiện 3, vì control plane đã điền `token`, `ca.crt` và `namespace`. Bạn đọc token bằng `kubectl get secret app-token -n demo -o jsonpath='{.data.token}' | base64 -d`.
 
-Việc dọn dẹp diễn ra như sau:
-
-- Xóa Secret để thu hồi token.
-- Khi bạn xóa ServiceAccount, control plane xóa các token Secret của nó.
-- Kubernetes theo dõi những Secret cũ mà chính nó đã tự sinh. Nếu một token loại này không được dùng trong một năm (giá trị mặc định), control plane đánh dấu token là không hợp lệ rồi sau đó xóa đi. Secret do bạn tự tạo không bị dọn dẹp theo cách này, miễn là bạn không thêm nó vào field `secrets` của ServiceAccount.
+Token này có hiệu lực cho tới khi có người xóa Secret. Hãy ưu tiên `kubectl create token`, và chỉ dùng cách này khi không còn cách khác. Trước v1.24, Kubernetes tự tạo một Secret như vậy cho mỗi ServiceAccount. Các phiên bản hiện tại không làm thế nữa.
 
 ## Image pull secret trên ServiceAccount
 
-ServiceAccount có thể mang `imagePullSecrets`. Admission controller copy chúng vào mọi Pod mới có dùng ServiceAccount đó, nếu Pod không có `imagePullSecrets` riêng. Nhờ vậy bạn không phải lặp lại credential của registry trong từng Pod spec. Bài [Container Image](/learn/kubernetes/workloads/container-images) giải thích cách tạo registry Secret.
+Khi nhiều Pod dùng chung một private registry, bạn không cần lặp lại `imagePullSecrets` trong từng Pod. Hãy ghi nó trên ServiceAccount. Mỗi Pod mới dùng ServiceAccount đó sẽ tự nhận giá trị này:
 
 ```bash
 kubectl patch serviceaccount app -n demo -p '{"imagePullSecrets": [{"name": "regcred"}]}'
 ```
 
-Lệnh patch thay thế toàn bộ danh sách, và nó chỉ ảnh hưởng tới các Pod được tạo sau thay đổi này.
+`regcred` là tên registry Secret, và bài [Container Image](/learn/kubernetes/workloads/container-images) hướng dẫn cách tạo nó. Các Pod đang chạy không thay đổi.
 
-Hãy xóa namespace để gỡ các object ví dụ của bài này. Thao tác này cũng thu hồi token trong Secret `app-token`:
+Hãy xóa các object ví dụ:
 
 ```bash
 kubectl delete namespace demo
 ```
 
+<More title="Token dành cho một service khác">
+
+Mỗi token ghi rõ **audience**, tức bên được phép chấp nhận nó. Mặc định đó là API server. Một service khác, ví dụ Vault, có thể yêu cầu token mang audience của riêng nó. API server không chấp nhận token như vậy.
+
+Bên ngoài cluster, bạn thêm `--audience https://example.com` vào `kubectl create token`. Trong Pod, bạn khai báo một volume `projected` riêng:
+
+```yaml
+  volumes:
+  - name: vault-token
+    projected:
+      sources:
+      - serviceAccountToken:
+          path: vault-token
+          audience: vault
+          expirationSeconds: 7200
+```
+
+Các flag `--bound-object-kind Pod --bound-object-name <name>` gắn token với một Pod. Token đó ngừng hoạt động khi Pod bị xóa.
+
+</More>
+
 <Callout type="exam">
-Các lệnh nhanh gồm `kubectl create sa <name>`, `kubectl create token <name>` và `kubectl set serviceaccount deployment <deployment> <name>`. Trong binding, ServiceAccount được viết là `--serviceaccount=<namespace>:<name>`. Kiểm tra bằng `kubectl auth can-i <verb> <resource> --as=system:serviceaccount:<namespace>:<name>`. Để đổi ServiceAccount của một Pod được tạo trực tiếp, hãy lưu YAML của nó, xóa Pod rồi tạo lại.
+Các lệnh nhanh là `kubectl create sa <name>`, `kubectl create token <name>` và `kubectl set serviceaccount deployment <deployment> <name>`. Trong binding, bạn viết `--serviceaccount=<namespace>:<name>`. Kiểm tra quyền bằng `kubectl auth can-i <verb> <resource> --as=system:serviceaccount:<namespace>:<name>`.
 </Callout>
 
 ## Thực hành
@@ -282,14 +244,14 @@ kubectl create deployment web --image=nginx:1.29 -n demo
 
 Khi hoàn thành:
 
-- ServiceAccount `pod-lister` tồn tại và có quyền `get`, `list` với Pod trong `demo`, thông qua Role `list-pods` và RoleBinding `pod-lister-binding`.
+- ServiceAccount `pod-lister` có quyền `get` và `list` Pod trong `demo`, qua Role `list-pods` và RoleBinding `pod-lister-binding`.
 - Pod `lister` (image `curlimages/curl:8.10.1`, command `sleep 3600`) chạy bằng ServiceAccount này.
-- Một lệnh gọi API từ bên trong `lister` trả về các Pod trong `demo`. Lệnh gọi để lấy Secret thì bị từ chối.
-- Deployment `web` đã có sẵn chạy các Pod mà không mount ServiceAccount token.
+- Script `call-api.sh` chạy trong `lister` nhận được danh sách Pod. Cùng request đó cho Secret thì bị từ chối.
+- Các Pod của Deployment `web` không mount token. Không tạo thêm ServiceAccount cho việc này.
 
 <Solution>
 
-Tạo ServiceAccount và các object RBAC:
+Tạo ServiceAccount, Role và RoleBinding:
 
 ```bash
 kubectl create serviceaccount pod-lister -n demo
@@ -318,33 +280,34 @@ kubectl apply -f lister.yaml
 kubectl wait --for=condition=Ready pod/lister -n demo --timeout=90s
 ```
 
-Kiểm tra quyền từ bên ngoài, rồi từ bên trong Pod. Lệnh `curl` chỉ in ra HTTP status code:
+Gọi API từ trong Pod. Ở lệnh thứ hai, `sed` đổi `pods` thành `secrets` trong URL:
 
 ```bash
-kubectl auth can-i list pods -n demo --as=system:serviceaccount:demo:pod-lister
-
-kubectl exec lister -n demo -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default.svc/api/v1/namespaces/demo/pods'
-
-kubectl exec lister -n demo -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default.svc/api/v1/namespaces/demo/secrets'
+kubectl exec -i lister -n demo -- sh < call-api.sh | grep '"kind": "PodList"'
+sed 's#/pods$#/secrets#' call-api.sh | kubectl exec -i lister -n demo -- sh | grep -E '"(message|code)"'
 ```
 
-Các câu trả lời lần lượt là `yes`, `200` và `403`.
+Lệnh đầu in ra `PodList`. Lệnh thứ hai in ra lỗi `403`: `cannot list resource "secrets"`.
 
-Tắt token trong Pod template của `web`. Khi chỉ còn Pod mới, hãy xác nhận rằng thư mục không tồn tại:
+Tắt token trong Pod template của `web`:
 
 ```bash
 kubectl patch deployment web -n demo -p '{"spec":{"template":{"spec":{"automountServiceAccountToken":false}}}}'
 kubectl rollout status deployment web -n demo
 kubectl get pods -n demo -l app=web
+```
+
+Khi chỉ còn Pod mới, hãy kiểm tra rằng thư mục không tồn tại:
+
+```bash
 kubectl exec deployment/web -n demo -- ls /var/run/secrets/kubernetes.io/serviceaccount
 ```
 
-```text
-ls: cannot access '/var/run/secrets/kubernetes.io/serviceaccount': No such file or directory
-command terminated with exit code 2
-```
+Dọn dẹp:
 
-Dọn dẹp bằng `kubectl delete namespace demo`.
+```bash
+kubectl delete namespace demo
+```
 
 </Solution>
 
@@ -352,8 +315,8 @@ Dọn dẹp bằng `kubectl delete namespace demo`.
 
 ## Tóm tắt
 
-- ServiceAccount là danh tính thuộc namespace, dành cho workload. Username của nó là `system:serviceaccount:<namespace>:<name>`, và Pod không có `serviceAccountName` sẽ dùng `default`.
-- Kubelet lấy token ngắn hạn từ TokenRequest API, bound với Pod, rồi mount tại `/var/run/secrets/kubernetes.io/serviceaccount` cùng `ca.crt` và `namespace`. Kubelet thay token mới trước khi token hết hạn.
-- ServiceAccount không có quyền nào cho tới khi RBAC cấp quyền. Hãy dùng một ServiceAccount cho mỗi ứng dụng.
+- ServiceAccount là danh tính của Pod, và là một object trong namespace. Username của nó là `system:serviceaccount:<namespace>:<name>`.
+- Pod không ghi `serviceAccountName` dùng ServiceAccount `default`. ServiceAccount không có quyền cho tới khi RBAC cấp quyền.
+- Kubelet mount `token`, `ca.crt` và `namespace` vào `/var/run/secrets/kubernetes.io/serviceaccount`. Token ngắn hạn, được thay mới, và gắn với đúng Pod đó.
 - `automountServiceAccountToken: false` bỏ token khỏi những Pod không gọi API.
-- `kubectl create token` tạo token ngắn hạn để dùng bên ngoài Pod. Secret kiểu `kubernetes.io/service-account-token` tạo token không bao giờ hết hạn. Chỉ dùng loại này khi không còn cách nào khác.
+- `kubectl create token` tạo token ngắn hạn cho chương trình bên ngoài cluster. Token trong Secret không hết hạn, nên chỉ dùng khi không còn cách khác.

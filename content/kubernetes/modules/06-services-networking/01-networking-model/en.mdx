@@ -3,34 +3,69 @@ title: The Kubernetes Networking Model
 description: Learn the rules that give every Pod its own IP address, what the CNI plugin does, and how to find the Pod and Service address ranges of a cluster.
 ---
 
-Every Pod in a cluster gets its own IP address, and any Pod can reach any other Pod with that address. Kubernetes sets these rules but does not build the network itself. A network plugin does that job on every node. This lesson explains the rules, the plugin, and how to inspect the network of a running cluster.
+Every Pod in a cluster gets its own IP address, and any Pod can reach any other Pod with that address. Kubernetes sets these rules but does not build the network itself. A network plugin does that job on every node. After this lesson you know the rules, and you can read the network settings of a running cluster.
 
-## Four networking problems
+Use the kind practice cluster from the first lesson of the course.
 
-Cluster networking solves four separate problems. Each one has its own mechanism.
+## One request between two Pods
 
-| Problem | How Kubernetes solves it |
-| --- | --- |
-| Container to container | Containers in one Pod share a network namespace. They talk over `localhost`. See [Pods](/learn/kubernetes/workloads/pods). |
-| Pod to Pod | The Pod network, built by a CNI plugin. This lesson covers it. |
-| Pod to Service | A Service gives a group of Pods one stable IP address. See [Services](/learn/kubernetes/services-networking/services). |
-| External to Service | Services of type `NodePort` or `LoadBalancer`, [Ingress](/learn/kubernetes/services-networking/ingress), and [Gateway API](/learn/kubernetes/services-networking/gateway-api). |
+Create a web server and a client in a new namespace, and look at their addresses:
+
+```bash
+kubectl create namespace demo
+kubectl run web -n demo --image=nginx:1.29
+kubectl run client -n demo --image=busybox:1.36 --command -- sleep 3600
+kubectl wait -n demo --for=condition=Ready pod/web pod/client --timeout=120s
+kubectl get pods -n demo -o wide
+```
+
+This is the output without its last columns. Your addresses can be different:
+
+```text
+NAME     READY   STATUS    RESTARTS   AGE   IP           NODE
+client   1/1     Running   0          3s    10.244.1.2   kind-worker2
+web      1/1     Running   0          3s    10.244.2.2   kind-worker
+```
+
+Each Pod has its own IP address, and here the two Pods run on different nodes. Send a request from `client` to the IP address of `web`. Then read the last line in the log of `web`:
+
+```bash
+WEB_IP=$(kubectl get pod web -n demo -o jsonpath='{.status.podIP}')
+kubectl exec -n demo client -- wget -qO- -T 5 "http://$WEB_IP" | head -n 4
+kubectl logs -n demo web --tail=1
+```
+
+```text
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+10.244.1.2 - - [25/Dec/2026:19:14:17 +0000] "GET / HTTP/1.1" 200 896 "-" "Wget" "-"
+```
+
+The log line starts with `10.244.1.2`. This is the address of the Pod `client`, not the address of its node. The packet went from Pod to Pod, and nobody changed its addresses on the way.
 
 ## The rules of the network model
 
-The network model is a short list of rules. Every network plugin must follow them.
+What you just saw is not a feature of kind. It is the same in every cluster, because every network plugin must follow the same rules:
 
 - **Each Pod gets its own IP address**, and the address is unique in the whole cluster.
-- **All containers of a Pod share that address.** They share one network namespace, so they reach each other over `localhost` and must not use the same port twice.
-- **Every Pod can talk to every other Pod**, on the same node or on another node, directly and without network address translation (NAT).
+- **All containers of a Pod share that address.** They reach each other over `localhost`, so two containers of one Pod cannot use the same port.
+- **Every Pod can talk to every other Pod**, on the same node or on another node. The connection is direct, without network address translation (NAT).
 - **Agents on a node**, such as the kubelet, can talk to all Pods on that node.
 
-These rules make a Pod look like a small virtual machine on a flat network. An application sees the same IP address for itself that other Pods see. You do not map container ports to host ports, and two Pods on one node can both listen on port 80.
+These rules make a Pod look like a small virtual machine on one big network. You do not map container ports to ports of the node, and two Pods on one node can both listen on port 80.
 
-The model has two limits that later lessons solve. Pod IP addresses change when Pods are replaced, so clients use [Services](/learn/kubernetes/services-networking/services) and [DNS](/learn/kubernetes/services-networking/dns-and-coredns). And "every Pod can reach every Pod" is open by default, so you restrict traffic with [NetworkPolicies](/learn/kubernetes/services-networking/network-policies).
+The rules leave three questions open. Later lessons answer them:
 
-<Callout type="note">
-A Pod with `hostNetwork: true` does not get its own address. It uses the network namespace and the IP address of its node. Some system Pods, such as `kube-proxy` and the control plane static Pods, run this way.
+| Question | Answer |
+| --- | --- |
+| A new Pod gets a new IP address. How do clients find it? | [Services](/learn/kubernetes/services-networking/services) and [DNS](/learn/kubernetes/services-networking/dns-and-coredns) |
+| How does a client outside the cluster reach a Pod? | [Ingress](/learn/kubernetes/services-networking/ingress) and [Gateway API](/learn/kubernetes/services-networking/gateway-api) |
+| How do I stop Pods that must not talk to each other? | [NetworkPolicies](/learn/kubernetes/services-networking/network-policies) |
+
+<Callout type="note" title="Pods without their own address">
+A Pod with `hostNetwork: true` in its `spec` uses the network and the IP address of its node. Some system Pods run this way, for example `kube-proxy` and the static Pods of the control plane.
 </Callout>
 
 ## Three address ranges
@@ -45,141 +80,178 @@ A Pod with `hostNetwork: true` does not get its own address. It uses the network
 
 Read the diagram from the bottom to the top:
 
-- The **nodes** line is the network your machines are on. Each node has an address there.
-- The **pods** line is the Pod network. It crosses all nodes, so a Pod on one node reaches a Pod on another node as if both were on one network.
-- The **services** box holds virtual addresses. A Service address does not belong to any machine. It sends traffic to the Pods behind the Service.
+- The **nodes** line is the network of your machines. Each node has an address there.
+- The **pods** line is the Pod network. It crosses all nodes.
+- The **services** box holds the addresses of Services. A Service is one stable address in front of a group of Pods. The address is virtual: it does not belong to any machine.
 
-A cluster uses one address range (CIDR) for each of the three networks. The ranges must not overlap. The examples in this module come from a sample cluster: the nodes have `192.168.1.x`, and the Pod CIDR is `10.244.0.0/16`. Your kind cluster uses the same Pod CIDR, but its nodes usually have `172.18.0.x`. The kubeadm cluster of this course is different: its nodes have `10.0.0.x`, and its Pod CIDR is the range that you chose for it, `192.168.0.0/16` or `10.244.0.0/16`.
+Each of the three networks has its own range of addresses, written as a CIDR such as `10.244.0.0/16`. The ranges must not overlap. These are the ranges of the two clusters of this course:
 
-| Range | Who assigns the addresses | Where it is set |
+| Range | kind practice cluster | kubeadm cluster |
 | --- | --- | --- |
-| Node addresses | The kubelet or the cloud-controller-manager | The network of your servers or VMs |
-| Pod CIDR | The network plugin | The plugin configuration. With kubeadm you also pass `--pod-network-cidr`. |
-| Service CIDR | `kube-apiserver` | The flag `--service-cluster-ip-range`. kubeadm uses `10.96.0.0/12` by default. |
+| Nodes | Usually `172.18.0.0/16` | `10.0.0.0/24` |
+| Pods (Pod CIDR) | `10.244.0.0/16` | `192.168.0.0/16` or `10.244.0.0/16`, as you chose in `kubeadm init` |
+| Services (Service CIDR) | `10.96.0.0/16` | `10.96.0.0/16`. If you choose no range, kubeadm uses `10.96.0.0/12`. |
 
-When you pass `--pod-network-cidr` to `kubeadm init`, the control plane also gives each node a slice of the Pod CIDR. You see it in the field `spec.podCIDR` of the Node object, for example `10.244.1.0/24` for the first worker.
+So you can see from an address what it belongs to. In the first example, `10.244.1.2` is in the Pod CIDR.
 
-Flannel and the default plugin of kind use this slice. Calico does not use it in its default configuration. It divides the Pod CIDR into small blocks and gives blocks to the nodes. So on a cluster with Calico, a Pod on `worker1` can have an address outside `spec.podCIDR` of `worker1`. This is not an error.
+Different parts of the cluster give out the addresses:
+
+| Range | Who assigns an address | Where the range is set |
+| --- | --- | --- |
+| Nodes | Your network or your cloud provider | The settings of your machines |
+| Pod CIDR | The network plugin | The flag `--pod-network-cidr` of `kubeadm init` and the plugin configuration |
+| Service CIDR | `kube-apiserver` | The flag `--service-cluster-ip-range` of `kube-apiserver` |
 
 <Callout type="warning" title="The Pod CIDR must match">
 The Pod CIDR that you give to kubeadm and the Pod CIDR in the configuration of the network plugin must be the same range. A mismatch is a common reason for Pods that cannot reach each other. See [Create a cluster with kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
-A cluster can also run **dual-stack**: Pods and Services get an IPv4 address and an IPv6 address. Dual-stack networking is stable since Kubernetes v1.23. It needs two Pod CIDRs, two Service CIDRs, and a network plugin that supports it.
+### Each node gets a part of the Pod CIDR
+
+The control plane cuts the Pod CIDR into parts and gives one part to each node. You see it in the field `spec.podCIDR` of the Node object:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,POD-CIDR:.spec.podCIDR
+```
+
+```text
+NAME                 POD-CIDR
+kind-control-plane   10.244.0.0/24
+kind-worker          10.244.2.0/24
+kind-worker2         10.244.1.0/24
+```
+
+The Pod `web` has the address `10.244.2.2`, because it runs on `kind-worker`. The plugin of kind and the plugin Flannel use these parts.
+
+Calico does not use them in its default configuration. It cuts the Pod CIDR into small blocks itself. So on a cluster with Calico, a Pod can have an address outside `spec.podCIDR` of its node. This is not an error.
+
+<More title="IPv4 and IPv6 together (dual-stack)">
+
+In a dual-stack cluster, Pods and Services get an IPv4 address and an IPv6 address. This is stable since Kubernetes v1.23. The cluster needs two Pod CIDRs, two Service CIDRs, and a network plugin that supports it.
+
+</More>
 
 ## What the CNI plugin does
 
-The Container Network Interface (CNI) is the contract between the container runtime and the network plugin. Kubernetes has no built-in Pod network, so a cluster needs a CNI plugin to follow the network model. Without one, the nodes stay `NotReady` and Pods such as CoreDNS stay `Pending`.
-
-The plugin acts each time a Pod starts or stops:
+Kubernetes has no built-in Pod network. You install a network plugin, and the container runtime calls it each time a Pod starts or stops. The Container Network Interface (**CNI**) is the contract between the two. It says how the runtime calls the plugin and what the plugin returns. That is why the plugin is called a CNI plugin.
 
 <Diagram name="pod-network-setup" />
 
-The container runtime, not the kubelet, calls the plugin. It looks in two directories on the node:
+The runtime looks for the plugin in two directories on the node:
 
 | Path | Content |
 | --- | --- |
-| `/etc/cni/net.d` | CNI configuration files, for example `10-calico.conflist` |
-| `/opt/cni/bin` | Plugin binaries, for example `calico`, `bridge`, `loopback`, `portmap` |
+| `/etc/cni/net.d` | CNI configuration files, for example `10-kindnet.conflist` or `10-calico.conflist` |
+| `/opt/cni/bin` | The programs of the plugin, for example `calico`, `loopback`, `portmap` |
 
-Most plugins run as a DaemonSet. The Pod of the plugin on each node writes the configuration file, installs the binaries, and sets up the routes or tunnels to other nodes.
+You do not copy these files yourself. Most plugins run as a DaemonSet, so there is one plugin Pod on each node. This Pod writes the files and sets up the routes to the other nodes.
+
+A cluster without a plugin has two clear signs: the nodes stay `NotReady`, and Pods such as CoreDNS stay `Pending`.
 
 ## How a packet travels between Pods
 
 <Diagram name="pod-to-pod-traffic" />
 
-### On the same node
+**On the same node.** Each Pod has its own network namespace with an interface, usually named `eth0`. The plugin connects it to the node with a virtual Ethernet (veth) pair. This is like a cable with one end in the Pod and the other end on the node. A packet from Pod A to Pod C leaves through the cable of Pod A, and the node forwards it into the cable of Pod C.
 
-Each Pod has its own network namespace with an interface, usually named `eth0`. The plugin connects this interface to the network stack of the node with a virtual Ethernet (veth) pair. One end is inside the Pod, the other end is on the node.
+**To another node.** Pod B runs on `kind-worker2`, so the node `kind-worker` must send the packet to that machine. Plugins do this in one of two ways:
 
-When Pod A sends a packet to Pod C, the packet leaves through the veth pair of Pod A. The node forwards it to the veth pair of Pod C, through a Linux bridge or through routes, depending on the plugin. The packet never leaves the node.
-
-### Across nodes
-
-When Pod A sends a packet to Pod B, node `worker1` must send it to node `worker2`. Plugins do this in one of two ways.
-
-| | Overlay network | Routed network (native routing) |
+| | Overlay network | Routed network |
 | --- | --- | --- |
-| How it works | The node wraps the Pod packet in a second packet from node IP to node IP (VXLAN, IP-in-IP, or Geneve). | The node sends the Pod packet as it is. The network knows a route to the Pod CIDR of each node. |
-| Needs from the network | Only connectivity between nodes | Routes for the Pod ranges, for example from the routers or from the route tables of a cloud |
-| Cost | Some overhead for each packet and a smaller MTU | No encapsulation overhead |
+| What the node does | It puts the packet into a second packet that goes from node to node, like a letter in a bigger envelope. | It sends the packet as it is. |
+| What the network between the nodes needs | Only a connection between the nodes | A route to the Pod addresses of each node |
+| Cost | Each packet is a little bigger | None |
+| Typical names | VXLAN, IP-in-IP | Native routing |
 
-In both cases Pod B sees the real IP address of Pod A as the source. This is the "no NAT" rule of the model.
+In both cases Pod B sees the real address of Pod A. This is the rule "without NAT".
 
 ### Common plugins
 
-| Plugin | Notes |
-| --- | --- |
-| Calico | Networking and NetworkPolicy. It runs with an overlay or with native routing. It can use BGP, the protocol that routers use to tell each other about routes. |
-| Cilium | Networking and NetworkPolicy with eBPF, small programs that run in the Linux kernel. It runs with an overlay or with native routing, and it can replace `kube-proxy`. |
-| Flannel | A simple overlay network. It does not enforce NetworkPolicy. |
-| kindnet | The default plugin of kind, made for local clusters. |
+| Plugin | Enforces NetworkPolicy | Good to know |
+| --- | --- | --- |
+| Calico | Yes | Overlay or routed. The kubeadm cluster of this course uses it. |
+| Cilium | Yes | Overlay or routed. It can also replace `kube-proxy`. |
+| Flannel | No | A simple overlay network |
+| kindnet | Yes | The default plugin of kind |
 
 The [Extension interfaces](/learn/kubernetes/extending-kubernetes/extension-interfaces) lesson compares CNI with the runtime and storage interfaces.
 
 ## Find the network settings of a cluster
 
-Node addresses and the Pod CIDR slice of each node:
+You do not know the ranges of a cluster that somebody else built. `kubectl` answers most questions:
 
 ```bash
+# Addresses of the nodes, in the column INTERNAL-IP
 kubectl get nodes -o wide
-kubectl get nodes -o custom-columns=NAME:.metadata.name,POD-CIDR:.spec.podCIDR
-```
 
-Pod CIDR and Service CIDR of a kubeadm cluster:
-
-```bash
+# Pod CIDR and Service CIDR of a cluster that was built with kubeadm. kind uses kubeadm too
 kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet|serviceSubnet"
-```
 
-The same values are flags of the control plane components. Run this on a control plane node. On a kind node you are already root and there is no `sudo` command, so leave out `sudo` in every command that you run on a node:
-
-```bash
-sudo grep cluster-cidr /etc/kubernetes/manifests/kube-controller-manager.yaml
-sudo grep service-cluster-ip-range /etc/kubernetes/manifests/kube-apiserver.yaml
-```
-
-The API also has a ServiceCIDR object for the Service range:
-
-```bash
+# Service CIDR from the API
 kubectl get servicecidrs
-```
 
-```text
-NAME         CIDRS          AGE
-kubernetes   10.96.0.0/16   12d
-```
-
-The network plugin in use. Run the first two commands on a node:
-
-```bash
-sudo ls /etc/cni/net.d/
-ls /opt/cni/bin/
+# The network plugin: look for kindnet, calico-node, cilium, or kube-flannel-ds
 kubectl get daemonsets -A
 ```
 
-The Pod IP addresses, and the node of each Pod:
+```text
+      podSubnet: 10.244.0.0/16
+      serviceSubnet: 10.96.0.0/16
+NAME         CIDRS          AGE
+kubernetes   10.96.0.0/16   12d
+NAMESPACE     NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kube-system   kindnet      3         3         3       3            3           kubernetes.io/os=linux   12d
+kube-system   kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   12d
+```
+
+The files on the nodes hold the same information. A kind node is a container, so `docker exec` runs a command on it:
 
 ```bash
-kubectl get pods -A -o wide
+docker exec kind-control-plane grep cluster-cidr /etc/kubernetes/manifests/kube-controller-manager.yaml
+docker exec kind-control-plane grep service-cluster-ip-range /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec kind-worker ls /etc/cni/net.d /opt/cni/bin
+```
+
+```text
+    - --cluster-cidr=10.244.0.0/16
+    - --service-cluster-ip-range=10.96.0.0/16
+/etc/cni/net.d:
+10-kindnet.conflist
+
+/opt/cni/bin:
+host-local
+loopback
+portmap
+ptp
+```
+
+On the kubeadm cluster and in the exam, connect with `ssh` first and put `sudo` before the command, for example `sudo ls /etc/cni/net.d`.
+
+Remove the two Pods of this lesson:
+
+```bash
+kubectl delete namespace demo
 ```
 
 <Callout type="exam">
-In the CKA exam, "Pods cannot talk to each other" and "the node is `NotReady` after `kubeadm init`" often lead to the CNI plugin. Check that `/etc/cni/net.d` has a configuration file, that the plugin Pods run on every node, and that the Pod CIDR of the cluster matches the plugin configuration. Test connectivity with a Pod IP first, before you look at Services or DNS.
+"Pods cannot talk to each other" and "the node is `NotReady` after `kubeadm init`" often lead to the CNI plugin. Check three things: `/etc/cni/net.d` has a configuration file, a plugin Pod runs on every node, and the Pod CIDR of the cluster is the same as in the plugin configuration. Test with a Pod IP first, before you look at Services or DNS.
 
-If a task asks you to install a CNI plugin, read the requirements first. If it needs NetworkPolicy, do not choose Flannel. Download the manifest and set the Pod CIDR of your cluster before you apply it. By default, Flannel uses `10.244.0.0/16` and Calico uses `192.168.0.0/16`. The steps for Calico are in [kubeadm: Create the Cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+When a task asks you to install a CNI plugin and it needs NetworkPolicy, do not choose Flannel. Set the Pod CIDR of your cluster in the manifest before you apply it. By default, Flannel uses `10.244.0.0/16` and Calico uses `192.168.0.0/16`. The steps for Calico are in [kubeadm: Create the Cluster](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
 </Callout>
 
 ## Practice
 
-<Lab title="Find the cluster networks and test Pod-to-Pod connectivity">
+<Lab title="Find the cluster networks and explain the addresses of two Pods">
 
-Use a cluster made with kubeadm, kind, or minikube.
+Use the kind practice cluster or the kubeadm cluster.
 
 1. Write the Pod CIDR, the Service CIDR, and the name of the CNI plugin to the file `/tmp/network-info.txt`.
-2. In a new namespace `net-lab`, create a Pod `web` with the image `nginx:1.29` and a Pod `client` with the image `busybox:1.36` that runs `sleep 3600`.
-3. From `client`, send an HTTP request to the IP address of `web`.
-4. Show that `web` sees the Pod IP of `client` as the source address.
+2. In a new namespace `net-lab`, create three Pods:
+   - `web` with the image `nginx:1.29`
+   - `host-web` with the image `nginx:1.29` and `hostNetwork: true`
+   - `client` with the image `busybox:1.36` that runs `sleep 3600`
+3. Compare the IP addresses of `web` and `host-web`. From which range does each one come, and why?
+4. Send a request from `client` to both addresses. Show that `web` sees the Pod IP of `client` as the source address.
 
 <Solution>
 
@@ -190,7 +262,7 @@ kubectl -n kube-system get configmap kubeadm-config -o yaml | grep -E "podSubnet
 kubectl get daemonsets -A
 ```
 
-The DaemonSet list shows the plugin, for example `calico-node`, `cilium`, `kube-flannel-ds`, or `kindnet`. On a node, `sudo ls /etc/cni/net.d/` confirms it. Write the values to the file. The values in this example come from a kind cluster. Yours can be different.
+Write them to the file. These are the values of the kind cluster:
 
 ```bash
 cat <<EOF > /tmp/network-info.txt
@@ -200,40 +272,44 @@ cni: kindnet
 EOF
 ```
 
-Create the namespace and the two Pods:
+`kubectl run` has no flag for the host network, so write a manifest for `host-web`:
+
+```yaml title="host-web.yaml" {7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: host-web
+  namespace: net-lab
+spec:
+  hostNetwork: true
+  containers:
+    - name: web
+      image: nginx:1.29
+```
 
 ```bash
 kubectl create namespace net-lab
-kubectl run web -n net-lab --image=nginx:1.29 --port=80
+kubectl run web -n net-lab --image=nginx:1.29
 kubectl run client -n net-lab --image=busybox:1.36 --command -- sleep 3600
-kubectl wait -n net-lab --for=condition=Ready pod/web pod/client --timeout=120s
+kubectl apply -f host-web.yaml
+kubectl wait -n net-lab --for=condition=Ready pod --all --timeout=120s
 kubectl get pods -n net-lab -o wide
+kubectl get nodes -o wide
 ```
 
-```text
-NAME     READY   STATUS    RESTARTS   AGE   IP            NODE
-client   1/1     Running   0          20s   10.244.2.7    kind-worker2
-web      1/1     Running   0          25s   10.244.1.5    kind-worker
-```
+The address of `web` comes from the Pod CIDR, because the network plugin assigned it. The address of `host-web` is the `INTERNAL-IP` of its node, because the Pod uses the network of the node.
 
-Send a request from `client` to the Pod IP of `web`:
+Send a request to both addresses. Each command prints the title of the nginx page:
 
 ```bash
 WEB_IP=$(kubectl get pod web -n net-lab -o jsonpath='{.status.podIP}')
-kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$WEB_IP" | head -n 4
-```
-
-The command prints the first lines of the nginx welcome page. Now read the access log of `web`:
-
-```bash
+HOST_IP=$(kubectl get pod host-web -n net-lab -o jsonpath='{.status.podIP}')
+kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$WEB_IP" | grep title
+kubectl exec -n net-lab client -- wget -qO- -T 5 "http://$HOST_IP" | grep title
 kubectl logs -n net-lab web --tail=1
 ```
 
-```text
-10.244.2.7 - - [25/Dec/2026:09:14:03 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
-```
-
-The first field is the Pod IP of `client`, not a node address. The packet went from Pod to Pod without NAT, also when the two Pods run on different nodes.
+The log line of `web` starts with the Pod IP of `client`. Compare it with the output of `kubectl get pods`.
 
 Clean up:
 
@@ -247,8 +323,8 @@ kubectl delete namespace net-lab
 
 ## Summary
 
-- Every Pod has its own cluster-wide IP address. Containers in a Pod share it and talk over `localhost`.
-- All Pods reach all other Pods directly, without NAT. A CNI plugin builds this Pod network with an overlay or with plain routing.
+- Every Pod has its own IP address in the cluster. The containers of a Pod share it and talk over `localhost`.
+- All Pods reach all other Pods directly, without NAT. A CNI plugin builds this Pod network.
 - A cluster has three address ranges that must not overlap: node addresses, the Pod CIDR, and the Service CIDR.
-- The container runtime calls the CNI plugin for each Pod. Configuration is in `/etc/cni/net.d`, binaries are in `/opt/cni/bin`.
-- Find the ranges in the `kubeadm-config` ConfigMap, in the control plane manifests, in `spec.podCIDR` of the nodes, and with `kubectl get servicecidrs`.
+- The container runtime calls the CNI plugin for each Pod. The configuration is in `/etc/cni/net.d`, the programs are in `/opt/cni/bin`.
+- Find the ranges in the ConfigMap `kubeadm-config`, with `kubectl get servicecidrs`, and in the manifests of the control plane. Find the plugin with `kubectl get daemonsets -A`.

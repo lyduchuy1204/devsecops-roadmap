@@ -3,7 +3,7 @@ title: Service
 description: Cấp cho một nhóm Pod một IP address và một tên ổn định, chọn đúng Service type và hiểu cách kube-proxy đưa traffic tới các Pod.
 ---
 
-Pod bị thay thế liên tục, và mỗi Pod mới nhận một IP address mới. Service cấp cho một nhóm Pod một IP address ổn định và một DNS name. Service chia traffic cho các Pod đã ready, nên client không cần biết đang có những Pod nào.
+Pod bị thay thế liên tục, và mỗi Pod mới nhận một IP address mới. Service cấp cho một nhóm Pod một IP address ổn định và một DNS name. Service chia traffic cho các Pod đã ready, nên client không cần biết đang có những Pod nào. Học xong bài này, bạn tạo được Service, chọn được type phù hợp và sửa được một Service không trả lời.
 
 ## Service tìm Pod như thế nào
 
@@ -21,9 +21,11 @@ Pod bị thay thế liên tục, và mỗi Pod mới nhận một IP address m�
 - Pod mang label `app: B` không khớp nên không nhận traffic.
 - Service giữ nguyên IP address (`1.1.1.1` trong diagram) trong khi các Pod phía sau thay đổi.
 
-## Manifest của Service
+## Tạo một Service
 
-```yaml title="web.yaml" {29-36}
+File này có một Deployment với ba Pod. Phần được tô nổi là Service dành cho các Pod đó:
+
+```yaml title="web.yaml" {23-36}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -62,23 +64,36 @@ spec:
       targetPort: http
 ```
 
-- `type` là `ClusterIP` khi bạn bỏ trống.
-- `selector` là một danh sách label. Pod phải có đủ các label này.
-- `port` là port của Service. Client kết nối tới port này.
-- `targetPort` là port của container. Giá trị là một số hoặc tên của một container port, ở đây là `http`. Khi bạn bỏ trống, `targetPort` bằng `port`.
-- `protocol` là `TCP` khi bạn bỏ trống. Bạn cũng có thể dùng `UDP` và `SCTP`.
-
-Một Service có thể khai báo nhiều port. Khi đó mỗi port phải có `name`.
-
-Tạo namespace rồi apply file này. Các ví dụ bên dưới dùng những object này:
+Tạo namespace, apply file rồi xem Service:
 
 ```bash
 kubectl create namespace demo
 kubectl apply -f web.yaml
 kubectl rollout status deployment web -n demo
+kubectl get service web -n demo
 ```
 
-Ba field về port rất dễ nhầm với nhau:
+```text
+NAME   TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)    AGE
+web    ClusterIP   10.96.215.4   <none>        8080/TCP   5s
+```
+
+`CLUSTER-IP` là địa chỉ ổn định. Client hiếm khi gõ địa chỉ này, vì cluster có một DNS server biết mọi Service theo tên. Hãy gọi Service từ một Pod tạm:
+
+```bash
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web:8080
+```
+
+Lệnh in ra trang chào mừng của nginx, tức là một trong ba Pod đã trả lời. Các field của Service:
+
+- `selector` là một danh sách label. Pod phải có đủ các label này.
+- `port` là port của Service. Client kết nối tới port này, ở đây là `8080`.
+- `targetPort` là port của container. Giá trị là một số hoặc tên của một container port, ở đây là `http`. Khi bạn bỏ trống, `targetPort` bằng `port`.
+- `type` là `ClusterIP` và `protocol` là `TCP` khi bạn bỏ trống. Bạn cũng có thể dùng `UDP` và `SCTP`.
+
+`ports` là một danh sách, nên một Service mở được nhiều port. Khi đó mỗi port phải có `name`.
+
+Khi Service mở cho client ở ngoài cluster, bạn gặp thêm loại port thứ ba. Ba loại này rất dễ nhầm với nhau:
 
 <Diagram name="service-ports" />
 
@@ -86,11 +101,11 @@ Ba field về port rất dễ nhầm với nhau:
 | --- | --- | --- |
 | `port` | Trên ClusterIP của Service | Client bên trong cluster |
 | `targetPort` | Trên từng Pod | Service, để gọi tới container |
-| `nodePort` | Trên mọi node (chỉ với type `NodePort` và `LoadBalancer`) | Client bên ngoài cluster |
+| `nodePort` | Trên mọi node | Client bên ngoài cluster |
 
-## Selector và EndpointSlice
+## EndpointSlice: danh sách Pod đứng sau một Service
 
-Một controller trong control plane theo dõi các Pod khớp với selector. Nó ghi IP address của các Pod này vào những object **EndpointSlice** (API `discovery.k8s.io/v1`). `kube-proxy` và CoreDNS đọc các object này chứ không đọc Pod.
+Selector cho biết Pod nào thuộc về Service. Vậy danh sách địa chỉ của các Pod đó nằm ở đâu? Một controller trong control plane tìm các Pod khớp với selector rồi ghi IP address của chúng vào một object **EndpointSlice**:
 
 ```bash
 kubectl get endpointslices -n demo -l kubernetes.io/service-name=web
@@ -98,26 +113,30 @@ kubectl get endpointslices -n demo -l kubernetes.io/service-name=web
 
 ```text
 NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
-web-7x2kq   IPv4          80      10.244.1.5,10.244.2.7,10.244.2.8   1m
+web-vpd2q   IPv4          80      10.244.1.2,10.244.2.3,10.244.2.2   5s
 ```
 
-Bốn điều sau giúp bạn khi một Service không hoạt động:
+Khi một Service không hoạt động, hãy xem danh sách này đầu tiên:
 
-- Khi cột `ENDPOINTS` hiển thị `<unset>`, không có Pod nào khớp với selector, hoặc các Pod khớp chưa có IP address.
-- Khi `ENDPOINTS` có địa chỉ mà request vẫn kết thúc bằng `Connection refused`, `targetPort` thường bị sai. Cột `PORTS` hiển thị port mà Service gửi traffic tới. Hãy so nó với port mà container thật sự listen.
-- Chỉ Pod đã ready mới nhận traffic. Pod không qua được readiness probe vẫn nằm trong danh sách nhưng bị đánh dấu là chưa ready. Xem bài [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks).
-- Endpoints API cũ (`kubectl get endpoints`) đã deprecated từ Kubernetes v1.33. API này vẫn chạy và in ra một warning. Hãy dùng EndpointSlice.
+| Bạn thấy | Nghĩa là |
+| --- | --- |
+| `ENDPOINTS` hiển thị `<unset>` | Không có Pod nào khớp với selector, hoặc các Pod khớp chưa có IP address. |
+| `ENDPOINTS` có địa chỉ, nhưng request kết thúc bằng `Connection refused` | `targetPort` thường bị sai. `PORTS` hiển thị port mà Service gửi traffic tới. Hãy so nó với port mà container listen. |
 
-## Các Service type
+Chỉ Pod đã ready mới nhận traffic. Pod không qua được readiness probe vẫn nằm trong danh sách nhưng bị đánh dấu là chưa ready. Xem bài [Probe và Health Check](/learn/kubernetes/configuration/probes-and-health-checks).
+
+Bạn sẽ còn gặp lệnh cũ `kubectl get endpoints`. Lệnh này vẫn chạy và in ra một warning, vì Endpoints API đã deprecated từ Kubernetes v1.33.
+
+## Chọn Service type
 
 | Type | Bạn nhận được gì | Dùng khi nào |
 | --- | --- | --- |
-| `ClusterIP` (mặc định) | Một IP address ảo thuộc Service CIDR, chỉ gọi được từ bên trong cluster | Traffic giữa các workload trong cluster |
-| `NodePort` | Một ClusterIP, cộng với cùng một port trên mọi node, lấy từ dải 30000-32767 | Truy cập đơn giản từ bên ngoài, thử nghiệm, hoặc khi bạn đặt load balancer riêng phía trước |
+| `ClusterIP` (mặc định) | Một IP address ảo chỉ dùng được bên trong cluster | Traffic giữa các workload trong cluster |
+| `NodePort` | Một ClusterIP, cộng với cùng một port trên mọi node | Truy cập đơn giản từ bên ngoài, thử nghiệm |
 | `LoadBalancer` | Một NodePort, cộng với một load balancer bên ngoài có địa chỉ riêng | Truy cập công khai trên cloud provider |
-| `ExternalName` | Một DNS record loại `CNAME` trỏ tới `externalName`. Không có proxy, không có selector. | Đặt một tên nội bộ trong cluster cho một host bên ngoài |
+| `ExternalName` | Một DNS name thứ hai cho một host ở ngoài cluster | Đặt một tên nội bộ trong cluster cho một host bên ngoài |
 
-Trong ba type đầu, type sau bao gồm type trước: Service `LoadBalancer` cũng là Service `NodePort`, và Service `NodePort` cũng là Service `ClusterIP`.
+Trong ba type đầu, type sau bao gồm type trước. Service `NodePort` cũng có ClusterIP, và Service `LoadBalancer` có cả hai.
 
 ### NodePort
 
@@ -138,15 +157,32 @@ spec:
       nodePort: 30080
 ```
 
-Nếu bạn bỏ trống `nodePort`, control plane chọn một port còn trống trong dải. Dải này do flag `--service-node-port-range` của `kube-apiserver` quy định. Mọi node đều nhận traffic trên port này, kể cả node không chạy Pod nào của Service.
+Node port phải nằm trong dải 30000-32767. Nếu bạn bỏ trống `nodePort`, control plane chọn một port còn trống trong dải này. Muốn đổi dải, dùng flag `--service-node-port-range` của `kube-apiserver`.
+
+Apply file, rồi gọi port này bằng địa chỉ của một node. Node của kind là một container, nên `docker exec` gửi request từ bên trong một node. Lệnh `sleep` cho các node thời gian mở port:
+
+```bash
+kubectl apply -f web-nodeport.yaml
+sleep 2
+NODE_IP=$(kubectl get node kind-worker -o jsonpath='{.status.addresses[0].address}')
+docker exec kind-control-plane curl -s "http://$NODE_IP:30080" | grep title
+```
+
+```text
+<title>Welcome to nginx!</title>
+```
+
+Mọi node đều nhận traffic trên port này, kể cả node không chạy Pod nào của Service. Với cluster kubeadm, bạn gọi được ngay từ máy của mình, ví dụ bằng `curl http://10.0.0.21:30080`.
 
 ### LoadBalancer
 
-Với `type: LoadBalancer`, cloud provider tạo một load balancer và ghi địa chỉ của nó vào `.status.loadBalancer` của Service. Kubernetes không có load balancer của riêng mình. Trên cluster không có load balancer implementation nào, cột `EXTERNAL-IP` vẫn ở `<pending>`, và Service vẫn hoạt động như một Service NodePort.
+Với `type: LoadBalancer`, cloud provider tạo một load balancer, và địa chỉ của nó xuất hiện ở cột `EXTERNAL-IP`. Kubernetes không có load balancer của riêng mình. Trên hai cluster của khóa học, `EXTERNAL-IP` vẫn ở `<pending>`, còn Service vẫn hoạt động như một Service NodePort.
 
-### Headless và ExternalName
+### Headless Service
 
-```yaml title="special-services.yaml" {7,20-21}
+Đôi khi client phải gọi đúng một Pod nhất định, ví dụ server chính của một database. Khi đó, một địa chỉ ảo đứng trước mọi Pod lại gây vướng. Service **headless** không có địa chỉ ảo, và DNS trả về địa chỉ của từng Pod. Bạn tạo nó bằng `clusterIP: None`:
+
+```yaml title="web-headless.yaml" {7}
 apiVersion: v1
 kind: Service
 metadata:
@@ -159,65 +195,76 @@ spec:
   ports:
     - name: http
       port: 80
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: billing-db
-  namespace: demo
-spec:
-  type: ExternalName
-  externalName: db.example.com
 ```
 
-Service **headless** có `clusterIP: None`. Service này không có IP ảo và `kube-proxy` bỏ qua nó. DNS trả về IP address của các Pod đã ready, còn client tự chọn một địa chỉ. StatefulSet dùng headless Service để cấp cho mỗi Pod một DNS name riêng. Xem bài [StatefulSet](/learn/kubernetes/workloads/statefulsets) và bài [DNS và CoreDNS](/learn/kubernetes/services-networking/dns-and-coredns).
+```bash
+kubectl apply -f web-headless.yaml
+kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- nslookup web-headless.demo.svc.cluster.local
+```
 
-Service **ExternalName** chỉ hoạt động qua DNS. Khi tra tên `billing-db.demo.svc.cluster.local`, DNS trả về một record `CNAME` trỏ tới `db.example.com`. Client dùng HTTP và TLS có thể gặp lỗi, vì host name mà client dùng khác với tên mà server mong đợi.
+Phần cuối của output:
+
+```text
+Name:	web-headless.demo.svc.cluster.local
+Address: 10.244.1.2
+Name:	web-headless.demo.svc.cluster.local
+Address: 10.244.2.3
+Name:	web-headless.demo.svc.cluster.local
+Address: 10.244.2.2
+```
+
+Câu trả lời gồm ba Pod IP, và client tự chọn một địa chỉ. Client gọi thẳng tới Pod, nên không có gì đổi `port` thành `targetPort`. Client phải dùng port của container, và vì vậy Service này ghi `port: 80` chứ không phải `8080`. StatefulSet dùng headless Service để cấp cho mỗi Pod một DNS name riêng. Xem bài [StatefulSet](/learn/kubernetes/workloads/statefulsets).
+
+### ExternalName
+
+Service **ExternalName** không có selector và không có ClusterIP. Nó chỉ là một mục trong DNS của cluster. Service sau đặt tên `billing-db` trong namespace `demo` cho host bên ngoài `db.example.com`:
+
+```bash
+kubectl create service externalname billing-db --external-name db.example.com -n demo
+kubectl get service billing-db -n demo
+```
+
+Khi tra tên `billing-db.demo.svc.cluster.local`, DNS trả về một record `CNAME` trỏ tới `db.example.com`. Client dùng HTTP và TLS có thể gặp lỗi, vì chúng dùng tên `billing-db` còn server mong đợi tên của chính nó.
 
 ## Tạo Service bằng kubectl
 
-`kubectl expose` sao chép selector từ một object đã có, ví dụ một Deployment hoặc một Pod. Service `web` trong `web.yaml` đã dùng tên này, nên lệnh đầu tiên xóa nó:
+Trong kỳ thi, bạn không viết Service bằng tay. Có hai lệnh để tạo. Chúng trông giống nhau nhưng chọn selector theo hai cách khác nhau:
 
 ```bash
-kubectl delete service web web-nodeport -n demo --ignore-not-found
-kubectl expose deployment web -n demo --name=web --port=8080 --target-port=80
-kubectl expose deployment web -n demo --name=web-nodeport --type=NodePort --port=8080 --target-port=80
+kubectl expose deployment web -n demo --name=web-exposed --port=8080 --target-port=80
+kubectl create service clusterip web-created --tcp=8080:80 -n demo
+kubectl get service web-exposed web-created -n demo -o wide
 ```
 
-`kubectl create service` là cách thứ hai. Lệnh này tạo Service mà không xét tới workload nào. Trong `--tcp=8080:80`, số đầu là `port` của Service, số sau là `targetPort`. Lệnh `delete` ở đầu xóa các Service cũ đang giữ những tên này:
+```text
+NAME          TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE   SELECTOR
+web-exposed   ClusterIP   10.96.12.71    <none>        8080/TCP   0s    app=web
+web-created   ClusterIP   10.96.180.33   <none>        8080/TCP   0s    app=web-created
+```
+
+- `kubectl expose` sao chép selector từ một object đã có, ở đây là Deployment `web`. Gần như lúc nào bạn cũng cần cách này.
+- `kubectl create service` không xét tới workload nào. Lệnh này luôn đặt selector là `app=<tên của Service>`. Trong `--tcp=8080:80`, số đầu là `port` của Service, số sau là `targetPort`.
+
+Không Pod nào mang label `app=web-created`, nên Service thứ hai không có endpoint. Hãy sửa selector của nó:
 
 ```bash
-kubectl delete service web web-nodeport billing-db -n demo --ignore-not-found
-kubectl create service clusterip web --tcp=8080:80 -n demo
-kubectl create service nodeport web-nodeport --tcp=8080:80 --node-port=30080 -n demo
-kubectl create service externalname billing-db --external-name db.example.com -n demo
+kubectl set selector service web-created app=web -n demo
+kubectl get endpointslices -n demo -l kubernetes.io/service-name=web-created
 ```
 
-<Callout type="warning" title="Selector của kubectl create service">
-`kubectl create service` luôn đặt selector là `app=<tên của Service>`. Service `web-nodeport` trong ví dụ trên chọn các Pod mang label `app=web-nodeport`, nên nó không có endpoint nào. Hãy đổi selector bằng `kubectl set selector service web-nodeport app=web -n demo`, hoặc dùng `kubectl expose`.
-</Callout>
-
-`kubectl expose` không có flag cho node port. Để tự chọn node port, hãy thêm `--dry-run=client -o yaml`, ghi output ra file, thêm `nodePort` rồi apply file đó.
-
-Kiểm tra kết quả và thử từ một Pod tạm:
-
-```bash
-kubectl get service,endpointslices -n demo -o wide
-kubectl run tmp -n demo --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 5 http://web:8080
-```
+Với các type khác, hãy thêm flag vào `kubectl expose`: `--type=NodePort` hoặc `--cluster-ip=None`. Lệnh này không có flag để chọn node port. Hãy thêm `--dry-run=client -o yaml`, ghi output ra file, thêm `nodePort` rồi apply file đó. `kubectl create service nodeport` thì có flag `--node-port`, nhưng sau đó bạn phải sửa lại selector.
 
 ### Đổi type của Service đã có
 
 Bạn không cần tạo lại Service. Hãy chạy `kubectl edit service web -n demo` rồi sửa `type`, hoặc dùng một lệnh:
 
 ```bash
-kubectl patch service web -n demo -p '{"spec":{"type":"NodePort"}}'
 kubectl patch service web -n demo -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":30081}]}}'
 kubectl get service web -n demo
 ```
 
-- Lệnh đầu để control plane tự chọn node port. Lệnh thứ hai đặt node port 30081.
-- `port` trong lệnh thứ hai phải là port đã có của Service. kubectl dùng nó để tìm đúng phần tử trong danh sách.
+- `port` trong lệnh phải là port đã có của Service. kubectl dùng nó để tìm đúng phần tử trong danh sách.
+- Nếu node port nào cũng được, hãy bỏ phần `"ports"`.
 - ClusterIP giữ nguyên, nên client trong cluster không bị ảnh hưởng.
 
 ## IP ảo hoạt động như thế nào
@@ -234,41 +281,36 @@ ClusterIP không phải là địa chỉ của máy hay interface nào. `kube-pr
 
 1. `kube-proxy` chạy trên mọi node và watch các Service cùng EndpointSlice qua API server.
 2. Với mỗi Service, nó ghi các packet rule vào Linux kernel của node.
-3. Khi một client Pod gửi packet tới ClusterIP và port, các rule chọn một backend rồi đổi destination thành Pod IP và `targetPort` của backend đó.
+3. Khi một client Pod gửi packet tới ClusterIP và port, các rule chọn một backend. Chúng đổi destination thành Pod IP và `targetPort` của backend đó.
 
-Kernel là thành phần chuyển tiếp packet. `kube-proxy` chỉ giữ cho các rule luôn đúng. Vì ClusterIP là địa chỉ ảo, hãy thử Service bằng một request tới port của nó chứ đừng dùng `ping`.
+Kernel là thành phần chuyển tiếp packet, còn `kube-proxy` chỉ giữ cho các rule luôn đúng. Vì ClusterIP là địa chỉ ảo, hãy thử Service bằng một request tới port của nó chứ đừng dùng `ping`.
 
-`kube-proxy` có nhiều mode. Đây là trạng thái trong Kubernetes v1.38:
-
-| Mode | Trạng thái | Ghi chú |
-| --- | --- | --- |
-| `iptables` | Mặc định trên Linux | Chọn backend ngẫu nhiên. |
-| `nftables` | Stable từ v1.33 | Cần Linux kernel 5.13 trở lên. Mode này áp dụng thay đổi nhanh hơn mode `iptables` trong cluster lớn. Theo kế hoạch, đây là mode mặc định từ v1.40. |
-| `ipvs` | Deprecated từ v1.35 | Bị tắt theo mặc định từ v1.40 và bị gỡ bỏ ở v1.43. Hãy dùng `nftables` để thay thế. |
-| `kernelspace` | Chỉ dành cho Windows node | Mode duy nhất trên Windows. |
-
-Trên cluster dựng bằng kubeadm, bạn tìm mode trong ConfigMap `kube-proxy`. Giá trị rỗng nghĩa là dùng mode mặc định. Trên node, bạn cũng có thể hỏi trực tiếp `kube-proxy`:
+**Mode** của `kube-proxy` quyết định cách nó ghi các rule. Trong Kubernetes v1.38, `iptables` là mặc định trên Linux, `nftables` đã stable, còn `ipvs` đã deprecated. Bài [Các component của node](/learn/kubernetes/core-concepts/node-components) nói chi tiết hơn. Hỏi một cluster xem nó dùng mode nào:
 
 ```bash
 kubectl -n kube-system get configmap kube-proxy -o yaml | grep "mode:"
-curl http://localhost:10249/proxyMode
+docker exec kind-worker curl -s http://localhost:10249/proxyMode
 ```
 
-Một số network plugin, ví dụ Cilium, có thể thay `kube-proxy` bằng Service implementation của riêng chúng.
+Lệnh đầu đọc cấu hình, và giá trị rỗng nghĩa là dùng mode mặc định. Lệnh sau hỏi trực tiếp `kube-proxy` trên một node.
 
-## Các tùy chọn về traffic
+<More title="Các field đổi nơi traffic đi tới">
 
-| Field | Giá trị | Tác dụng |
+| Field | Mặc định | Giá trị còn lại làm gì |
 | --- | --- | --- |
-| `sessionAffinity` | `None` (mặc định), `ClientIP` | `ClientIP` đưa mọi kết nối từ cùng một IP address của client tới cùng một Pod. Timeout mặc định là 10800 giây (3 giờ). |
-| `externalTrafficPolicy` | `Cluster` (mặc định), `Local` | Áp dụng cho traffic từ bên ngoài. Với `Cluster`, node có thể chuyển tiếp tới Pod trên node khác và thay IP của client bằng IP của chính nó. Với `Local`, node chỉ gửi traffic tới Pod nằm trên chính nó và giữ nguyên IP của client. Node không chạy Pod nào của Service sẽ drop traffic. |
-| `internalTrafficPolicy` | `Cluster` (mặc định), `Local` | Áp dụng cho traffic từ bên trong cluster. `Local` chỉ dùng các Pod nằm cùng node với client. |
+| `sessionAffinity` | `None` | `ClientIP` đưa mọi kết nối từ cùng một địa chỉ client tới cùng một Pod. Timeout là 10800 giây (3 giờ). |
+| `externalTrafficPolicy` | `Cluster` | `Local` chỉ gửi traffic từ bên ngoài tới các Pod nằm trên node đã nhận traffic đó. |
+| `internalTrafficPolicy` | `Cluster` | `Local` chỉ gửi traffic từ bên trong cluster tới các Pod nằm cùng node với client. |
 
-## Service không có selector
+`externalTrafficPolicy` còn quyết định Pod thấy địa chỉ client nào. Với `Cluster`, node có thể chuyển tiếp tới Pod trên node khác và thay địa chỉ client bằng địa chỉ của chính nó. Với `Local`, Pod thấy địa chỉ thật của client, nhưng node không chạy Pod nào của Service sẽ drop traffic.
 
-Control plane không tạo EndpointSlice cho Service không có selector. Bạn tự tạo chúng. Nhờ vậy một hệ thống bên ngoài, ví dụ database chạy trên VM, có tên Service và IP address như mọi Service khác trong cluster. Ví dụ dưới đây cũng cho thấy một Service có hai port.
+</More>
 
-```yaml title="external-db.yaml" {20-22}
+<More title="Service cho một hệ thống ở ngoài cluster">
+
+Service cũng có thể trỏ tới một hệ thống ở ngoài cluster, ví dụ một database chạy trên VM. Service như vậy không có selector, nên control plane không tạo EndpointSlice. Bạn tự viết object này:
+
+```yaml title="external-db.yaml" {18,24-26}
 apiVersion: v1
 kind: Service
 metadata:
@@ -278,10 +320,6 @@ spec:
   ports:
     - name: postgres
       port: 5432
-      targetPort: 5432
-    - name: metrics
-      port: 9187
-      targetPort: 9187
 ---
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
@@ -289,24 +327,30 @@ metadata:
   name: external-db-1
   namespace: demo
   labels:
+    # Label này gắn EndpointSlice với Service
     kubernetes.io/service-name: external-db
     endpointslice.kubernetes.io/managed-by: cluster-admins
 addressType: IPv4
 ports:
   - name: postgres
-    protocol: TCP
     port: 5432
-  - name: metrics
-    protocol: TCP
-    port: 9187
 endpoints:
   - addresses:
       - "192.168.50.10"
 ```
 
-Label `kubernetes.io/service-name` gắn EndpointSlice với Service. Label `endpointslice.kubernetes.io/managed-by` ghi ai quản lý EndpointSlice này. Hãy ghi một tên của riêng bạn, đừng dùng tên của một controller. Tên port trong hai object phải khớp nhau. Địa chỉ của endpoint không được là địa chỉ loopback, địa chỉ link-local hay ClusterIP của một Service khác.
+```bash
+kubectl apply -f external-db.yaml
+kubectl describe service external-db -n demo
+```
 
-Xóa namespace để dọn các ví dụ của bài này. Việc này cũng giải phóng node port 30080 cho bài lab:
+Dòng `Endpoints` hiển thị `192.168.50.10:5432`. Từ giờ, các Pod trong cluster gọi database bằng `external-db:5432`.
+
+Tên port trong hai object phải giống nhau. Label `managed-by` ghi ai quản lý EndpointSlice này. Hãy ghi một tên của riêng bạn, đừng dùng tên của một controller.
+
+</More>
+
+Xóa namespace để dọn các ví dụ của bài này. Lệnh này cũng giải phóng node port 30080 cho bài lab:
 
 ```bash
 kubectl delete namespace demo
@@ -397,11 +441,13 @@ kubectl rollout status deployment web -n svc-lab
 kubectl get service,endpointslices -n svc-lab
 ```
 
-Thử các Service từ một Pod tạm. Tên của headless Service trả về ba Pod IP:
+Thử các Service từ một Pod tạm. Lệnh đầu mở một shell trong Pod:
 
 ```bash
 kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- sh
 ```
+
+Chạy các lệnh sau trong shell đó. Tên của headless Service trả về ba Pod IP:
 
 ```bash
 wget -qO- -T 5 http://web:8080 | head -n 4
@@ -409,15 +455,12 @@ nslookup web-headless.svc-lab.svc.cluster.local
 exit
 ```
 
-Thử node port. Lấy `INTERNAL-IP` của một node bất kỳ:
+Thử node port từ bên trong một node:
 
 ```bash
-kubectl get nodes -o wide
-NODE_IP=192.168.1.11 # INTERNAL-IP của node
-curl "http://$NODE_IP:30080"
+NODE_IP=$(kubectl get node kind-worker -o jsonpath='{.status.addresses[0].address}')
+docker exec kind-control-plane curl -s "http://$NODE_IP:30080" | grep title
 ```
-
-Với kind trên Windows hoặc macOS, máy của bạn không kết nối được tới các node. Hãy gửi request từ trong một node: `docker exec kind-control-plane curl -s "http://$NODE_IP:30080"`.
 
 Đổi Service `web` bằng một lệnh. ClusterIP trước và sau khi đổi giống nhau:
 
@@ -432,7 +475,6 @@ Tiếp theo là Service bị lỗi. Apply manifest rồi xem endpoint của nó:
 ```bash
 kubectl apply -f web-broken.yaml
 kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
-kubectl describe service web-broken -n svc-lab
 ```
 
 Cột `ENDPOINTS` hiển thị `<unset>`, nghĩa là Service không có endpoint nào. So sánh selector của Service với label của các Pod:
@@ -446,6 +488,7 @@ Selector là `app=webb`, nhưng các Pod mang label `app=web`. Sửa selector r�
 
 ```bash
 kubectl set selector service web-broken app=web -n svc-lab
+sleep 2
 kubectl get endpointslices -n svc-lab -l kubernetes.io/service-name=web-broken
 ```
 
@@ -459,7 +502,7 @@ kubectl run tmp -n svc-lab --rm -it --restart=Never --image=busybox:1.36 -- wget
 wget: can't connect to remote host (10.96.152.123): Connection refused
 ```
 
-Cột `PORTS` của EndpointSlice hiển thị `8080`, nhưng nginx listen trên port 80. Sửa `targetPort` rồi thử lại:
+Nếu bạn thấy `download timed out`, các node chưa biết tới endpoint mới. Hãy gửi lại request. Cột `PORTS` của EndpointSlice hiển thị `8080`, nhưng nginx listen trên port 80. Sửa `targetPort` rồi thử lại:
 
 ```bash
 kubectl patch service web-broken -n svc-lab -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
@@ -483,5 +526,5 @@ kubectl delete namespace svc-lab
 - Service cấp cho các Pod khớp với selector một IP ảo và một DNS name ổn định. Control plane liệt kê địa chỉ của các Pod trong EndpointSlice.
 - `port` là port của Service, `targetPort` là port của container, `nodePort` là port trên mọi node (30000-32767).
 - `ClusterIP` dùng trong nội bộ, `NodePort` mở một port trên mọi node, `LoadBalancer` thêm một load balancer bên ngoài, `ExternalName` là một alias trong DNS, còn `clusterIP: None` tạo headless Service.
-- `kube-proxy` ghi các rule vào kernel để đưa traffic của ClusterIP tới một Pod đã ready. Ở v1.38, mode mặc định là `iptables`, `nftables` đã stable và `ipvs` đã deprecated.
+- `kubectl expose` sao chép selector của một workload. `kubectl create service` đặt selector là `app=<tên của Service>`.
 - Khi Service không trả lời, hãy kiểm tra EndpointSlice trước. [Bài troubleshooting](/learn/kubernetes/troubleshooting/troubleshoot-services-and-networking) trình bày phương pháp đầy đủ.
