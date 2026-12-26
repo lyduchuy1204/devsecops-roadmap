@@ -1,169 +1,193 @@
 ---
 title: kubeconfig và Context
-description: Đọc và sửa file kubeconfig, gộp nhiều file bằng KUBECONFIG, chuyển cluster và namespace bằng context, và nắm các file kubeconfig của một cluster dựng bằng kubeadm.
+description: Đọc và viết file kubeconfig, chuyển cluster và namespace bằng context, gộp nhiều file, và lấy từng giá trị ra file như trong kỳ thi.
 ---
 
-Trước khi gửi request, `kubectl` cần biết ba điều: API server nào, credential nào và namespace nào. Nó đọc các thông tin này từ một file **kubeconfig**. Một **context** trong file đó gom một cluster, một user và một namespace dưới một cái tên ngắn, nhờ vậy bạn chuyển giữa các cluster chỉ bằng một lệnh.
+Khi bạn gõ `kubectl get pods`, `kubectl` cần ba câu trả lời: gọi API server nào, dùng danh tính nào, và xem namespace nào. Nó đọc cả ba từ một file **kubeconfig**.
 
-## Cấu trúc của file kubeconfig
+Bạn đã dùng file này từ bài đầu tiên, vì kind tự viết nó cho bạn. Trong bài này, bạn mở file ra xem, tự viết một file mới, và chuyển qua lại giữa các cluster. Hãy dùng cluster luyện tập kind.
 
-File kubeconfig có ba danh sách và một con trỏ:
+## Đọc kubeconfig của bạn
 
-- `clusters`: địa chỉ API server và CA certificate mà `kubectl` dùng để tin tưởng từng server.
-- `users`: credential, ví dụ client certificate kèm key, token hoặc exec plugin (một chương trình mà `kubectl` chạy để lấy credential).
-- `contexts`: các tổ hợp được đặt tên, mỗi tổ hợp gồm một cluster, một user và một namespace (không bắt buộc).
-- `current-context`: context mà `kubectl` dùng khi bạn không truyền `--context`.
+Mặc định file nằm ở `~/.kube/config`. Xem phần mà `kubectl` đang dùng:
+
+```bash
+kubectl config view --minify
+```
+
+```text
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: DATA+OMITTED
+    server: https://127.0.0.1:42497
+  name: kind-kind
+contexts:
+- context:
+    cluster: kind-kind
+    user: kind-kind
+  name: kind-kind
+current-context: kind-kind
+kind: Config
+users:
+- name: kind-kind
+  user:
+    client-certificate-data: DATA+OMITTED
+    client-key-data: DATA+OMITTED
+```
+
+File có ba danh sách và một con trỏ:
+
+- `clusters`: địa chỉ của từng API server, kèm CA certificate để `kubectl` nhận ra server thật.
+- `users`: các danh tính. Ở đây là một client certificate và key của nó.
+- `contexts`: mỗi **context** ghép một cluster với một user dưới một cái tên. Nó có thể kèm một namespace.
+- `current-context`: tên của context đang được dùng.
+
+`kubectl` in `DATA+OMITTED` thay cho certificate và key. Trong file, các field `-data` chứa nội dung thật ở dạng base64. Field không có đuôi `-data`, ví dụ `client-certificate`, chứa đường dẫn tới một file.
+
+<Callout type="warning" title="File kubeconfig là thông tin bí mật">
+Ai có file này đều đăng nhập được vào cluster với danh tính của bạn. Đừng chia sẻ nó. Cũng đừng dùng file kubeconfig từ nguồn lạ, vì file có thể khai báo một chương trình mà `kubectl` sẽ chạy trên máy bạn.
+</Callout>
+
+## Viết một file kubeconfig
+
+Cách dễ hiểu nhất là tự dựng một file. Ví dụ này mô tả một cluster `test` không có thật, một user `tester`, và hai context cho hai namespace:
 
 <Diagram name="context-parts" />
 
-Dưới đây là một file đầy đủ gồm hai cluster, hai user và ba context. Tên trong `clusters` và `users` chỉ là nhãn bên trong file. Chúng không cần khớp với thứ gì trong cluster.
-
-```yaml title="config-demo"
-apiVersion: v1
-kind: Config
-clusters:
-- name: development
-  cluster:
-    server: https://192.168.10.10:6443        # địa chỉ API server
-    certificate-authority: /home/dev/.kube/dev-ca.crt  # CA đã ký certificate của server
-- name: test
-  cluster:
-    server: https://192.168.20.10:6443
-    certificate-authority: /home/dev/.kube/test-ca.crt
-users:
-- name: developer
-  user:
-    client-certificate: /home/dev/.kube/developer.crt  # danh tính: CN = tên user, O = group
-    client-key: /home/dev/.kube/developer.key
-- name: tester
-  user:
-    client-certificate: /home/dev/.kube/tester.crt
-    client-key: /home/dev/.kube/tester.key
-contexts:
-- name: dev-frontend
-  context:
-    cluster: development
-    user: developer
-    namespace: frontend                          # namespace mặc định của context này
-- name: dev-storage
-  context:
-    cluster: development
-    user: developer
-    namespace: storage
-- name: test
-  context:
-    cluster: test
-    user: tester                                 # không có namespace: kubectl dùng "default"
-current-context: dev-frontend
-```
-
-Các field `certificate-authority`, `client-certificate` và `client-key` trỏ tới file. Đường dẫn tương đối trong file kubeconfig được tính từ vị trí của chính file đó. Các biến thể `certificate-authority-data`, `client-certificate-data` và `client-key-data` chứa cùng nội dung, mã hóa base64, ngay trong file. kubeadm và kind ghi các biến thể `-data`, nên chỉ một file là đủ để truy cập cluster. minikube ghi đường dẫn tới các file trong `~/.minikube`.
-
-Các địa chỉ và file certificate trong ví dụ này không có thật. Bạn có thể lưu nó thành `~/.kube/config-demo` và dùng với các lệnh liệt kê, sửa và chuyển context ở phần dưới. Lệnh nào kết nối tới một cluster trong file này sẽ dừng với lỗi `no such file or directory`, vì `kubectl` phải đọc các file certificate. `--flatten` cũng dừng với lỗi này.
-
-## kubectl tìm cấu hình ở đâu
-
-`kubectl` nạp cấu hình theo thứ tự sau:
-
-1. Nếu bạn truyền `--kubeconfig=FILE`, nó chỉ dùng file đó. Không gộp gì cả.
-2. Nếu bạn không truyền flag này và environment variable `KUBECONFIG` đã được đặt, nó gộp mọi file trong danh sách. Trên Linux và macOS các file cách nhau bằng dấu hai chấm, trên Windows là dấu chấm phẩy.
-3. Nếu không có cả hai, nó dùng `$HOME/.kube/config`.
-
-Khi gộp file, **file đầu tiên có đặt một giá trị sẽ được ưu tiên**. Nếu hai file cùng định nghĩa user tên `admin`, `kubectl` chỉ dùng mục `admin` của file đầu tiên và bỏ qua mục của file thứ hai, kể cả những field mà file đầu tiên không có. `current-context` cũng lấy từ file đầu tiên có đặt nó.
+Tạo certificate cho `tester` trước. Certificate này chỉ để thử:
 
 ```bash
-export KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo"
-kubectl config get-contexts
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tester -days 30 -keyout tester.key -out tester.crt
 ```
 
-Khi `kubectl config` thay đổi một giá trị, nó ghi vào file đang định nghĩa mục đó. Mục mới được ghi vào file đầu tiên có tồn tại trong danh sách.
-
-Để gộp nhiều file thành một file cố định, hãy xem kết quả đã gộp với `--flatten`. Tùy chọn này ghi dữ liệu certificate vào output, nên file mới dùng được độc lập:
+Bây giờ dựng file từng phần. `--kubeconfig=config-demo` cho `kubectl` ghi vào file riêng này, nên file `~/.kube/config` của bạn không thay đổi:
 
 ```bash
-(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/config-demo" kubectl config view --flatten > "$HOME/.kube/merged-config")
+kubectl config --kubeconfig=config-demo set-cluster test --server=https://10.0.0.50:6443
+kubectl config --kubeconfig=config-demo set-credentials tester --client-certificate=tester.crt --client-key=tester.key --embed-certs=true
+kubectl config --kubeconfig=config-demo set-context test-web --cluster=test --user=tester --namespace=web
+kubectl config --kubeconfig=config-demo set-context test-db --cluster=test --user=tester --namespace=db
+kubectl config --kubeconfig=config-demo use-context test-web
 ```
 
-File mới chứa private key, vì vậy `umask 077` khiến chỉ bạn đọc được nó. Đừng ghi thẳng vào `~/.kube/config`: shell làm rỗng file đó trước khi `kubectl` kịp đọc. Kiểm tra kết quả, rồi chuyển nó thành `~/.kube/config`.
+- `set-cluster` thêm một cluster. Với cluster thật, bạn thêm `--certificate-authority=ca.crt`.
+- `set-credentials` thêm một user. `--embed-certs=true` ghi nội dung certificate vào file, nên bạn không cần giữ `tester.crt` và `tester.key` nữa.
+- `set-context` ghép chúng lại. Nếu tên đã có, các lệnh `set-` sửa mục đó.
+- `use-context` đặt `current-context`. Thiếu bước này, file không có context nào được chọn.
 
-<Callout type="warning" title="File kubeconfig là thông tin bí mật">
-Một file kubeconfig có nhúng client key hoặc token cho quyền truy cập tương đương mật khẩu. Chỉ đưa nó cho đúng người sở hữu. Ngoài ra, chỉ dùng file kubeconfig từ nguồn bạn tin tưởng: một file được soạn với ý đồ xấu có thể chạy lệnh trên máy bạn thông qua exec plugin.
-</Callout>
+Xem kết quả. Dấu `*` chỉ context đang được dùng:
 
-## Các lệnh kubectl config
+```bash
+kubectl config --kubeconfig=config-demo get-contexts
+```
+
+```text
+CURRENT   NAME       CLUSTER   AUTHINFO   NAMESPACE
+          test-db    test      tester     db
+*         test-web   test      tester     web
+```
+
+## Chuyển context và namespace
+
+Hằng ngày bạn chỉ cần vài lệnh. Không có `--kubeconfig`, chúng làm việc với file `~/.kube/config`:
 
 | Việc cần làm | Lệnh |
 | --- | --- |
-| Xem cấu hình đã gộp (ẩn thông tin bí mật) | `kubectl config view` |
-| Chỉ xem các mục của context hiện tại | `kubectl config view --minify` |
-| Liệt kê context (context hiện tại có dấu `*`) | `kubectl config get-contexts` |
-| Chỉ liệt kê tên của mọi context | `kubectl config get-contexts -o name` |
+| Liệt kê các context | `kubectl config get-contexts` |
 | Xem context hiện tại | `kubectl config current-context` |
-| Chuyển sang context khác | `kubectl config use-context dev-storage` |
-| Đổi namespace của context hiện tại | `kubectl config set-context --current --namespace=web` |
-| Thêm hoặc sửa một context | `kubectl config set-context NAME --cluster=C --user=U --namespace=N` |
-| Thêm hoặc sửa một cluster | `kubectl config set-cluster NAME --server=https://ADDRESS:6443 --certificate-authority=ca.crt --embed-certs` |
-| Thêm hoặc sửa một user | `kubectl config set-credentials NAME --client-certificate=user.crt --client-key=user.key --embed-certs=true` |
-| Đổi tên hoặc xóa một context | `kubectl config rename-context OLD NEW`, `kubectl config delete-context NAME` |
-| Xóa một cluster hoặc một user | `kubectl config delete-cluster NAME`, `kubectl config delete-user NAME` |
+| Chuyển sang context khác | `kubectl config use-context NAME` |
+| Đổi namespace mặc định của context hiện tại | `kubectl config set-context --current --namespace=NAME` |
+| Đổi tên context | `kubectl config rename-context OLD NEW` |
+| Xóa một mục | `kubectl config delete-context NAME`, `delete-cluster NAME`, `delete-user NAME` |
 
-`set-context`, `set-cluster` và `set-credentials` gộp các field bạn truyền vào một mục đang có. Các field khác của mục đó giữ nguyên. `delete-context` không xóa mục cluster và user mà context trỏ tới.
+`delete-context` chỉ xóa context. Cluster và user của nó vẫn còn trong file.
 
-`kubectl config view` ẩn dữ liệu certificate và key. Thêm `--raw` để xem chúng. Với `-o jsonpath`, bạn đọc được từng giá trị riêng lẻ:
+Khi chỉ cần một lệnh ở nơi khác, đừng chuyển context. Hãy thêm `--context` và `-n` vào chính lệnh đó:
 
 ```bash
-kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
+kubectl get pods --context kind-kind -n kube-system
 ```
 
-Để chạy một lệnh trong context hoặc namespace khác mà không sửa file, hãy dùng flag toàn cục `--context` và `-n`:
+## Dùng nhiều file cùng lúc
+
+`kubectl` tìm cấu hình theo thứ tự sau, và dừng ở quy tắc đầu tiên khớp:
+
+1. Có flag `--kubeconfig`: chỉ dùng file đó.
+2. Có environment variable `KUBECONFIG`: gộp mọi file trong danh sách, cách nhau bằng dấu `:` (trên Windows là `;`).
+3. Không có cả hai: dùng `~/.kube/config`.
+
+Thử quy tắc thứ hai với hai file:
 
 ```bash
-kubectl get pods --context test -n kube-system
+KUBECONFIG="$HOME/.kube/config:config-demo" kubectl config get-contexts
 ```
 
-Khi thử xong file ví dụ, hãy chạy `kubectl config use-context kind-kind`, rồi `unset KUBECONFIG`. Lệnh `use-context` ghi tên context vào `~/.kube/config`. Nếu bạn để lại tên của một context trong file ví dụ, `kubectl` sẽ báo lỗi context không tồn tại trong terminal tiếp theo.
+Bảng có cả `kind-kind` lẫn hai context `test-`. Biến đứng trước lệnh như vậy chỉ có hiệu lực cho đúng lệnh đó.
 
-### Ghi kết quả ra file
+Nếu hai file cùng có một mục trùng tên, **file đứng trước được ưu tiên**. Ví dụ cả hai đều có user `admin`: `kubectl` dùng nguyên mục `admin` của file đầu tiên và bỏ qua mục kia. `current-context` cũng lấy từ file đầu tiên.
 
-Một task có thể yêu cầu bạn ghi những giá trị như vậy ra file. Các lệnh sau ghi tên mọi context, context hiện tại và client certificate của user `kubernetes-admin`. User này có trong kubeconfig của cluster dựng bằng kubeadm, nên hãy chạy các lệnh trên `cp1`. Trên cluster kind, hãy thay tên user bằng `kind-kind`. Lệnh cuối kiểm tra certificate:
-
-```bash
-kubectl config get-contexts -o name > /tmp/contexts.txt
-kubectl config current-context > /tmp/current-context.txt
-kubectl config view --raw -o jsonpath='{.users[?(@.name=="kubernetes-admin")].user.client-certificate-data}' | base64 -d > /tmp/admin.crt
-openssl x509 -in /tmp/admin.crt -noout -subject
-```
-
-Lệnh thứ ba chọn user theo tên, đọc certificate rồi giải mã base64. Nếu thiếu `--raw`, bạn chỉ nhận được dòng chữ `DATA+OMITTED`. Khi task cho bạn một file kubeconfig riêng, hãy thêm `--kubeconfig=FILE` vào từng lệnh.
-
-<Callout type="exam">
-Trong kỳ thi, mỗi task bắt đầu bằng lệnh `ssh` tới host của task đó. Sau đó hãy chạy `kubectl config current-context` và kiểm tra namespace mà task yêu cầu. Hãy đặt namespace đó một lần bằng `kubectl config set-context --current --namespace=NAME`, hoặc thêm `-n NAME` vào mọi lệnh. Làm sai host hoặc sai namespace thì không được điểm.
+<Callout type="warning" title="KUBECONFIG vẫn còn sau export">
+Sau `export KUBECONFIG=...`, mọi lệnh tiếp theo trong shell này dùng danh sách đó, và bạn dễ làm việc nhầm cluster. Khi `kubectl` hiển thị một cluster lạ, hãy chạy `echo $KUBECONFIG`. Lệnh `unset KUBECONFIG` xóa biến này.
 </Callout>
 
-## Các file kubeconfig trên cluster dựng bằng kubeadm
+Muốn có một file duy nhất, hãy ghi kết quả đã gộp ra file mới. `--flatten` ghi cả certificate và key vào đó, còn `umask 077` khiến chỉ bạn đọc được file:
 
-`kubeadm init` ghi nhiều file kubeconfig vào `/etc/kubernetes` trên control plane node:
+```bash
+(umask 077; KUBECONFIG="$HOME/.kube/config:config-demo" kubectl config view --flatten > merged-config)
+kubectl config --kubeconfig=merged-config get-contexts
+```
+
+Đừng ghi thẳng vào `~/.kube/config`. Shell làm rỗng file đó trước khi `kubectl` kịp đọc. Hãy xem lại `merged-config` trước, rồi mới chép nó vào chỗ của `~/.kube/config`.
+
+Bạn không cần các file thử nghiệm nữa:
+
+```bash
+rm config-demo merged-config tester.crt tester.key
+```
+
+## Lấy một giá trị ra file
+
+Một task có thể yêu cầu bạn ghi tên các context, hoặc certificate của một user, vào file. Hãy xem kubeconfig có những user nào, rồi lấy certificate của user `kind-kind`:
+
+```bash
+kubectl config get-users
+kubectl config get-contexts -o name > /tmp/contexts.txt
+kubectl config view --raw -o jsonpath='{.users[?(@.name=="kind-kind")].user.client-certificate-data}' | base64 -d > /tmp/client.crt
+openssl x509 -in /tmp/client.crt -noout -subject
+```
+
+```text
+subject=O = kubeadm:cluster-admins, CN = kubernetes-admin
+```
+
+- `-o name` chỉ in tên, mỗi dòng một tên.
+- `--raw` in giá trị thật. Thiếu nó, bạn chỉ nhận được `DATA+OMITTED`.
+- Biểu thức trong dấu nháy chọn user theo tên. Trên cluster dựng bằng kubeadm, tên đó là `kubernetes-admin`, vì vậy hãy luôn chạy `get-users` trước.
+- `base64 -d` giải mã. Dòng `subject` cho biết certificate thuộc về ai: `CN` là tên user, `O` là group.
+
+Khi task cho bạn một file kubeconfig riêng, hãy thêm `--kubeconfig=FILE` vào từng lệnh.
+
+<Callout type="exam">
+Mỗi task bắt đầu bằng một lệnh `ssh`. Sau khi vào host, hãy chạy `kubectl config current-context` và đọc xem task cần namespace nào. Đặt namespace đó một lần bằng `kubectl config set-context --current --namespace=NAME`, hoặc thêm `-n NAME` vào mọi lệnh. Làm sai host hay sai namespace thì không được điểm.
+</Callout>
+
+## Các file kubeconfig của kubeadm
+
+Component nào gọi API server cũng cần một kubeconfig. `kubeadm init` ghi chúng vào `/etc/kubernetes` trên `cp1`:
 
 | File | Danh tính | Ai dùng |
 | --- | --- | --- |
-| `admin.conf` | `CN = kubernetes-admin`, group `kubeadm:cluster-admins`, group này được bind với ClusterRole `cluster-admin` | Quản trị viên cluster và kubeadm |
-| `super-admin.conf` | `CN = kubernetes-super-admin`, group `system:masters`, group này bỏ qua RBAC | Chỉ dùng khi khẩn cấp, ví dụ sau một thay đổi RBAC bị lỗi |
-| `kubelet.conf` | `CN = system:node:<tên node>`, group `system:nodes` | Kubelet. Client certificate được xoay vòng trong `/var/lib/kubelet/pki`. |
-| `controller-manager.conf`, `scheduler.conf` | `system:kube-controller-manager`, `system:kube-scheduler` | Các component của control plane |
+| `admin.conf` | `kubernetes-admin`, group `kubeadm:cluster-admins` | Bạn, khi quản trị cluster |
+| `super-admin.conf` | `kubernetes-super-admin`, group `system:masters` | Chỉ khi khẩn cấp. Group này bỏ qua RBAC. |
+| `kubelet.conf` | `system:node:cp1`, group `system:nodes` | kubelet |
+| `controller-manager.conf`, `scheduler.conf` | Tên của từng component | Controller manager và scheduler |
 
-Để dùng `kubectl` với user thường trên control plane node, hãy copy `admin.conf` như output của `kubeadm init` hướng dẫn:
-
-```bash
-mkdir -p $HOME/.kube
-sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
-sudo chown $(id -u):$(id -g) $HOME/.kube/config
-```
-
-Với user root, bạn cũng có thể chạy `export KUBECONFIG=/etc/kubernetes/admin.conf`. Hãy cất `super-admin.conf` ở nơi an toàn và đừng đưa `admin.conf` cho người khác. Thay vào đó, hãy tạo cho mỗi người một kubeconfig có ít quyền hơn. Các certificate trong những file này được giải thích trong bài [Certificate của cluster](/learn/kubernetes/security/cluster-certificates), còn việc dựng cluster bằng `kubeadm init` nằm trong bài [Tạo cluster bằng kubeadm](/learn/kubernetes/cluster-setup/kubeadm-create-cluster).
+RBAC là cơ chế phân quyền của Kubernetes. `admin.conf` có toàn quyền nhờ một quy tắc RBAC, nên nếu ai đó xóa nhầm quy tắc ấy, chỉ `super-admin.conf` còn vào được. Đừng đưa hai file này cho người khác. Lệnh `sudo kubeadm kubeconfig user --client-name jane` in ra một kubeconfig mới cho `jane`, và [RBAC](/learn/kubernetes/security/rbac) quyết định `jane` được làm gì. Bài [Authentication](/learn/kubernetes/security/authentication) hướng dẫn cách tạo user bằng Kubernetes API.
 
 ### Dùng cluster kubeadm từ máy tính của bạn
 
-Tới giờ, `kubectl` cho cluster kubeadm chỉ chạy trên `cp1`. Một số lab ở các module sau chạy `kubectl` trên máy tính của bạn và chỉ đăng nhập vào node khi task cần, giống như trong kỳ thi. Hãy copy `admin.conf` về máy tính. File này chứa địa chỉ `https://k8s-api:6443`, nên máy tính của bạn cũng phải biết tên đó. Dùng địa chỉ của `cp1`, hoặc địa chỉ của `lb` nếu bạn đã dựng cluster HA:
+Tới giờ bạn chạy `kubectl` cho cluster này trên `cp1`. Một số lab sau chạy nó trên máy tính của bạn. Hãy copy `admin.conf` về. File này gọi API server bằng tên `k8s-api`, nên máy của bạn cũng cần biết tên đó. Dùng địa chỉ của `cp1`, hoặc của `lb` nếu bạn đã dựng cluster HA:
 
 ```bash
 multipass exec cp1 -- sudo cat /etc/kubernetes/admin.conf > ~/.kube/kubeadm.conf
@@ -171,102 +195,72 @@ chmod 600 ~/.kube/kubeadm.conf
 echo '10.0.0.11 k8s-api' | sudo tee -a /etc/hosts
 ```
 
-Nếu không dùng Multipass, lệnh đầu tiên là `ssh cp1 sudo cat /etc/kubernetes/admin.conf > ~/.kube/kubeadm.conf`. Sau đó gộp file này với kubeconfig sẵn có rồi chuyển sang context mới:
+Không dùng Multipass thì lệnh đầu tiên là `ssh cp1 sudo cat /etc/kubernetes/admin.conf > ~/.kube/kubeadm.conf`. Gộp file mới vào kubeconfig sẵn có, và giữ một bản dự phòng. Context mà kubeadm tạo có tên `kubernetes-admin@kubernetes`:
 
 ```bash
-(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/kubeadm.conf" kubectl config view --flatten > "$HOME/.kube/merged-config")
+(umask 077; KUBECONFIG="$HOME/.kube/config:$HOME/.kube/kubeadm.conf" kubectl config view --flatten > ~/.kube/merged-config)
 cp ~/.kube/config ~/.kube/config.bak
 mv ~/.kube/merged-config ~/.kube/config
-kubectl config get-contexts
 kubectl config use-context kubernetes-admin@kubernetes
 kubectl get nodes
 ```
 
-Lệnh cuối liệt kê `cp1`, `worker1` và `worker2`. Quay lại cluster kind bằng `kubectl config use-context kind-kind`.
+Bạn thấy `cp1`, `worker1` và `worker2`. Quay về cluster luyện tập bằng `kubectl config use-context kind-kind`.
 
-Ở những chỗ lab ghi `ssh worker1`, người dùng Multipass chạy `multipass shell worker1`. Để chạy một lệnh duy nhất, hãy viết `multipass exec worker1 -- sudo COMMAND`.
-
-## Kubeconfig cho một user mới
-
-User đăng nhập bằng client certificate cần ba thứ trong kubeconfig: mục cluster, một mục user chứa certificate và key, và một context. Khi user đã có `jane.key` và `jane.crt` đã được ký (bài [Authentication](/learn/kubernetes/security/authentication) hướng dẫn cách lấy certificate bằng CertificateSigningRequest API), hãy thêm user và context:
-
-```bash
-kubectl config set-credentials jane --client-certificate=jane.crt --client-key=jane.key --embed-certs=true
-kubectl config set-context jane@kubernetes --cluster=kubernetes --user=jane --namespace=dev
-kubectl --context jane@kubernetes auth whoami
-```
-
-`kubernetes` là tên cluster mà kubeadm ghi vào `admin.conf`. Kiểm tra tên trên máy bạn bằng `kubectl config get-clusters`. User mới đăng nhập được nhưng chưa làm được gì cho tới khi [RBAC](/learn/kubernetes/security/rbac) cấp quyền. Trên control plane node của kubeadm, lệnh `sudo kubeadm kubeconfig user --client-name jane` tạo key và certificate rồi in ra một kubeconfig hoàn chỉnh chỉ trong một bước. Output chứa private key, vì vậy chỉ lưu nó vào một file mà riêng user đó đọc được.
+Khi một lab ghi `ssh worker1`, người dùng Multipass chạy `multipass shell worker1`. Để chạy một lệnh duy nhất, hãy viết `multipass exec worker1 -- sudo COMMAND`.
 
 ## kubectl bên trong Pod
 
-Pod thường không có file kubeconfig. Khi đó `kubectl` và các client library như client-go dùng **in-cluster configuration**:
+Trong Pod thường không có file kubeconfig. Khi đó `kubectl` và các thư viện client dùng những gì Kubernetes đặt sẵn trong container. Cách này gọi là **in-cluster configuration**:
 
-- Địa chỉ API server lấy từ hai environment variable `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT`.
-- Credential là token của ServiceAccount trong file `/var/run/secrets/kubernetes.io/serviceaccount/token`. CA nằm trong file `ca.crt` ở cùng thư mục.
-- Namespace mặc định là namespace của Pod.
+- Địa chỉ API server: hai environment variable `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT`.
+- Danh tính: token của ServiceAccount trong thư mục `/var/run/secrets/kubernetes.io/serviceaccount`.
+- Namespace: namespace của Pod.
 
-File kubeconfig nằm trong container, hoặc biến `KUBECONFIG`, được ưu tiên hơn in-cluster configuration.
-
-Quyền hạn đến từ ServiceAccount của Pod. Xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts).
+Bài [ServiceAccount](/learn/kubernetes/security/service-accounts) nói thêm về danh tính này.
 
 ## Thực hành
 
 <Lab title="Thêm context có namespace mặc định và chuyển sang nó">
 
-Dùng một cluster kind hoặc kubeadm. Với minikube, bạn không làm được bước 4, vì kubeconfig của nó không chứa dữ liệu certificate.
+Dùng cluster luyện tập kind.
 
 1. Tạo namespace `team-a`.
-2. Thêm context tên `team-a` dùng cùng cluster và user với context hiện tại, có namespace mặc định là `team-a`.
-3. Ghi tên mọi context vào `/tmp/contexts.txt`, mỗi tên một dòng.
-4. Ghi client certificate đã giải mã của user trong context hiện tại vào `/tmp/user.crt`.
-5. Chuyển sang context mới và tạo Pod tên `web` với image `nginx:1.29` mà không dùng `-n`.
-6. Chứng minh Pod nằm trong `team-a`.
-7. Chuyển về context ban đầu, rồi xóa context và namespace `team-a`.
+2. Thêm context `team-a` vào kubeconfig của bạn. Nó dùng cùng cluster và user với context hiện tại, và có namespace mặc định `team-a`.
+3. Ghi tên mọi context vào `/tmp/contexts.txt`, mỗi dòng một tên.
+4. Ghi client certificate đã giải mã của user hiện tại vào `/tmp/user.crt`.
+5. Chuyển sang context mới và tạo Pod `web` với image `nginx:1.29` mà không dùng `-n`. Chứng minh Pod nằm trong `team-a`.
+6. Chuyển về context ban đầu, rồi xóa context và namespace `team-a`.
 
 <Solution>
 
-Ghi lại context hiện tại, rồi đọc cluster và user mà nó dùng:
+Bảng context cho biết cluster và user của context hiện tại. Trên cluster luyện tập, cả hai đều tên là `kind-kind`:
 
 ```bash
-kubectl config current-context
-CTX_CLUSTER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.cluster}')
-CTX_USER=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.user}')
-echo "$CTX_CLUSTER $CTX_USER"
-```
-
-Trên cluster kind tên `kind`, cả hai giá trị đều là `kind-kind`. Tạo namespace và context:
-
-```bash
-kubectl create namespace team-a
-kubectl config set-context team-a --cluster="$CTX_CLUSTER" --user="$CTX_USER" --namespace=team-a
 kubectl config get-contexts
+kubectl create namespace team-a
+kubectl config set-context team-a --cluster=kind-kind --user=kind-kind --namespace=team-a
 ```
 
-Ghi hai file. Với `--minify`, output chỉ có user của context hiện tại, nên bạn không cần lọc theo tên:
+Ghi hai file, rồi đọc lại chúng:
 
 ```bash
 kubectl config get-contexts -o name > /tmp/contexts.txt
-kubectl config view --minify --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > /tmp/user.crt
+kubectl config view --raw -o jsonpath='{.users[?(@.name=="kind-kind")].user.client-certificate-data}' | base64 -d > /tmp/user.crt
 cat /tmp/contexts.txt
 openssl x509 -in /tmp/user.crt -noout -subject
 ```
 
-Chuyển context và tạo Pod:
+Chuyển context, tạo Pod, và kiểm tra. Lệnh cuối ghi rõ namespace, nên nó chứng minh Pod nằm ở đó:
 
 ```bash
 kubectl config use-context team-a
 kubectl run web --image=nginx:1.29
-```
-
-Kiểm tra namespace. Lệnh đầu dùng namespace mặc định của context, lệnh thứ hai chỉ rõ namespace:
-
-```bash
 kubectl get pods
-kubectl get pod web -n team-a -o jsonpath='{.metadata.namespace}'
+kubectl get pod web -n team-a
 ```
 
-Lệnh thứ hai in ra `team-a`. Chuyển về context ban đầu bằng cái tên bạn đã ghi lại lúc đầu rồi dọn dẹp, ví dụ:
+Chuyển về trước, rồi mới xóa:
 
 ```bash
 kubectl config use-context kind-kind
@@ -280,9 +274,8 @@ kubectl delete namespace team-a
 
 ## Tóm tắt
 
-- File kubeconfig có `clusters`, `users`, `contexts` và một `current-context`. Mỗi context gom một cluster, một user và một namespace.
-- `kubectl` dùng `--kubeconfig` nếu bạn truyền nó, nếu không thì dùng các file đã gộp trong `KUBECONFIG`, và nếu không có cả hai thì dùng `~/.kube/config`. Khi gộp file, file đầu tiên có đặt một giá trị sẽ được ưu tiên.
-- Dùng `kubectl config use-context` để chuyển cluster và `kubectl config set-context --current --namespace=NAME` để đổi namespace mặc định.
-- `kubectl config get-contexts -o name` chỉ in tên context. `kubectl config view --raw` kết hợp với `-o jsonpath` và `base64 -d` cho bạn certificate đã giải mã.
-- kubeadm ghi `admin.conf`, `super-admin.conf`, `kubelet.conf` và các file của component vào `/etc/kubernetes`. Hãy giữ kín chúng.
-- Bên trong Pod, `kubectl` và các client library dùng in-cluster configuration với token của ServiceAccount.
+- File kubeconfig có `clusters`, `users`, `contexts` và `current-context`. Một context ghép một cluster, một user và một namespace.
+- `kubectl config use-context` chuyển cluster. `kubectl config set-context --current --namespace=NAME` đổi namespace mặc định.
+- Thứ tự tìm file: `--kubeconfig`, rồi `KUBECONFIG`, rồi `~/.kube/config`. Khi gộp, file đứng trước được ưu tiên.
+- `kubectl config view --raw` với `-o jsonpath` và `base64 -d` lấy certificate ra khỏi kubeconfig.
+- kubeadm ghi `admin.conf` và `super-admin.conf` vào `/etc/kubernetes`. Hãy giữ kín cả hai.
