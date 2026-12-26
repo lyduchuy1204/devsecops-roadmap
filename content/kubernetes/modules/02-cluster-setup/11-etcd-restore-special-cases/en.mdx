@@ -1,0 +1,240 @@
+---
+title: "etcd Restore: Special Cases"
+description: Restore etcd when it runs as a systemd service, when the cluster has three etcd members, or when you will add control plane nodes later.
+---
+
+The lesson [etcd backup and restore](/learn/kubernetes/cluster-setup/etcd-backup-restore) restores a cluster with one control plane node, where etcd is a static Pod. That is the most common case. This lesson handles the other cases. The procedure stays the same, and each case is different in only one place.
+
+You practice the systemd service on the machine `extra` of the previous lesson. The other sections are for the day when you need them, you do not have to run them.
+
+## Find your case
+
+<Diagram name="which-restore" />
+
+| Case | What is different from the standard restore |
+| --- | --- |
+| etcd is a systemd service | You stop the service and change the unit file, there is no manifest |
+| Three members, one is broken | No restore |
+| Three members, the data is lost | You restore the same snapshot on all three nodes |
+| One member, and you will add control plane nodes later | The restore command needs three more flags |
+
+## When etcd is a systemd service
+
+Some clusters run etcd outside of Kubernetes, on its own machine, as a systemd service. There is no static Pod and no `etcd.yaml`. The data directory is in the **unit file**, the configuration file of the service.
+
+Build such a small etcd to try it. If the machine `extra` does not exist any more, create it again with `multipass launch 24.04 --name extra --cpus 2 --memory 2G --disk 20G`.
+
+<Steps>
+
+### Build etcd on the machine extra
+
+Install etcd and create the user `etcd`. This user owns the data directory:
+
+```bash
+ETCD_VER=v3.7.3
+ARCH=$(dpkg --print-architecture)
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-${ARCH}.tar.gz
+tar xzf etcd-${ETCD_VER}-linux-${ARCH}.tar.gz
+sudo install -m 0755 etcd-${ETCD_VER}-linux-${ARCH}/{etcd,etcdctl,etcdutl} /usr/local/bin/
+sudo useradd --system --shell /usr/sbin/nologin etcd
+sudo install -d -o etcd -g etcd -m 700 /var/lib/etcd
+```
+
+Create the unit file. Look at the two highlighted lines, because you need them for the restore:
+
+```bash {5,7}
+cat <<'EOF' | sudo tee /etc/systemd/system/etcd.service
+[Unit]
+Description=etcd
+[Service]
+User=etcd
+Type=notify
+ExecStart=/usr/local/bin/etcd --data-dir=/var/lib/etcd
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now etcd
+systemctl is-active etcd
+```
+
+The last command prints `active`. This etcd listens on `127.0.0.1:2379` and does not use TLS, so `etcdctl` needs no flags. The etcd of a real cluster has TLS and needs the four flags of the etcd lesson.
+
+### Save a snapshot, then change the data
+
+Write the value `before`, save a snapshot, and then write another value:
+
+```bash
+etcdctl put color before
+etcdctl snapshot save snapshot.db
+etcdctl put color after
+etcdctl get color
+```
+
+Now etcd returns `after`. The snapshot still has `before`.
+
+### Find the data directory
+
+```bash
+systemctl cat etcd
+```
+
+`systemctl cat` prints the path of the unit file and its content. You need three things: the path in the first line, `User`, and `--data-dir`.
+
+### Restore into a new directory
+
+On a real cluster, stop the API servers first. Then stop etcd and build the new directory:
+
+```bash
+sudo systemctl stop etcd
+sudo etcdutl snapshot restore snapshot.db --data-dir /var/lib/etcd-restore \
+  --bump-revision 1000000000 --mark-compacted
+sudo chown -R etcd:etcd /var/lib/etcd-restore
+```
+
+The `chown` command is new. `etcdutl` runs as root, so the new directory belongs to root, but the service runs as the user `etcd`. Without `chown`, etcd cannot read the data and does not start.
+
+### Change the unit file
+
+```bash
+sudo sed -i 's#--data-dir=/var/lib/etcd$#--data-dir=/var/lib/etcd-restore#' /etc/systemd/system/etcd.service
+sudo systemctl daemon-reload
+sudo systemctl start etcd
+etcdctl get color
+```
+
+`daemon-reload` tells systemd to read the unit file again. etcd returns `before`, so the data of the snapshot is back.
+
+</Steps>
+
+## When one of three members is broken
+
+Do not restore. etcd still has two members, which is a quorum, and the current data is complete. With a restore you lose every change that happened after the snapshot.
+
+Remove the broken node and join a new one. The new node gets the data from the other two members. The lesson [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) has the commands.
+
+## When all three members lost their data
+
+Now you have to restore, and you have to do it on all three nodes. If you restore only on `cp1`, `cp1` becomes a separate etcd cluster with old data, while `cp2` and `cp3` keep other data. The CKA curriculum does not name this case.
+
+Follow this order. Do each step on all three nodes before you start the next step:
+
+1. Copy **the same** snapshot file to `/var/backups/etcd/snapshot.db`, and install `etcdutl`.
+2. Open a root shell. Move all manifests, also `etcd.yaml`, to `/root/stopped`. Wait until `crictl ps` has no `etcd` and no `kube-apiserver` container.
+3. Run the restore command below.
+4. In `/root/stopped/etcd.yaml`, change `path` of the volume `etcd-data` to `/var/lib/etcd-restore`. Move only this file back to `/etc/kubernetes/manifests`.
+5. When all three etcd containers run, move the `kube-*.yaml` files back and run `systemctl restart kubelet`.
+6. Only once, on one node: change `dataDir` in the ConfigMap `kubeadm-config`, as at the end of the restore in the lesson etcd backup and restore.
+
+The command of step 3 for `cp1`. On `cp2` and `cp3`, change only the first two lines:
+
+```bash
+NAME=cp1
+ADDRESS=10.0.0.11
+etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore \
+  --name $NAME --initial-advertise-peer-urls https://$ADDRESS:2380 \
+  --initial-cluster cp1=https://10.0.0.11:2380,cp2=https://10.0.0.12:2380,cp3=https://10.0.0.13:2380 \
+  --initial-cluster-token restored \
+  --bump-revision 1000000000 --mark-compacted
+```
+
+- `--name` and `--initial-advertise-peer-urls` say which member this node is.
+- `--initial-cluster` lists all three members. With this list the nodes find each other and form a new etcd cluster.
+- `--initial-cluster-token` is the name of the new cluster, and it must be the same on all three nodes.
+
+## When you will add control plane nodes
+
+The standard restore does not tell the member its address. The member gets the default **peer URL** `http://localhost:2380`. A peer URL is the address that other members use to reach it. With one member this is no problem. But when you join `cp2`, the etcd on `cp2` calls `localhost`, which is `cp2` itself. The join stops with the error `the etcd member ... is not started`.
+
+If you know this before the restore, add three flags. Their values are in `etcd.yaml`:
+
+```bash
+etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore \
+  --name cp1 \
+  --initial-cluster cp1=https://10.0.0.11:2380 \
+  --initial-advertise-peer-urls https://10.0.0.11:2380 \
+  --bump-revision 1000000000 --mark-compacted
+```
+
+If you already restored without the three flags, repair the peer URL on the running cluster. `member list` prints the ID of the member in the first column, and `member update` takes this ID. Both commands need the four connection flags:
+
+```text
+etcdctl <connection flags> member list
+etcdctl <connection flags> member update <id> --peer-urls=https://10.0.0.11:2380
+```
+
+<More title="Restore into the old path /var/lib/etcd">
+
+This way does not change `etcd.yaml` and the ConfigMap `kubeadm-config`, but etcd must stop, too:
+
+1. Move all manifests out of `/etc/kubernetes/manifests`, also `etcd.yaml`, and wait until the etcd container stops.
+2. Rename the old directory: `mv /var/lib/etcd /var/lib/etcd-old`.
+3. Restore with `--data-dir /var/lib/etcd`.
+4. Move all manifests back and restart the kubelet.
+
+</More>
+
+## Practice
+
+<Lab title="Repair an etcd service that does not start after a restore">
+
+Work on the machine `extra`, after the systemd section above. A colleague restored the snapshot into another directory. Run these commands to create this situation:
+
+```bash
+sudo systemctl stop etcd
+sudo etcdutl snapshot restore snapshot.db --data-dir /var/lib/etcd-lab \
+  --bump-revision 1000000000 --mark-compacted
+sudo sed -i 's#--data-dir=.*#--data-dir=/var/lib/etcd-lab#' /etc/systemd/system/etcd.service
+sudo systemctl daemon-reload
+sudo systemctl start etcd
+```
+
+The last command reports an error.
+
+1. Find the cause in the log of the service.
+2. Repair it, so that etcd runs with the directory `/var/lib/etcd-lab`.
+3. Prove that the key `color` has the value `before`.
+
+<Solution>
+
+Look at the service and its log:
+
+```bash
+systemctl status etcd --no-pager
+journalctl -u etcd -n 20 --no-pager
+```
+
+The log has a line with `permission denied` for `/var/lib/etcd-lab`. Compare the owner of the directory with the user of the service:
+
+```bash
+sudo ls -ld /var/lib/etcd-lab
+systemctl cat etcd
+```
+
+The directory belongs to `root`, but the service runs with `User=etcd`. Change the owner and start the service:
+
+```bash
+sudo chown -R etcd:etcd /var/lib/etcd-lab
+sudo systemctl start etcd
+systemctl is-active etcd
+etcdctl get color
+```
+
+```text
+active
+color
+before
+```
+
+You do not need the machine `extra` any more. Delete it on your computer with `multipass delete --purge extra`.
+
+</Solution>
+
+</Lab>
+
+## Summary
+
+- etcd as a systemd service: stop the service, restore, `chown` the new directory to the user of the service, change `--data-dir` in the unit file, `daemon-reload`, start.
+- Three members and one is broken: replace this member, do not restore.
+- Three members without data: restore the same snapshot on all three nodes, each with its own `--name` and peer URL.
+- To add control plane nodes after a restore, the member needs its real peer URL, not `localhost`.
