@@ -1,67 +1,58 @@
 ---
 title: etcd Backup and Restore
-description: Save an etcd snapshot with etcdctl, check it with etcdutl, and restore it on a kubeadm control plane node by pointing the etcd static Pod at a new data directory.
+description: Save an etcd snapshot with etcdctl, check it with etcdutl, and restore it on a kubeadm cluster with one control plane node, in the short form that the CKA exam needs.
 ---
 
-etcd stores the whole state of the cluster. If you lose the etcd data and have no backup, you lose every object: Deployments, Services, Secrets, RBAC rules. A snapshot is one file that holds all of it. This lesson saves a snapshot on the kubeadm cluster of this course and restores it on `cp1`.
+etcd stores every object of the cluster: Deployments, Services, Secrets, RBAC rules. If the disk of `cp1` breaks and you have no backup, everything is gone.
 
-## What etcd holds
+A **snapshot** is a copy of all the data of etcd in one file. In this lesson you save a snapshot on `cp1`, delete an object, and restore the snapshot to get this object back. This is also a well-known task of the CKA exam.
 
-`kube-apiserver` writes every API object to etcd, under keys that start with `/registry`. A snapshot contains all these objects at one point in time.
+## What a snapshot holds
 
-A snapshot does not contain:
+A snapshot has every object that the API server wrote to etcd until the moment when you saved the file. It does not have:
 
-- data in PersistentVolumes and container images,
-- files on the nodes, for example the certificates in `/etc/kubernetes/pki` and the kubeconfig files,
-- anything that changed after the snapshot.
+- changes that happen after that moment,
+- data in PersistentVolumes,
+- files on the nodes, for example the certificates in `/etc/kubernetes/pki`.
 
-Secrets are part of the snapshot. Without [encryption at rest](/learn/kubernetes/configuration/secrets) they are readable for everyone who can read the file. Store snapshot files like you store passwords, and encrypt them.
+The Secrets are in the snapshot, too. If the cluster does not use [encryption at rest](/learn/kubernetes/configuration/secrets), everyone who can read this file can also read the passwords in it. Protect a snapshot file like a password.
 
-## Where etcd runs in a kubeadm cluster
+## Four values in etcd.yaml
 
-kubeadm runs etcd as a static Pod on each control plane node. On `cp1` the Pod is `etcd-cp1` in the `kube-system` namespace.
-
-| Item | Location |
-| --- | --- |
-| Static Pod manifest | `/etc/kubernetes/manifests/etcd.yaml` |
-| Data directory | `/var/lib/etcd` on the node, mounted through the hostPath volume `etcd-data` |
-| Certificates | `/etc/kubernetes/pki/etcd` on the node, mounted through the hostPath volume `etcd-certs` |
-| Client endpoint | `https://127.0.0.1:2379` (port 2380 is for traffic between etcd members) |
-
-A volume of the type **hostPath** puts a directory of the node into the container. Here the directory `/var/lib/etcd` of the node appears at `/var/lib/etcd` in the container. This is why you change only the path on the node during a restore.
-
-etcd accepts only TLS clients that present a certificate signed by the etcd CA. The manifest shows which files to use:
+kubeadm runs etcd as a static Pod on `cp1`. etcd answers only a client with a certificate, so before you save a snapshot you need the address of etcd and the paths of three files. All of them are in its manifest:
 
 ```bash
-sudo grep -E -- '--(cert-file|key-file|trusted-ca-file|data-dir)=' /etc/kubernetes/manifests/etcd.yaml
+sudo grep -E -- '--(listen-client-urls|cert-file|key-file|trusted-ca-file)=' /etc/kubernetes/manifests/etcd.yaml
 ```
 
 ```text
     - --cert-file=/etc/kubernetes/pki/etcd/server.crt
-    - --data-dir=/var/lib/etcd
     - --key-file=/etc/kubernetes/pki/etcd/server.key
+    - --listen-client-urls=https://127.0.0.1:2379,https://10.0.0.11:2379
     - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
 ```
 
-Each etcd flag maps to one flag of the client `etcdctl`:
+`etcdctl`, the client of etcd, needs exactly these four values, but it has other names for them:
 
-| Flag in `etcd.yaml` | Flag of `etcdctl` | Value on a kubeadm node |
+| In `etcd.yaml` | Flag of `etcdctl` |
+| --- | --- |
+| `--listen-client-urls` | `--endpoints` |
+| `--trusted-ca-file` | `--cacert` |
+| `--cert-file` | `--cert` |
+| `--key-file` | `--key` |
+
+## Install etcdctl and etcdutl
+
+You need two tools with almost the same name:
+
+| Tool | Works with | Commands in this lesson |
 | --- | --- | --- |
-| `--listen-client-urls` | `--endpoints` | `https://127.0.0.1:2379` |
-| `--trusted-ca-file` | `--cacert` | `/etc/kubernetes/pki/etcd/ca.crt` |
-| `--cert-file` | `--cert` | `/etc/kubernetes/pki/etcd/server.crt` |
-| `--key-file` | `--key` | `/etc/kubernetes/pki/etcd/server.key` |
+| `etcdctl` | a running etcd, over the network | `snapshot save` |
+| `etcdutl` | files on the disk | `snapshot status`, `snapshot restore` |
 
-## Two tools: etcdctl and etcdutl
+Old guides restore with `etcdctl snapshot restore` and set `ETCDCTL_API=3` before every command. Since etcd v3.6, `etcdctl` has no restore command any more, and you do not need this variable.
 
-| Tool | Works on | Used here for |
-| --- | --- | --- |
-| `etcdctl` | A running etcd, over the network | `snapshot save`, `endpoint health`, `member list` |
-| `etcdutl` | etcd files on disk | `snapshot status`, `snapshot restore` |
-
-Since etcd v3.6, `etcdctl snapshot status` and `etcdctl snapshot restore` do not exist any more. Only `etcdutl` has these commands. kubeadm v1.37 and v1.38 run etcd 3.7, so this split applies to your cluster. Old guides also set `ETCDCTL_API=3` before every command. The v3 API is the default now, so you can leave it out.
-
-kubeadm does not install the two tools on the node. Find the etcd version of your cluster, then download the same release from the [etcd releases page](https://github.com/etcd-io/etcd/releases):
+kubeadm does not install the two tools on the node. Look which version of etcd your cluster uses, then download the same release:
 
 ```bash
 kubectl -n kube-system get pod etcd-cp1 -o jsonpath='{.spec.containers[0].image}{"\n"}'
@@ -71,7 +62,7 @@ kubectl -n kube-system get pod etcd-cp1 -o jsonpath='{.spec.containers[0].image}
 registry.k8s.io/etcd:3.7.3-0
 ```
 
-This is the version after the upgrade to v1.38.0. With Kubernetes v1.37.4 the image is `etcd:3.7.0-0`. The tools of v3.7.3 work with both.
+A v1.38.0 cluster uses etcd 3.7.3. If your cluster is still at v1.37.4, the image is `etcd:3.7.0-0`, and the tools of v3.7.3 work with it, too. Install both tools on `cp1`:
 
 ```bash
 ETCD_VER=v3.7.3
@@ -85,29 +76,44 @@ etcdctl version
 etcdutl version
 ```
 
-On RHEL-based systems, `sudo` does not search `/usr/local/bin`, so `sudo etcdctl` answers `command not found`. There, write the full path in the commands of this lesson: `sudo /usr/local/bin/etcdctl` and `sudo /usr/local/bin/etcdutl`.
+`sha256sum` must print `OK`, and the last two commands print `3.7.3`.
 
 ## Save a snapshot
 
-<Diagram name="snapshot-save" />
-
-Run `etcdctl snapshot save` on `cp1`. It needs `sudo`, because only root can read the key file. The first command creates a directory that only root can open, because the backups hold all Secrets and later also the CA keys.
+Only root can read the key of etcd. Open a root shell on `cp1`, and run all commands from here to the end of the restore in this shell:
 
 ```bash
-sudo install -d -m 700 /var/backups/etcd
-sudo etcdctl --endpoints=https://127.0.0.1:2379 \
+sudo -i
+export KUBECONFIG=/etc/kubernetes/admin.conf
+```
+
+On RHEL-based systems, also run `export PATH=$PATH:/usr/local/bin`, because the root shell there does not search this directory.
+
+Create a small ConfigMap. After the restore, it tells you if the old data is back:
+
+```bash
+kubectl create configmap proof --from-literal=saved=yes
+```
+
+Now save the snapshot. `-m 700` creates a directory that only root can open:
+
+```bash
+mkdir -p -m 700 /var/backups/etcd
+etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
   --key=/etc/kubernetes/pki/etcd/server.key \
   snapshot save /var/backups/etcd/snapshot.db
 ```
 
-After some log lines, the output ends with `Snapshot saved at /var/backups/etcd/snapshot.db` and the version of the server. The snapshot comes from the live member, and etcd keeps serving requests while it runs.
+After some log lines you see `Snapshot saved at /var/backups/etcd/snapshot.db`. etcd serves the cluster as usual while the command runs.
 
-Check the file with `etcdutl`. This command reads only the file, so it needs no endpoint and no certificates:
+<Diagram name="snapshot-save" />
+
+Check the file. `etcdutl` only reads the file, so this command needs no endpoint and no certificate:
 
 ```bash
-sudo etcdutl --write-out=table snapshot status /var/backups/etcd/snapshot.db
+etcdutl --write-out=table snapshot status /var/backups/etcd/snapshot.db
 ```
 
 ```text
@@ -118,115 +124,114 @@ sudo etcdutl --write-out=table snapshot status /var/backups/etcd/snapshot.db
 └──────────┴──────────┴────────────┴────────────┴─────────┘
 ```
 
-Your values are different. A table with a hash and a key count means the file is a valid snapshot.
+Your numbers are different. A hash and a number of keys mean that the file can be read. Now delete the ConfigMap. From this moment it exists only in the snapshot:
 
-<Callout type="tip" title="Shorter commands">
-In a root shell (`sudo -i`) you can set the connection flags once as environment variables: `ETCDCTL_ENDPOINTS`, `ETCDCTL_CACERT`, `ETCDCTL_CERT`, and `ETCDCTL_KEY`. Then `etcdctl snapshot save`, `etcdctl endpoint health`, and `etcdctl member list` work without the four flags.
-</Callout>
+```bash
+kubectl delete configmap proof
+```
 
 ## Restore a snapshot
 
-A restore does not write into the running etcd. `etcdutl snapshot restore` builds a new data directory from the snapshot file. Then you make etcd use that directory.
+First look which case fits your cluster:
+
+| Your cluster | What to follow |
+| --- | --- |
+| One control plane node, etcd is a static Pod. This is the course cluster | The steps of this section |
+| etcd is a systemd service | [etcd restore: special cases](/learn/kubernetes/cluster-setup/etcd-restore-special-cases) |
+| Several control plane nodes, or you will add nodes after the restore | [etcd restore: special cases](/learn/kubernetes/cluster-setup/etcd-restore-special-cases) |
+
+A restore does not write into the running etcd. `etcdutl` builds a new data directory from the snapshot file, and then you make etcd use this directory:
 
 <Diagram name="snapshot-restore" />
 
-<Callout type="warning" title="A restore replaces the whole cluster state">
-After a restore the cluster has the state of the snapshot. Objects created after the snapshot are gone, and objects deleted after it exist again. Stop every API server before you restore, and take a fresh snapshot of the current state first if etcd still runs.
+<Callout type="warning" title="A restore replaces the whole state of the cluster">
+Objects that were created after the snapshot are lost. Objects that were deleted after the snapshot exist again. On a cluster for real work, save one more snapshot of the current state before you restore.
 </Callout>
-
-Choose the section that fits your case:
-
-| Situation | Section |
-| --- | --- |
-| One control plane node, you have time | The steps below |
-| One control plane node, in the exam | "Short version for the exam" |
-| etcd runs as a systemd service | "When etcd runs as a systemd service" |
-| Three etcd members, the data is lost | "Restore in an HA cluster" |
-| Three etcd members, one is broken | No restore. Remove the broken node and join a new one, see [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane). |
-
-These steps are only for a cluster with one control plane node, `cp1`. If `cp2` and `cp3` are members of your cluster, do not run them. `cp1` would start a new etcd cluster with the old data, while `cp2` and `cp3` keep running with the current data, and the load balancer sends requests to both. Read "Restore in an HA cluster" below instead.
 
 <Steps>
 
-### Stop the components that use etcd
+### Stop the API server, the scheduler, and the controller manager
 
-The API server must stop, because it reads and writes etcd. The scheduler and the controller manager stop too, so that they start again with the restored data. The kubelet stops a static Pod when its manifest leaves `/etc/kubernetes/manifests`. Move the three manifests to a directory outside of it:
+The API server must not read or write etcd while you change the data. The scheduler and the controller manager stop too, so that they do not keep old information. The kubelet stops a static Pod when its manifest leaves `/etc/kubernetes/manifests`:
 
 ```bash
-sudo mkdir -p /etc/kubernetes/manifests-stopped
-sudo mv /etc/kubernetes/manifests/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests-stopped/
-sudo crictl ps --name kube-apiserver
+mkdir -p /root/stopped
+mv /etc/kubernetes/manifests/kube-*.yaml /root/stopped/
+crictl ps --name kube-apiserver
 ```
 
-Repeat the last command until it lists no container. From now on `kubectl` does not work.
+Repeat the last command until the list is empty, which usually takes about half a minute. From now on `kubectl` does not work. The file `etcd.yaml` stays where it is.
 
-### Restore the snapshot into a new directory
+### Restore into a new directory
 
 ```bash
-sudo etcdutl snapshot restore /var/backups/etcd/snapshot.db \
-  --data-dir /var/lib/etcd-restore \
-  --name cp1 \
-  --initial-cluster cp1=https://10.0.0.11:2380 \
-  --initial-advertise-peer-urls https://10.0.0.11:2380 \
+etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-restore \
   --bump-revision 1000000000 --mark-compacted
+ls /var/lib/etcd-restore
 ```
 
-`etcdutl` creates the directory. It must not exist before. If the snapshot was made with `etcdctl snapshot save`, `etcdutl` also checks its integrity hash.
+`--data-dir` is the new directory. `etcdutl` creates it, and it must not have data before. The `ls` command prints `member`, which means that the data is there.
 
-- `--name`, `--initial-cluster`, and `--initial-advertise-peer-urls` give the member its identity. Copy the values from `etcd.yaml`. Without them, the member gets the peer URL `http://localhost:2380`. A single member still works with that, but a second control plane node cannot join later.
-- `--bump-revision` and `--mark-compacted` tell every client that its old view of the cluster is not valid any more. The [etcd documentation](https://etcd.io/docs/v3.7/op-guide/recovery/) highly recommends them for Kubernetes.
+Always add the other two flags. The reason is the **revision**, a counter that etcd increases with every write, like the page number in a book:
 
-Here is the reason for the last two flags. With every write, etcd increases a counter, the **revision**. The kubelets and the controllers remember the last revision that they saw, and they ask only for newer changes. A snapshot is old, so after a restore the counter is lower than the number that they remember, and they miss changes. `--bump-revision` sets the counter higher than any number before. `--mark-compacted` declares all older revisions as deleted (**compacted**), so every client must load the full state again.
+1. The kubelets and the controllers remember the last page that they read, and they ask only for the pages after it.
+2. A snapshot is older, so after a restore the book is shorter.
+3. New changes get page numbers that they think they already read, so they miss them. Then new Pods can stay in `Pending` or `ContainerCreating`.
 
-### Point the etcd Pod at the new directory
+The two flags prevent this:
 
-Open `/etc/kubernetes/manifests/etcd.yaml` and change the `hostPath` of the volume `etcd-data`:
+- `--bump-revision` makes the counter higher than any number that they remember.
+- `--mark-compacted` marks all old revisions as deleted, so they must read from the beginning.
 
-```yaml title="/etc/kubernetes/manifests/etcd.yaml" {7}
-  volumes:
-  - hostPath:
-      path: /etc/kubernetes/pki/etcd
-      type: DirectoryOrCreate
-    name: etcd-certs
+### Make etcd use the new directory
+
+Open the file with `vim /etc/kubernetes/manifests/etcd.yaml`. Near the end of the file, find the volume `etcd-data` and change `path`:
+
+```yaml {2}
   - hostPath:
       path: /var/lib/etcd-restore
       type: DirectoryOrCreate
     name: etcd-data
 ```
 
-Change only this line. The flag `--data-dir=/var/lib/etcd` and the `mountPath` are paths inside the container, and they stay the same. The kubelet sees the new manifest and recreates the etcd Pod. Repeat this command until the list shows a new container. The `CREATED` column must show a time after your edit:
+A `hostPath` volume puts a directory of the node into the container, and `path` is the directory on the node. Change only this line. `--data-dir=/var/lib/etcd` and the `mountPath` are paths inside the container, so they stay the same.
+
+The kubelet sees the change and creates the etcd container again. Repeat this command until the column `CREATED` shows a container that was just created:
 
 ```bash
-sudo crictl ps --name etcd
+crictl ps --name etcd
 ```
 
-Check the path twice. The volume type is `DirectoryOrCreate`, so a typo gives etcd a new empty directory, and the cluster starts with no data.
+Compare the path one more time. `DirectoryOrCreate` creates the directory when it does not exist. With one wrong letter, etcd gets an empty directory, and the cluster starts without any object.
 
 ### Start the control plane again
 
 ```bash
-sudo mv /etc/kubernetes/manifests-stopped/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests/
-sudo systemctl restart kubelet
+mv /root/stopped/kube-*.yaml /etc/kubernetes/manifests/
+systemctl restart kubelet
+kubectl get nodes
 ```
 
-The move restarts the scheduler and the controller manager with a clean cache. The Kubernetes documentation also recommends a restart of the kubelet. The API server can need up to two minutes to answer again.
+The kubelet kept running during the restore, so it can still have old information. `systemctl restart kubelet` makes it read again from the API server. The API server needs up to two minutes to answer. During this time `kubectl` reports `connection refused` or `Forbidden`. Do not change anything, only repeat the last command until you see the nodes.
 
-### Check the cluster
+### Check the data
 
 ```bash
-kubectl get nodes
+kubectl get configmap proof
 kubectl get pods -A
 ```
 
-kube-proxy and CoreDNS need up to two minutes more to follow the changes. During this time a new Service and its DNS name do not work yet.
+The ConfigMap `proof` is back. kube-proxy and CoreDNS need about two minutes more, so a new Service may not work at once.
 
 ### Record the new directory for kubeadm
 
-kubeadm keeps the data directory in the `kubeadm-config` ConfigMap. If it still names `/var/lib/etcd`, the next `kubeadm upgrade` writes an etcd manifest for the old directory. Edit the ConfigMap and set `dataDir` under `etcd.local`:
+In the exam you are done. On a cluster that you still use, do one more step. kubeadm keeps the data path of etcd in the ConfigMap `kubeadm-config`. If it still says `/var/lib/etcd`, the next `kubeadm upgrade` moves etcd back to the old directory. Open the ConfigMap:
 
 ```bash
-kubectl -n kube-system edit cm kubeadm-config
+kubectl -n kube-system edit configmap kubeadm-config
 ```
+
+Then change `dataDir`:
 
 ```yaml
     etcd:
@@ -234,75 +239,114 @@ kubectl -n kube-system edit cm kubeadm-config
         dataDir: /var/lib/etcd-restore
 ```
 
+At the end, delete the test ConfigMap with `kubectl delete configmap proof`.
+
 </Steps>
 
-You can also restore into the old path. Then stop etcd too (move `etcd.yaml` out with the other manifests), move the old `/var/lib/etcd` away, restore with `--data-dir /var/lib/etcd`, and move all manifests back. No manifest or ConfigMap changes in that case.
+<Callout type="exam">
+The task gives you the endpoint, the paths of the three certificate files, and the path of the snapshot. Copy them, do not type them. Remember the pair: `etcdctl snapshot save` to back up, `etcdutl snapshot restore` to restore. If you keep a copy of `etcd.yaml`, put it outside `/etc/kubernetes/manifests`, because the kubelet reads every file in this directory.
+</Callout>
 
-### Short version for the exam
+## Practice
 
-On a cluster with one control plane node, these commands do the complete restore. Run them in a root shell (`sudo -i`):
+<Lab title="Get a deleted Deployment back">
+
+Work on `cp1` of a cluster with one control plane node. If your cluster still has `cp2` and `cp3`, remove them first, as at the end of [High Availability Control Plane](/learn/kubernetes/cluster-setup/high-availability-control-plane).
+
+1. Create the namespace `demo` and in it a Deployment `web` with the image `nginx:1.29` and 2 replicas.
+2. Save a snapshot to `/var/backups/etcd/lab.db` and check the file.
+3. Delete the Deployment `web`.
+4. Restore the snapshot into `/var/lib/etcd-lab` and make etcd use this directory.
+5. Prove that the Deployment `web` exists again and has 2 ready Pods.
+
+<Solution>
+
+Open a root shell, create the Deployment, and save the snapshot:
 
 ```bash
+sudo -i
+export KUBECONFIG=/etc/kubernetes/admin.conf
+kubectl create namespace demo
+kubectl -n demo create deployment web --image=nginx:1.29 --replicas=2
+kubectl -n demo rollout status deployment web
+mkdir -p -m 700 /var/backups/etcd
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /var/backups/etcd/lab.db
+etcdutl --write-out=table snapshot status /var/backups/etcd/lab.db
+```
+
+Delete the Deployment, then stop the three components of the control plane:
+
+```bash
+kubectl -n demo delete deployment web
 mkdir -p /root/stopped
 mv /etc/kubernetes/manifests/kube-*.yaml /root/stopped/
-crictl ps --name kube-apiserver            # repeat until the list is empty
-etcdutl snapshot restore /var/backups/etcd/snapshot.db --data-dir /var/lib/etcd-new \
-  --bump-revision 1000000000 --mark-compacted
-vim /etc/kubernetes/manifests/etcd.yaml    # volume etcd-data: path: /var/lib/etcd-new
-crictl ps --name etcd                      # repeat until there is a new container
-mv /root/stopped/kube-*.yaml /etc/kubernetes/manifests/
-systemctl restart kubelet
-export KUBECONFIG=/etc/kubernetes/admin.conf
-kubectl get pods -A                        # works after one or two minutes
+crictl ps --name kube-apiserver
 ```
 
-You can leave out the three flags for the identity here, but keep `--bump-revision` and `--mark-compacted`. Without them, new Pods can stay in `Pending` or `ContainerCreating` on a worker until you restart the kubelet, kube-proxy, and the network plugin on it.
-
-### When etcd runs as a systemd service
-
-An external etcd runs on its own host, usually as a systemd service. There is no static Pod. Stop the API servers, then change the data directory in the unit file:
+When the list is empty, build the new directory:
 
 ```bash
-systemctl cat etcd                         # shows the path of the unit file, User, and --data-dir
-sudo systemctl stop etcd
-sudo etcdutl snapshot restore snapshot.db --data-dir /var/lib/etcd-restore \
+etcdutl snapshot restore /var/backups/etcd/lab.db --data-dir /var/lib/etcd-lab \
   --bump-revision 1000000000 --mark-compacted
-sudo chown -R etcd:etcd /var/lib/etcd-restore
-sudo vim /etc/systemd/system/etcd.service  # --data-dir=/var/lib/etcd-restore
-sudo systemctl daemon-reload
-sudo systemctl start etcd
 ```
 
-The new directory belongs to root. If the service runs as the user `etcd`, it cannot start before you change the owner with `chown`.
+In `/etc/kubernetes/manifests/etcd.yaml`, change `path` of the volume `etcd-data` to `/var/lib/etcd-lab`. Wait for the new etcd container:
 
-### Restore in an HA cluster
+```bash
+crictl ps --name etcd
+```
 
-In a cluster with several etcd members, a restore creates a new etcd cluster on all members:
+Start the other components again:
 
-1. Stop the API servers and etcd on every control plane node.
-2. Copy the same snapshot file to each node.
-3. Run `etcdutl snapshot restore` on each node. `--name` and `--initial-advertise-peer-urls` are different on each node. `--initial-cluster` with all members, `--initial-cluster-token`, `--bump-revision`, and `--mark-compacted` are the same.
-4. Point each `etcd.yaml` at the new directory and start etcd on all nodes.
-5. Start the API servers.
+```bash
+mv /root/stopped/kube-*.yaml /etc/kubernetes/manifests/
+systemctl restart kubelet
+```
 
-The etcd page [Disaster recovery](https://etcd.io/docs/v3.7/op-guide/recovery/) shows the full commands.
+After one or two minutes, look at the result:
 
-If only one of three members is broken, do not restore. etcd still has quorum. Replace the member instead, as described in [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#replacing-a-failed-etcd-member). The lesson [High availability control plane](/learn/kubernetes/cluster-setup/high-availability-control-plane) explains quorum.
+```bash
+kubectl get nodes
+kubectl -n demo get deployment web
+kubectl -n demo get pods
+```
+
+The Deployment `web` is back with `2/2`. The list of Pods can still show some old Pods as `Completed`, because their containers stopped when you deleted the Deployment. The ReplicaSet creates new Pods for them. Repeat the last command until two Pods are `Running`.
+
+At the end, change `dataDir` in the ConfigMap `kubeadm-config` to `/var/lib/etcd-lab`, and delete the namespace with `kubectl delete namespace demo`.
+
+</Solution>
+
+</Lab>
 
 ## A backup plan
 
-- Take snapshots on a schedule, for example with a cron job or a systemd timer on a control plane node. Always take one before a [cluster upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade).
-- Copy every snapshot off the node. A backup on the disk of `cp1` is lost together with `cp1`.
-- Keep several generations, and encrypt the files.
-- Test the restore on a lab cluster. A backup that nobody has restored is only a hope.
+A snapshot helps only if you find it after the accident:
 
-A small script for a cron job of the root user. It uses the full path of `etcdctl`, because cron often runs with a short `PATH`:
+- Save snapshots on a schedule, for example with cron on a control plane node. Save one more before every [upgrade](/learn/kubernetes/cluster-setup/cluster-upgrade).
+- Copy every snapshot to another machine. A backup on the disk of `cp1` is lost together with `cp1`.
+- Encrypt the files and keep several of them.
+- Try a restore on a lab cluster. Until you try it, you do not know if the backup works.
+
+Back up `/etc/kubernetes/pki`, too. If you have to build `cp1` again on a new machine, you need exactly these keys, because they fit the data in the snapshot. If you use encryption at rest, also keep its configuration file. Without the key in this file nobody can read the Secrets. Run this command in a root shell:
+
+```bash
+tar czf /var/backups/etcd/pki-$(date +%F).tar.gz -C /etc/kubernetes pki
+```
+
+<More title="A backup script for a cron job of root">
+
+The script uses the full path of `etcdctl`, because cron runs with a very short `PATH`. The last line deletes snapshots that are older than seven days:
 
 ```bash title="/usr/local/bin/etcd-backup.sh"
 #!/bin/bash
 set -euo pipefail
 dir=/var/backups/etcd
-install -d -m 700 "$dir"
+mkdir -p -m 700 "$dir"
 /usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
@@ -311,113 +355,11 @@ install -d -m 700 "$dir"
 find "$dir" -name 'snapshot-*.db' -mtime +7 -delete
 ```
 
-Back up `/etc/kubernetes/pki` too. It holds the CA keys and the ServiceAccount signing key, and you need them to rebuild a control plane node that fits the restored data. If you use encryption at rest, also back up the encryption configuration file. Without its key nobody can read the Secrets in the snapshot.
-
-```bash
-sudo tar czf /var/backups/etcd/pki-$(date +%F).tar.gz -C /etc/kubernetes pki
-```
-
-<Lab title="Save a snapshot, lose a Deployment, restore it">
-
-Work on `cp1` of a lab cluster that has one control plane node. If you added `cp2` and `cp3` in the HA lesson, remove them first: run `sudo kubeadm reset` on `cp3`, then on `cp2`, and delete both Node objects with `kubectl delete node cp3 cp2`. Keep `lb` running, because the name `k8s-api` points to it. A mistake can break the cluster, so save the state of the machines first, for example with `multipass snapshot`.
-
-1. Create the namespace `demo` and a Deployment `web` in it with the image `nginx:1.29` and 2 replicas.
-2. Save an etcd snapshot to `/var/backups/etcd/lab.db` and check it.
-3. Delete the Deployment `web`.
-4. Restore the snapshot to the directory `/var/lib/etcd-lab` and make etcd use this directory.
-5. Show that the Deployment `web` exists again and has 2 ready Pods.
-
-<Solution>
-
-Create the workload and save the snapshot:
-
-```bash
-kubectl create namespace demo
-kubectl -n demo create deployment web --image=nginx:1.29 --replicas=2
-kubectl -n demo rollout status deployment web
-sudo install -d -m 700 /var/backups/etcd
-sudo etcdctl --endpoints=https://127.0.0.1:2379 \
-  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
-  --cert=/etc/kubernetes/pki/etcd/server.crt \
-  --key=/etc/kubernetes/pki/etcd/server.key \
-  snapshot save /var/backups/etcd/lab.db
-sudo etcdutl --write-out=table snapshot status /var/backups/etcd/lab.db
-```
-
-Delete the Deployment:
-
-```bash
-kubectl -n demo delete deployment web
-kubectl -n demo get deployments,pods
-```
-
-Stop the control plane components:
-
-```bash
-sudo mkdir -p /etc/kubernetes/manifests-stopped
-sudo mv /etc/kubernetes/manifests/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests-stopped/
-sudo crictl ps --name kube-apiserver
-```
-
-When the last command lists no container, restore the snapshot:
-
-```bash
-sudo etcdutl snapshot restore /var/backups/etcd/lab.db \
-  --data-dir /var/lib/etcd-lab \
-  --name cp1 \
-  --initial-cluster cp1=https://10.0.0.11:2380 \
-  --initial-advertise-peer-urls https://10.0.0.11:2380 \
-  --bump-revision 1000000000 --mark-compacted
-```
-
-Keep a copy of the etcd manifest outside the manifests directory, then edit it:
-
-```bash
-sudo cp /etc/kubernetes/manifests/etcd.yaml /root/etcd.yaml.bak
-sudo vim /etc/kubernetes/manifests/etcd.yaml
-```
-
-In the volume `etcd-data`, set `hostPath.path` to `/var/lib/etcd-lab`:
-
-```yaml
-  - hostPath:
-      path: /var/lib/etcd-lab
-      type: DirectoryOrCreate
-    name: etcd-data
-```
-
-Wait for the new etcd container, then start the other components:
-
-```bash
-sudo crictl ps --name etcd
-sudo mv /etc/kubernetes/manifests-stopped/kube-{apiserver,controller-manager,scheduler}.yaml /etc/kubernetes/manifests/
-sudo systemctl restart kubelet
-```
-
-After a minute or two, check the result:
-
-```bash
-kubectl get nodes
-kubectl -n demo get deployment web
-kubectl -n demo get pods
-```
-
-The Deployment `web` is back with `2/2` ready, because the snapshot is older than the delete. The Pod list can also show old Pods as `Completed`. Their containers stopped when you deleted the Deployment, and the ReplicaSet creates new Pods for them.
-
-To finish, set `etcd.local.dataDir` to `/var/lib/etcd-lab` in the `kubeadm-config` ConfigMap, and delete the practice objects with `kubectl delete namespace demo`.
-
-</Solution>
-
-</Lab>
-
-<Callout type="exam">
-A task gives you the endpoint, the three certificate paths, and the snapshot path. Copy them exactly, and remember the pair: `etcdctl snapshot save` to back up, `etcdutl snapshot restore` to restore. After you edit `etcd.yaml`, `kubectl` fails with "connection refused" for a minute or two. Watch `sudo crictl ps` and wait. Do not edit the manifest again while the Pods restart. Keep backup copies of a manifest outside `/etc/kubernetes/manifests`, because the kubelet reads every file in that directory.
-</Callout>
+</More>
 
 ## Summary
 
-- etcd holds every API object. A snapshot does not hold volume data or the files in `/etc/kubernetes/pki`.
-- Back up with `etcdctl snapshot save` plus `--endpoints`, `--cacert`, `--cert`, `--key`. The paths are in `/etc/kubernetes/manifests/etcd.yaml`.
-- Check with `etcdutl snapshot status`, and restore with `etcdutl snapshot restore --data-dir` into a new directory. Always add `--bump-revision 1000000000 --mark-compacted`.
-- Stop the API server, set the `hostPath` of the volume `etcd-data` to the new directory, and start the control plane components again.
-- Copy snapshots off the node, take one before every upgrade, and test the restore.
+- A snapshot holds every API object, also the Secrets. It does not have volume data or the files in `/etc/kubernetes/pki`.
+- Backup: `etcdctl snapshot save` with `--endpoints`, `--cacert`, `--cert`, and `--key`. The four values are in `etcd.yaml`.
+- Check: `etcdutl snapshot status`. Restore: `etcdutl snapshot restore` with a new `--data-dir`, `--bump-revision 1000000000`, and `--mark-compacted`.
+- Order of a restore: move the `kube-*.yaml` files away, restore, change the `hostPath` of the volume `etcd-data`, move the files back, restart the kubelet.
