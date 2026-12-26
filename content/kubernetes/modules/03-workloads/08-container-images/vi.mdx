@@ -1,196 +1,89 @@
 ---
 title: Container Image
-description: Build, tag, push và export container image bằng Docker hoặc Podman, đồng thời kiểm soát cách kubelet pull image, kể cả từ private registry.
+description: Đọc tên image, điều khiển lúc node pull image, dùng private registry, và tự build, tag, save image bằng Docker hoặc Podman.
 ---
 
-Mỗi container trong Pod đều khởi động từ một **image**. Image là một gói chỉ đọc, chứa file của ứng dụng, các thư viện và những thiết lập cho biết cách khởi động ứng dụng. **Container** là một instance đang chạy của image. Bài này hướng dẫn cách build image, Kubernetes lấy image từ đâu và kubelet quyết định khi nào thì pull image.
+Mỗi container khởi động từ một **image**, tức một gói chỉ đọc chứa các file của ứng dụng và lệnh để chạy nó. Node phải lấy image này từ đâu đó.
 
-## Từ source code tới container đang chạy
+Nửa đầu của bài cho biết Pod ghi tên image ra sao, node pull image khi nào, và đăng nhập vào private registry bằng cách nào. Phần này cần cho cả CKA và CKAD. Nửa sau hướng dẫn build image, và chỉ CKAD hỏi phần đó.
+
+## Đường đi của một image
 
 <Diagram name="image-path" />
 
-1. Bạn mô tả image trong một **Dockerfile** rồi build bằng `docker` hoặc `podman`.
-2. Bạn push image lên một **registry**, ví dụ Docker Hub, registry của cloud provider hoặc registry nội bộ của công ty.
-3. Kubelet trên node đọc field `image` của Pod và yêu cầu container runtime (containerd hoặc CRI-O) pull image. Sau đó runtime start container.
+1. Bạn build image trên máy của mình từ một **Dockerfile**.
+2. Bạn push image lên **registry**, tức server lưu image. Docker Hub là một registry, và nhiều công ty có registry riêng.
+3. Kubelet trên node đọc field `image` của Pod. Nó yêu cầu container runtime pull image này rồi start container.
 
-Node không dùng image trên laptop của bạn. Nó pull image từ registry, hoặc dùng image đã có sẵn trong image store của container runtime trên chính node đó.
+Node không bao giờ xem các image trên máy của bạn. Nó lấy image từ registry, hoặc dùng image đã có sẵn trên node.
 
-## Tên image
-
-Một image reference đầy đủ gồm các phần sau:
+## Đọc tên image
 
 ```text
-registry.example.com:5000/team/web:1.4.2@sha256:1ff6c18fbef2045af6b9c16bf034cc421a29027b800e4f9b68ae9b1cb3e9ae07
+registry.example.com/team/web:1.4.2
 ```
 
-| Phần | Bắt buộc | Mặc định khi bỏ trống |
+| Phần | Ở đây | Khi bạn bỏ trống |
 | --- | --- | --- |
-| Registry host (và port) | Không | Docker Hub (`docker.io`). Các official image ở đó nằm dưới `library/`. |
-| Repository | Có | không có |
-| Tag | Không | `latest` |
-| Digest | Không | không có |
+| Registry | `registry.example.com` | Docker Hub |
+| Repository | `team/web` | không bỏ được |
+| Tag | `1.4.2` | `latest` |
 
-Một vài ví dụ:
+Vậy `nginx` nghĩa là `docker.io/library/nginx:latest`. Trên Docker Hub, các image chính thức nằm dưới `library/`.
 
-| Bạn viết | Kubernetes dùng |
-| --- | --- |
-| `nginx` | `docker.io/library/nginx:latest` |
-| `nginx:1.30` | `docker.io/library/nginx:1.30` |
-| `registry.k8s.io/pause:3.5` | Image `pause` từ registry của Kubernetes, tag `3.5` |
-| `nginx@sha256:...` | Đúng image có content hash này |
+Tag chỉ là một cái nhãn. Ngày mai, chủ repository có thể gắn tag `1.4.2` cho một image khác.
 
-**Tag** là một cái tên trỏ tới image. Chủ repository có thể chuyển tag sang image khác bất cứ lúc nào. **Digest** là hash của nội dung image và không bao giờ thay đổi. Khi một reference có cả tag lẫn digest, chỉ digest được dùng để pull. Hãy pin image bằng digest khi bạn cần chắc chắn mọi node chạy đúng cùng một nội dung.
+**Digest** là dấu vân tay của nội dung và không bao giờ thay đổi: `nginx@sha256:1ff6c1...`. Hãy dùng digest khi mọi node phải chạy đúng cùng một nội dung.
 
-## Các instruction của Dockerfile
+Đừng dùng `latest` cho ứng dụng thật. Bạn không biết phiên bản nào đang chạy, và cũng không rollback được về "bản latest trước đó".
 
-| Instruction | Tác dụng |
-| --- | --- |
-| `FROM` | Chọn base image. Mỗi `FROM` mở đầu một build stage mới. |
-| `RUN` | Chạy một lệnh lúc build và lưu kết quả thành một layer mới. |
-| `COPY` | Copy file từ build context (hoặc từ stage khác với `--from`) vào image. |
-| `WORKDIR` | Đặt thư mục làm việc cho các instruction tiếp theo và cho container. |
-| `ENV` | Đặt environment variable trong image. Container thấy biến này lúc chạy. |
-| `ARG` | Khai báo biến chỉ dùng lúc build, truyền vào bằng `--build-arg`. Biến này không có trong container cuối cùng. |
-| `EXPOSE` | Ghi chú port mà ứng dụng listen. Nó không publish và cũng không mở port. |
-| `USER` | Đặt user (tên hoặc UID) cho các instruction tiếp theo và cho process của container. |
-| `ENTRYPOINT` | File thực thi luôn chạy khi container start. |
-| `CMD` | Tham số mặc định cho `ENTRYPOINT`, hoặc lệnh mặc định khi không có `ENTRYPOINT`. |
+## Khi nào node pull image
 
-Hãy dùng exec form với một danh sách JSON, ví dụ `ENTRYPOINT ["/app"]`. Shell form `ENTRYPOINT /app` khởi động chương trình qua `/bin/sh -c`, nên chương trình không nhận trực tiếp các signal như SIGTERM. Trong Pod, `command` thay thế `ENTRYPOINT`, còn `args` thay thế `CMD`. Bài [Command, Args và Environment Variable](/learn/kubernetes/configuration/commands-args-and-env) có bảng đầy đủ.
-
-## Multi-stage build
-
-Quá trình build cần compiler và công cụ mà ứng dụng lúc chạy không cần tới. **Multi-stage build** compile ở một stage rồi chỉ copy kết quả sang một image cuối cùng nhỏ gọn.
-
-Web server nhỏ viết bằng Go dưới đây đọc port và phiên bản từ environment variable:
-
-```go title="main.go"
-package main
-
-import (
-	"fmt"
-	"net/http"
-	"os"
-)
-
-func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	version := os.Getenv("APP_VERSION")
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "hello from version %s\n", version)
-	})
-	http.ListenAndServe(":"+port, nil)
-}
-```
-
-```text title="go.mod"
-module hello
-
-go 1.27
-```
-
-```dockerfile title="Dockerfile" {1,7,13}
-FROM golang:1.27 AS build
-WORKDIR /src
-COPY go.mod main.go ./
-# Build một binary static, chạy được mà không cần Go toolchain
-RUN CGO_ENABLED=0 go build -o /out/hello .
-
-FROM alpine:3.23
-ARG VERSION=dev
-ENV APP_VERSION=${VERSION} PORT=8080
-RUN adduser -D -u 10001 app
-COPY --from=build /out/hello /usr/local/bin/hello
-EXPOSE 8080
-USER 10001
-ENTRYPOINT ["/usr/local/bin/hello"]
-```
-
-Stage đầu tiên (`build`) có đầy đủ Go toolchain, nặng vài trăm megabyte. Stage cuối bắt đầu lại từ `alpine:3.23` và chỉ nhận binary. Image cuối cùng chỉ bằng một phần nhỏ kích thước của build stage, và có ít hơn các package có thể chứa lỗ hổng. `USER 10001` giúp process chạy mà không cần root.
-
-Hãy thêm file `.dockerignore` cạnh Dockerfile để loại các file như `.git` hay secret trên máy local ra khỏi build context.
-
-## Build, tag, push và save
-
-Môi trường thi CKAD có thể cung cấp Docker hoặc Podman. Các lệnh gần như giống nhau, nên hãy học cả hai.
-
-<Tabs labels={["Docker", "Podman"]}>
-<Tab>
+Start một Pod rồi đọc pull policy của nó:
 
 ```bash
-docker build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 .
-docker images
-docker tag registry.example.com/demo/hello:1.0 registry.example.com/demo/hello:latest
-docker login registry.example.com
-docker push registry.example.com/demo/hello:1.0
-docker save -o hello-1.0.tar registry.example.com/demo/hello:1.0
-docker load -i hello-1.0.tar
-docker run --rm -p 8080:8080 registry.example.com/demo/hello:1.0
+kubectl run web --image=nginx:1.30
+kubectl get pod web -o jsonpath='{.spec.containers[0].imagePullPolicy}{"\n"}'
+kubectl delete pod web --now
 ```
 
-</Tab>
-<Tab>
-
-```bash
-podman build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 .
-podman images
-podman tag registry.example.com/demo/hello:1.0 registry.example.com/demo/hello:latest
-podman login registry.example.com
-podman push registry.example.com/demo/hello:1.0
-podman save -o hello-1.0.tar registry.example.com/demo/hello:1.0
-podman load -i hello-1.0.tar
-podman run --rm -p 8080:8080 registry.example.com/demo/hello:1.0
+```text
+IfNotPresent
 ```
 
-</Tab>
-</Tabs>
+Bạn không hề ghi field này. API server điền vào lúc tạo Pod. Có ba giá trị:
 
-- `build -t` đặt tên cho image. Tham số cuối cùng (`.`) là build context, tức thư mục mà `COPY` lấy file từ đó. Dùng `-f` khi Dockerfile có tên khác hoặc nằm ở chỗ khác.
-- `registry.example.com` là một tên ví dụ. `login` và `push` cần một registry mà bạn dùng được. Hãy thay tên này, hoặc bỏ qua hai lệnh đó.
-- `tag` gắn thêm một tên thứ hai cho cùng một image. Lệnh này không copy dữ liệu.
-- `save -o` ghi image cùng mọi layer và tag ra một file tar. `load -i` import lại file đó. Mặc định, `podman save` ghi đúng định dạng `docker-archive` mà `docker load` đọc được. Lệnh này không ghi đè file đã có, nên hãy xóa `hello-1.0.tar` trước nếu bạn đã chạy các lệnh Docker.
-- `run` giữ terminal. Mở `http://localhost:8080` trong trình duyệt, rồi dừng container bằng Ctrl+C.
-- Podman thêm tiền tố `localhost/` cho image không có registry host, ví dụ `localhost/hello:1.0`. Dùng tên đầy đủ có registry host như trên sẽ tránh được khác biệt này.
-
-<Callout type="exam">
-Task CKAD có thể yêu cầu bạn build image từ một Dockerfile cho sẵn rồi save thành file tar tại một đường dẫn cho trước. Hãy đọc kỹ task để lấy đúng tên image, tag và đường dẫn file, sau đó kiểm tra kết quả bằng `docker images` hoặc `podman images` và `ls -l` trên file tar. Dùng công cụ nào có sẵn trên host của task, `docker` hoặc `podman`.
-</Callout>
-
-## Image pull policy
-
-Field `imagePullPolicy` của container quyết định khi nào kubelet pull image. `kubectl run` đặt field này bằng flag `--image-pull-policy`:
-
-| Giá trị | Hành vi |
+| `imagePullPolicy` | Node làm gì |
 | --- | --- |
-| `IfNotPresent` | Chỉ pull khi node chưa có image. |
-| `Always` | Mỗi lần container start, yêu cầu runtime tra lại image trên registry. Các layer đã có trên node không bị tải lại. |
-| `Never` | Không bao giờ pull. Container chỉ start được nếu image đã có sẵn trên node. |
+| `IfNotPresent` | Chỉ pull khi trên node chưa có image. |
+| `Always` | Hỏi registry trước mỗi lần start container. Nó chỉ tải phần còn thiếu. |
+| `Never` | Không bao giờ pull. Image phải có sẵn trên node. |
 
-Khi bạn bỏ trống field này, API server tự đặt giá trị lúc tạo object:
+Giá trị mặc định phụ thuộc vào tag. Với `latest`, hoặc khi không có tag, giá trị là `Always`. Mọi trường hợp khác là `IfNotPresent`.
 
-| Image reference | Policy mặc định |
+Giá trị mặc định chỉ được đặt một lần. Khi sau này bạn đổi Deployment từ `web:1.0` sang `web:latest`, policy vẫn là `IfNotPresent`. Lúc đó các node có thể giữ mãi một bản `latest` cũ.
+
+Trong trường hợp này, hãy tự đặt `imagePullPolicy: Always`. Với `kubectl run`, dùng flag `--image-pull-policy`.
+
+### Khi pull lỗi
+
+Pod hiện `ErrImagePull` rồi `ImagePullBackOff`. Kubelet thử lại, mỗi lần chờ lâu hơn, tối đa 5 phút. `kubectl describe pod` cho thấy thông báo của registry trong phần event:
+
+| Đoạn trong thông báo | Nguyên nhân |
 | --- | --- |
-| Tag `:latest` | `Always` |
-| Không có tag (tức là dùng `latest`) | `Always` |
-| Tag khác bất kỳ, ví dụ `:1.30` | `IfNotPresent` |
-| Có digest | `IfNotPresent` |
+| `not found` | Repository có, nhưng tag này thì không. |
+| `no such host` | Sai tên registry, hoặc node không phân giải được tên đó. |
+| `pull access denied`, `failed to authorize` | Repository không tồn tại, hoặc bạn phải đăng nhập. |
 
-Giá trị này chỉ được đặt một lần, lúc tạo object. Nếu sau đó bạn đổi image của một Deployment từ `:1.30` sang `:latest`, policy vẫn là `IfNotPresent`. Nếu cần một policy cụ thể, hãy tự khai báo nó.
+## Pull từ private registry
 
-Khi pull thất bại, container chờ ở trạng thái `ErrImagePull` rồi chuyển sang `ImagePullBackOff`. Kubelet thử lại với khoảng chờ tăng dần, tối đa 300 giây. `kubectl describe pod` cho thấy nguyên nhân trong phần events: sai tên hoặc sai tag, node không kết nối được registry, hoặc thiếu credential.
+Private registry đòi user và password. Kubelet lấy chúng từ một **Secret**, tức object dành cho dữ liệu nhạy cảm. Bài [Secret](/learn/kubernetes/configuration/secrets) giải thích kỹ object này. Ở đây bạn cần loại mà `kubectl` gọi là `docker-registry`.
 
-## Private registry
-
-Registry yêu cầu đăng nhập thì phía node cũng cần credential. Cách được khuyến nghị là tạo một **Secret**, tức object dành cho dữ liệu nhạy cảm, loại `kubernetes.io/dockerconfigjson`. Pod tham chiếu tới Secret này. Hãy đọc password vào một biến để nó không lưu lại trong shell history. Gõ password sau lệnh này rồi nhấn Enter. Terminal không hiện nó ra:
+Trước tiên, đọc password vào một biến để nó không nằm lại trong history của shell. Gõ một đoạn bất kỳ sau lệnh này rồi nhấn Enter. Terminal không hiện nó ra:
 
 ```bash
 read -rs REGISTRY_PASSWORD
 ```
-
-Tạo Secret:
 
 ```bash
 kubectl create secret docker-registry regcred \
@@ -199,7 +92,7 @@ kubectl create secret docker-registry regcred \
   --docker-password="$REGISTRY_PASSWORD"
 ```
 
-Nếu đã chạy `docker login`, bạn có thể thay cách trên bằng cách tạo Secret từ file credential: `kubectl create secret docker-registry regcred --from-file=$HOME/.docker/config.json`. Cách này chỉ dùng được khi credential nằm ngay trong file. Docker Desktop giữ credential trong một credential store. Khi đó file chỉ có mục `credsStore`, và kubelet không đăng nhập được bằng Secret này.
+Pod nêu tên Secret này trong `imagePullSecrets`:
 
 ```yaml title="private-pod.yaml" {9-10}
 apiVersion: v1
@@ -214,88 +107,246 @@ spec:
   - name: regcred
 ```
 
-Các quy tắc cần nhớ:
+`imagePullSecrets` nằm ngang cấp với `containers`. Trong Deployment, cả hai nằm dưới `spec.template.spec`.
 
-- Secret phải nằm cùng namespace với Pod. Hãy tạo Secret một lần trong mỗi namespace cần dùng.
-- Để không phải thêm `imagePullSecrets` vào từng Pod, hãy gắn Secret vào ServiceAccount của các Pod. ServiceAccount là danh tính của Pod trong cluster. Mọi Pod dùng ServiceAccount đó sẽ tự động nhận tham chiếu này. Xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts).
-- Từ v1.35 (beta, bật mặc định), kubelet còn kiểm tra credential khi private image đã có sẵn trên node, nên Pod không có credential hợp lệ không dùng lại được image mà Pod khác đã pull.
-
-Bài [Secret](/learn/kubernetes/configuration/secrets) giải thích cách decode và kiểm tra loại Secret này.
-
-## Các cách làm nên áp dụng
-
-<Callout type="tip">
-Image nhỏ, được pin phiên bản và không chạy bằng root sẽ pull nhanh hơn, rollback dễ hơn và chạy an toàn hơn.
-</Callout>
-
-- **Pin phiên bản.** Dùng tag cụ thể như `1.4.2`, hoặc digest. Tránh `latest` trên production: bạn không biết phiên bản nào đang chạy, và rollback về `latest` không thay đổi gì.
-- **Dùng base image nhỏ.** Bắt đầu từ một base tối giản như Alpine hoặc một distroless image, và dùng multi-stage build để compiler không nằm trong image cuối cùng.
-- **Chạy bằng user không phải root.** Đặt `USER` bằng UID dạng số trong Dockerfile. Kubernetes có thể bắt buộc điều này bằng `runAsNonRoot: true`, xem bài [Security Context](/learn/kubernetes/security/security-contexts).
-- **Không đưa secret vào image.** Giá trị của `ARG` và `ENV` hiện rõ trong image history. Hãy cấp secret cho container lúc chạy bằng một Secret.
-- **Mỗi container một process chính.** Log ghi ra standard output, và process phải dừng gọn gàng khi nhận SIGTERM.
-
-## Thực hành
-
-<Lab title="Build image, export ra file tar và chạy trong Pod">
-
-Hãy dùng một cluster kind hoặc minikube cùng Docker hoặc Podman trên cùng một máy.
-
-1. Tạo thư mục `web` gồm một file `index.html` có nội dung `Hello from my image` và một Dockerfile dựa trên `nginx:1.30` để copy file này vào `/usr/share/nginx/html/index.html`.
-2. Build image với tên `registry.example.com/demo/web:1.0`.
-3. Save image ra file `web-1.0.tar`.
-4. Nạp file tar vào các node của cluster mà không dùng registry.
-5. Chạy Pod `web` bằng image này sao cho Pod không bao giờ thử pull image, rồi kiểm tra Pod trả về đúng trang.
-
-<Solution>
-
-Tạo các file:
+`registry.example.com` chỉ là tên ví dụ, nên Pod này không start được. Hãy cứ tạo nó:
 
 ```bash
-mkdir web && cd web
-echo "Hello from my image" > index.html
-cat > Dockerfile <<'EOF'
-FROM nginx:1.30
-COPY index.html /usr/share/nginx/html/index.html
-EOF
+kubectl apply -f private-pod.yaml
 ```
 
-Build và save image bằng công cụ bạn đang có:
+Sau vài giây, phần event hiện một thông báo có trong bảng ở trên:
 
 ```bash
-docker build -t registry.example.com/demo/web:1.0 .
+kubectl events --for pod/hello --types=Warning
+kubectl delete pod hello --now
+```
+
+```text
+LAST SEEN          TYPE      REASON   OBJECT      MESSAGE
+12s                Warning   Failed   Pod/hello   Error: ImagePullBackOff
+0s (x2 over 13s)   Warning   Failed   Pod/hello   Failed to pull image "registry.example.com/demo/hello:1.0": ... no such host
+0s (x2 over 13s)   Warning   Failed   Pod/hello   Error: ErrImagePull
+```
+
+Hai quy tắc cần nhớ:
+
+- Secret phải nằm **cùng namespace** với Pod. Với mỗi namespace, bạn phải tạo lại Secret.
+- Để không phải ghi `imagePullSecrets` trong từng Pod, hãy thêm Secret vào ServiceAccount, tức danh tính của các Pod trong cluster. Xem bài [ServiceAccount](/learn/kubernetes/security/service-accounts).
+
+<More title="Dùng lần đăng nhập của Docker để tạo Secret">
+
+Sau `docker login`, bạn có thể tạo Secret từ file mà Docker đã ghi:
+
+```text
+kubectl create secret docker-registry regcred --from-file=$HOME/.docker/config.json
+```
+
+Cách này chỉ dùng được khi password nằm trong file. Docker Desktop giữ password trong kho mật khẩu của máy. Khi đó file chỉ có mục `credsStore`, và kubelet không đăng nhập được bằng nó.
+
+Từ v1.35, kubelet còn kiểm tra credential khi private image đã có sẵn trên node. Pod không có đúng Secret thì không dùng được image mà Pod khác đã pull.
+
+</More>
+
+## Tự build image
+
+Từ đây bạn cần Docker hoặc Podman. Bạn đã có một trong hai, vì kind chạy các node bằng công cụ này. Lệnh của hai công cụ giống nhau: với Podman, hãy viết `podman` thay cho `docker`.
+
+Tạo một thư mục có một trang web:
+
+```bash
+mkdir web
+echo "Hello from my image" > web/index.html
+```
+
+Dockerfile cho biết cách build image. File này lấy image nginx rồi thêm trang web vào:
+
+```dockerfile title="web/Dockerfile"
+FROM nginx:1.30
+COPY index.html /usr/share/nginx/html/index.html
+```
+
+```bash
+docker build -t registry.example.com/demo/web:1.0 web
+```
+
+`-t` đặt tên cho image. Chữ `web` ở cuối là **build context**, tức thư mục mà `COPY` lấy file từ đó. Trong nhiều ví dụ, bạn thấy một dấu chấm ở chỗ này, nghĩa là thư mục hiện tại. Khi Dockerfile có tên khác, hãy thêm `-f FILE`.
+
+Thử image mà không cần Kubernetes:
+
+```bash
+docker run --rm -d --name web -p 8080:80 registry.example.com/demo/web:1.0
+curl -s --retry 5 --retry-all-errors http://localhost:8080
+docker stop web
+```
+
+```text
+Hello from my image
+```
+
+### Tag, push, save, load
+
+| Lệnh | Tác dụng |
+| --- | --- |
+| `docker images` | Liệt kê các image trên máy của bạn. |
+| `docker tag SOURCE TARGET` | Đặt thêm tên thứ hai cho image. Lệnh này không copy gì. |
+| `docker login REGISTRY` | Đăng nhập vào registry. |
+| `docker push IMAGE` | Tải image lên registry có trong tên của nó. |
+| `docker save -o FILE IMAGE` | Ghi image ra một file tar. |
+| `docker load -i FILE` | Đọc lại image từ file tar. |
+
+Lưu image của bạn ra file:
+
+```bash
 docker save -o web-1.0.tar registry.example.com/demo/web:1.0
 ls -l web-1.0.tar
 ```
 
-Với Podman, thay `docker` bằng `podman` trong hai lệnh trên.
+### Chạy trong cluster mà không cần registry
 
-Nạp archive vào các node. Dùng lệnh ứng với cluster local của bạn:
-
-```bash
-# kind: thêm --name CLUSTER khi cluster không có tên "kind"
-kind load image-archive web-1.0.tar
-
-# minikube
-minikube image load web-1.0.tar
-```
-
-Chạy Pod với `imagePullPolicy: Never`. Kubelet dùng image có sẵn trên node và không liên lạc với `registry.example.com`:
+kind nạp được file tar vào các node. Với `--image-pull-policy=Never`, node dùng image này và không hỏi `registry.example.com`:
 
 ```bash
+kind load image-archive web-1.0.tar     # minikube: minikube image load web-1.0.tar
 kubectl run web --image=registry.example.com/demo/web:1.0 --image-pull-policy=Never
 kubectl wait --for=condition=Ready pod/web --timeout=60s
-kubectl get pod web -o wide
-POD_IP=$(kubectl get pod web -o jsonpath='{.status.podIP}')
-kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://$POD_IP
+kubectl exec web -- curl -s http://localhost
 ```
 
-Lệnh cuối in ra `Hello from my image`, kèm các thông báo của kubectl về phiên terminal. Nếu Pod hiện `ErrImageNeverPull`, node chạy Pod chưa có image: hãy nạp lại archive và kiểm tra tên image.
+```text
+Hello from my image
+```
 
-Dọn dẹp. Lệnh thứ hai xóa Secret ví dụ của bài này:
+Khi Pod hiện `ErrImageNeverPull`, node của nó không có image. Hãy kiểm tra tên rồi nạp lại file.
+
+Xóa các ví dụ:
 
 ```bash
 kubectl delete pod web
-kubectl delete secret regcred --ignore-not-found
+kubectl delete secret regcred
+```
+
+## Các instruction trong Dockerfile
+
+| Instruction | Tác dụng |
+| --- | --- |
+| `FROM` | Image để bắt đầu. |
+| `RUN` | Chạy một lệnh lúc build, ví dụ để cài một package. |
+| `COPY` | Copy file từ build context vào image. |
+| `WORKDIR` | Đặt thư mục làm việc. |
+| `ENV` | Đặt một environment variable cho container. |
+| `ARG` | Biến chỉ dùng lúc build. Bạn đặt nó bằng `--build-arg NAME=value`. |
+| `EXPOSE` | Ghi chú port của ứng dụng. Nó không mở port. |
+| `USER` | User chạy process. Hãy dùng một con số, không dùng root. |
+| `ENTRYPOINT` | Chương trình được start. |
+| `CMD` | Argument cho chương trình đó, hoặc cả câu lệnh khi không có `ENTRYPOINT`. |
+
+Hãy viết `ENTRYPOINT` và `CMD` dưới dạng list: `ENTRYPOINT ["/app"]`. Khi đó chương trình start trực tiếp và nhận được signal `SIGTERM` lúc Pod dừng. Nếu không viết dạng list, một shell sẽ start chương trình, và signal không tới được nó.
+
+Bài [Command, Args và Environment Variable](/learn/kubernetes/configuration/commands-args-and-env) cho thấy Pod thay hai phần này ra sao.
+
+Đừng bao giờ đặt password vào `ENV` hay `ARG`. Ai có image đều đọc được.
+
+## Image nhỏ nhờ multi-stage build
+
+Muốn compile một chương trình, bạn cần compiler, nhưng lúc chạy thì không. **Multi-stage build** dùng hai image trong một Dockerfile: image thứ nhất compile, image thứ hai chỉ lấy kết quả. Ví dụ sau là một web server nhỏ viết bằng Go:
+
+```go title="hello/main.go"
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello from version %s\n", os.Getenv("APP_VERSION"))
+	})
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+```text title="hello/go.mod"
+module hello
+
+go 1.27
+```
+
+```dockerfile title="hello/Dockerfile" {1,6,9}
+FROM golang:1.27 AS build
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 go build -o /out/hello .
+
+FROM alpine:3.23
+ARG VERSION=dev
+ENV APP_VERSION=${VERSION}
+COPY --from=build /out/hello /usr/local/bin/hello
+EXPOSE 8080
+USER 10001
+ENTRYPOINT ["/usr/local/bin/hello"]
+```
+
+- `FROM` đầu tiên mở đầu stage tên `build`. Stage này có Go compiler và nặng vài trăm megabyte.
+- `FROM` thứ hai bắt đầu lại từ image nhỏ `alpine`. Chỉ stage cuối này trở thành image của bạn.
+- `CGO_ENABLED=0` tạo ra một chương trình không cần thư viện C. Nhờ vậy nó chạy được trên `alpine`, dù image này dùng thư viện C khác với image `golang`.
+- `COPY --from=build` lấy chương trình đã compile từ stage đầu tiên.
+- `ARG VERSION` nhận phiên bản lúc build, còn `ENV` giữ nó lại cho container lúc chạy.
+
+Image nhỏ thì pull nhanh hơn. Nó cũng có ít chương trình hơn, nên ít chỗ có thể dính lỗi bảo mật hơn.
+
+<Callout type="exam">
+Task CKAD có thể cho sẵn một Dockerfile và yêu cầu build image với tên và tag cho trước, rồi lưu vào một file cho trước. Dùng công cụ mà task nêu, hoặc công cụ có sẵn trên máy. Podman thêm `localhost/` vào trước tên không có registry, ví dụ `localhost/web:1.0`. Tên ngắn `web:1.0` vẫn dùng được trong các lệnh của nó.
+</Callout>
+
+## Thực hành
+
+<Lab title="Build image, lưu ra file và chạy trong Pod">
+
+Dùng cluster kind của bạn và ba file trong thư mục `hello` của bài này.
+
+1. Build image `registry.example.com/demo/hello:1.0`. Build argument `VERSION` có giá trị `1.0`.
+2. Lưu image vào file `hello-1.0.tar`.
+3. Nạp file vào các node của cluster.
+4. Chạy Pod `hello` bằng image này. Pod không bao giờ được thử pull image.
+5. Từ một Pod tạm, kiểm tra `hello` trả lời trên port 8080 với nội dung `hello from version 1.0`.
+
+<Solution>
+
+Build và lưu image. Với Podman, viết `podman` thay cho `docker`:
+
+```bash
+docker build -t registry.example.com/demo/hello:1.0 --build-arg VERSION=1.0 hello
+docker save -o hello-1.0.tar registry.example.com/demo/hello:1.0
+ls -l hello-1.0.tar
+```
+
+Nạp file rồi start Pod. Với minikube, dùng `minikube image load hello-1.0.tar`:
+
+```bash
+kind load image-archive hello-1.0.tar
+kubectl run hello --image=registry.example.com/demo/hello:1.0 --image-pull-policy=Never
+kubectl wait --for=condition=Ready pod/hello --timeout=60s
+```
+
+Gọi nó từ một Pod tạm:
+
+```bash
+POD_IP=$(kubectl get pod hello -o jsonpath='{.status.podIP}')
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://$POD_IP:8080
+```
+
+```text
+hello from version 1.0
+```
+
+Dọn dẹp:
+
+```bash
+kubectl delete pod hello
+docker rmi registry.example.com/demo/hello:1.0 registry.example.com/demo/web:1.0
 ```
 
 </Solution>
@@ -304,8 +355,8 @@ kubectl delete secret regcred --ignore-not-found
 
 ## Tóm tắt
 
-- Image reference có dạng `registry/repository:tag@digest`. Không có registry thì Kubernetes dùng Docker Hub, không có tag thì dùng `latest`.
-- Dockerfile multi-stage thực hiện việc build ở một stage rồi chỉ copy kết quả sang image cuối cùng nhỏ gọn. `USER` giúp image chạy mà không cần root.
-- `docker` và `podman` dùng chung các lệnh: `build -t`, `tag`, `push`, `save -o` và `load -i`.
-- `imagePullPolicy` mặc định là `Always` với `latest` hoặc khi không có tag, và là `IfNotPresent` trong các trường hợp còn lại. Giá trị này chỉ được đặt lúc tạo object.
-- Private registry cần một Secret loại `docker-registry` trong namespace của Pod, được tham chiếu trong `imagePullSecrets` hoặc trong ServiceAccount.
+- Tên image có dạng `registry/repository:tag`. Không có registry thì hiểu là Docker Hub, không có tag thì hiểu là `latest`.
+- `imagePullPolicy` là `Always` với `latest` và `IfNotPresent` với các tag khác. Giá trị này chỉ được đặt một lần, lúc tạo object.
+- Với private registry, tạo Secret bằng `kubectl create secret docker-registry` trong namespace của Pod, rồi nêu tên nó trong `imagePullSecrets`.
+- `docker build -t NAME FOLDER` build image, còn `docker save -o FILE NAME` ghi image ra file. Podman có cùng các lệnh này.
+- Multi-stage build giữ compiler ở ngoài image cuối cùng.
