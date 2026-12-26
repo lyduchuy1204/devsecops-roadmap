@@ -1,151 +1,85 @@
 ---
 title: Secrets
-description: Store passwords, tokens, and TLS keys in Secrets, give them to Pods as variables or files, and know what a Secret does and does not protect.
+description: Store passwords, TLS keys, and registry logins in Secrets, use them in Pods as variables or files, and know who can read them.
 ---
 
-A **Secret** is an API object for a small amount of sensitive data: a password, a token, a key. It works much like a [ConfigMap](/learn/kubernetes/configuration/configmaps), but Kubernetes handles it with more care. This lesson shows how to create and use Secrets, and where their protection ends.
+A password does not belong in an image or in the manifest of a Pod, where everyone can read it. A **Secret** is an object for such data. It works like a [ConfigMap](/learn/kubernetes/configuration/configmaps), and Kubernetes handles it more carefully.
 
-## What a Secret protects
+In this lesson you create Secrets, read them, and use them in a Pod. At the end you see what a Secret protects and what it does not.
 
-The values in a Secret are **base64 encoded, not encrypted**. Anyone can decode base64. By default, the API server stores Secrets in etcd without encryption.
+## Create and read a Secret
 
-What Kubernetes does for a Secret:
-
-- The data is in its own object, not in the Pod spec or in the image. RBAC rules can limit who reads it.
-- By default, `kubectl get` and `kubectl describe` do not print the values. `kubectl get -o yaml` does, in base64.
-- A Secret is sent to a node only when a Pod on that node needs it.
-- The kubelet keeps the data of a mounted Secret in a `tmpfs` (in memory), not on the disk of the node. It removes its copy when the Pod is deleted.
-
-Where the protection ends:
-
-- Anyone who can read etcd or an etcd backup can read every Secret, unless you turn on encryption at rest.
-- A user who is allowed to `get`, `list`, or `watch` Secrets in a namespace can read every value in it.
-- A user who is allowed to create Pods in a namespace can mount any Secret of that namespace and read it. This includes creating a Deployment.
-- A Secret manifest in a Git repository shows the data to everyone who can read the repository.
-
-So a Secret is only as safe as the access rules around it. Give the minimum access with [RBAC](/learn/kubernetes/security/rbac), and encrypt Secrets at rest (see the end of this lesson).
-
-<Diagram name="secret-to-container" />
-
-Only the kubelet of a node that runs the Pod asks for the Secret. The container sees plain values: the kubelet decodes base64 before it writes the files or sets the variables.
-
-## Secret types
-
-The `type` field tells Kubernetes and other tools what the Secret holds. For the built-in types, the API server checks that the required keys exist.
-
-| Type | Use | Required keys |
-| --- | --- | --- |
-| `Opaque` | Any data. This is the default type. | None |
-| `kubernetes.io/tls` | TLS certificate and private key | `tls.crt`, `tls.key` |
-| `kubernetes.io/dockerconfigjson` | Credentials for an image registry | `.dockerconfigjson` |
-| `kubernetes.io/service-account-token` | Long-lived ServiceAccount token (legacy) | Annotation `kubernetes.io/service-account.name` |
-| `kubernetes.io/basic-auth` | User name and password | `username` or `password` |
-| `kubernetes.io/ssh-auth` | SSH private key | `ssh-privatekey` |
-
-Registry credentials are used with `imagePullSecrets`, see [Container images](/learn/kubernetes/workloads/container-images). Pods now get short-lived ServiceAccount tokens in another way, see [ServiceAccounts](/learn/kubernetes/security/service-accounts).
-
-## Create a Secret
-
-### With kubectl
-
-`kubectl create secret` has three sub-commands: `generic` for `Opaque` Secrets, `tls`, and `docker-registry`. The examples read some files. Create them first:
+An application needs a user and a password for its database. Put both into one Secret:
 
 ```bash
-printf '%s' 'app' > username.txt
-printf '%s' 'demo-password' > password.txt
-openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
-```
-
-Type a password for the registry example after this command and press Enter. The terminal does not show it, and any text works here:
-
-```bash
-read -rs REGISTRY_PASSWORD
-```
-
-Now create the Secrets:
-
-```bash
-# Opaque Secret from literal values
 kubectl create secret generic db-cred --from-literal=username=app --from-literal=password='demo-password'
-
-# Opaque Secret from files: the key is the file name, or the name you give
-kubectl create secret generic db-files --from-file=./username.txt --from-file=password=./password.txt
-
-# TLS Secret from a PEM certificate and its private key
-kubectl create secret tls web-tls --cert=tls.crt --key=tls.key
-
-# Registry credentials (type kubernetes.io/dockerconfigjson)
-kubectl create secret docker-registry regcred --docker-server=registry.example.com --docker-username=demo --docker-password="$REGISTRY_PASSWORD"
-```
-
-- Put a literal value in single quotes when it has characters such as `$`, `!`, `*`, or `\`. Without quotes, the shell changes the value.
-- A value on the command line stays in your shell history. This is also true when you write it to a file with `echo`. For a real password, run `read -rs PW` and type the value, write it with `printf '%s' "$PW" > password.txt`, create the Secret with `--from-file`, and delete the file. `printf '%s'` adds no line break. A line break at the end of the file becomes part of the value.
-- `generic` also accepts `--from-env-file` and `--type`, for example `--type=kubernetes.io/ssh-auth`.
-
-### With a manifest
-
-A Secret manifest has two fields for the data:
-
-- `data`: every value must be base64 encoded.
-- `stringData`: plain text. The API server encodes the values and merges them into `data`.
-
-```yaml title="db-cred.yaml"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-cred
-type: Opaque
-stringData:
-  username: app
-  password: demo-password
-```
-
-The same Secret with `data`:
-
-```yaml title="db-cred-data.yaml"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-cred
-type: Opaque
-data:
-  username: YXBw
-  password: ZGVtby1wYXNzd29yZA==
-```
-
-Encode a value with `echo -n 'app' | base64`. Do not forget `-n`: without it, the value ends with a line break and a login fails for no visible reason. For a long value such as a certificate, use `base64 -w0 tls.crt`. It prints the value on one line. By default, `base64` on Linux starts a new line after every 76 characters.
-
-`stringData` is write-only. When you read the Secret from the API, you see only `data`. If a key is in both fields, the value from `stringData` wins.
-
-## Read a Secret
-
-```bash
-kubectl get secret db-cred
 kubectl describe secret db-cred
 ```
 
 ```text
-NAME      TYPE     DATA   AGE
-db-cred   Opaque   2      10s
+Name:         db-cred
+Namespace:    default
+Labels:       <none>
+Annotations:  <none>
+
+Type:  Opaque
+
+Data
+====
+password:  13 bytes
+username:  3 bytes
 ```
 
-`describe` shows the keys and the size of each value, not the content. To read a value, ask for the field and decode it:
+`generic` means: any keys and values that you like. The single quotes around the password keep characters such as `$` and `!` away from the shell.
+
+`describe` shows only the size of each value. The values are in the YAML output:
+
+```bash
+kubectl get secret db-cred -o yaml
+```
+
+```text
+apiVersion: v1
+data:
+  password: ZGVtby1wYXNzd29yZA==
+  username: YXBw
+kind: Secret
+...
+type: Opaque
+```
+
+The values look secret, but they are not. This is **base64**, a way to write any data as plain text. Everyone can turn it back, without a key:
 
 ```bash
 kubectl get secret db-cred -o jsonpath='{.data.password}' | base64 -d
 ```
 
-Escape a dot inside a key name with a backslash:
+```text
+demo-password
+```
+
+Remember this command. Exam tasks often ask you to write such a value to a file, with `> /path/to/file` at the end.
+
+### Create it from a file
+
+`--from-file` works as with a ConfigMap: the key is the name of the file, or the name that you give it.
 
 ```bash
-kubectl get secret web-tls -o jsonpath='{.data.tls\.crt}' | base64 -d
+printf '%s' 'demo-password' > password.txt
+kubectl create secret generic db-file --from-file=password=password.txt
 ```
+
+Use `printf '%s'` and not `echo` to write the file. `echo` adds a line break at the end, and it becomes a part of the password. The login then fails, and the reason is hard to see.
+
+<Callout type="tip" title="Real passwords">
+Everything that you type on the command line stays in the history of your shell. For a real password, run `read -rs PW`, type the password, and write it to the file with `printf '%s' "$PW" > password.txt`. Create the Secret with `--from-file`, and delete the file.
+</Callout>
 
 ## Use a Secret in a Pod
 
-A Pod uses a Secret in the same two ways as a ConfigMap. The Secret must be in the namespace of the Pod.
+This Pod takes the user name as an environment variable, and all keys as files:
 
-```yaml title="db-client.yaml"
+```yaml title="db-client.yaml" {10-15,17-19,21-24}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -172,43 +106,146 @@ spec:
       defaultMode: 0400
 ```
 
-### As environment variables
-
-- `env[].valueFrom.secretKeyRef` reads one key.
-- `envFrom[].secretRef` reads all keys, with an optional `prefix`.
-
-### As files
-
-- The volume type is `secret`, and the field for the name is `secretName`. A `configMap` volume uses `name`. This difference is a common mistake.
-- Each key becomes a file: `/etc/db/username` and `/etc/db/password`. Use `items` to select keys and to set the file path.
-- Files get the mode `0644`. `defaultMode: 0400` lets only the owner read them. You can also set `mode` on one item. In YAML you can write the mode in octal. In JSON you must write the decimal value (`256` for `0400`).
-- The files belong to root. With a strict mode such as `0400`, a container that runs as another user cannot read them. The field `fsGroup` in the Pod `securityContext` solves this: it gives the files to a group of the container. See [Security contexts](/learn/kubernetes/security/security-contexts).
+- `secretKeyRef` reads one key into the variable `DB_USER`.
+- The volume of the type `secret` makes one file for each key. Its field is `secretName`, but a `configMap` volume uses `name`.
+- `defaultMode: 0400` sets the mode of the files. Only the owner, here root, can read them.
 
 ```bash
 kubectl apply -f db-client.yaml
 kubectl wait --for=condition=Ready pod/db-client --timeout=120s
 kubectl exec db-client -- printenv DB_USER
+kubectl exec db-client -- ls -lL /etc/db
 kubectl exec db-client -- cat /etc/db/password
-kubectl exec db-client -- df /etc/db
 ```
 
-The last command shows that the file system of `/etc/db` is `tmpfs`.
+```text
+app
+total 8
+-r--------    1 root     root            13 Dec 26 08:24 password
+-r--------    1 root     root             3 Dec 26 08:24 username
+demo-password
+```
 
-Changes work like they do for ConfigMaps. Files in a Secret volume follow a change of the Secret after a delay. Environment variables and `subPath` mounts keep the old value until the container starts again.
+The container sees the real values, because the kubelet decodes the base64 text.
 
-If the Secret or the key does not exist, the containers do not start, and the Pod has an event that names the Secret. The kubelet keeps trying. Add `optional: true` to the reference to let the Pod start without it.
+There are three ways to use a Secret, the same as with a ConfigMap:
 
-<Callout type="tip" title="Files or variables?">
-Prefer files for sensitive values. A file in a `tmpfs` volume can have a strict mode and follows changes of the Secret. An environment variable is passed on to every child process in the container, keeps its old value after a change, and is easy to print in a log by mistake. Give the Secret only to the container that needs it, not to all containers of the Pod.
-</Callout>
+| You want | Field in the Pod |
+| --- | --- |
+| One key as a variable | `env[].valueFrom.secretKeyRef` |
+| All keys as variables | `envFrom[].secretRef` |
+| Keys as files | `volumes[].secret.secretName` |
 
-## Immutable Secrets
+In a volume, `items` selects single keys, as in a `configMap` volume.
 
-Like a ConfigMap, a Secret can have `immutable: true` at the top level. After that you cannot change `data` and you cannot remove the field. To change the value, delete the Secret and create it again, then recreate the Pods that use it. An immutable Secret is safe from accidental changes and lowers the load on `kube-apiserver`, because the kubelet does not watch it.
+Files are the better choice for passwords. A program can print its variables into a log by mistake, and it gives them to every program that it starts.
 
-## Encryption at rest
+These rules are also the same as with a ConfigMap:
 
-This part is for cluster administrators. The CKA curriculum does not name encryption at rest, but it is a good exercise for an exam skill: the edit of the static Pod manifest of the API server. By default, a Secret is in etcd as plain base64 text. To encrypt it, give `kube-apiserver` an `EncryptionConfiguration` file:
+- The Secret must be in the namespace of the Pod. If it is missing, the container does not start, and an event names the Secret.
+- When the Secret changes, the files follow after about a minute. A variable keeps the old value until the container starts again.
+- With `immutable: true`, nobody can change the Secret any more.
+
+A container that does not run as root cannot read a file with the mode `0400`. The field `fsGroup` solves this. See [Security contexts](/learn/kubernetes/security/security-contexts).
+
+## Certificates and registry logins
+
+A Secret has a **type**. It tells Kubernetes which keys must be in it. `kubectl create secret` knows three kinds:
+
+| Command | Type | For |
+| --- | --- | --- |
+| `generic` | `Opaque` | Your own keys |
+| `tls` | `kubernetes.io/tls` | A certificate and its private key |
+| `docker-registry` | `kubernetes.io/dockerconfigjson` | The login for a registry, see [Container images](/learn/kubernetes/workloads/container-images) |
+
+Create a certificate for a test, and a Secret from the two files. `openssl` prints dots and plus signs while it works:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
+kubectl create secret tls web-tls --cert=tls.crt --key=tls.key
+kubectl get secrets
+```
+
+```text
+NAME      TYPE                DATA   AGE
+db-cred   Opaque              2      2s
+db-file   Opaque              1      2s
+web-tls   kubernetes.io/tls   2      0s
+```
+
+The keys in a TLS Secret always have the names `tls.crt` and `tls.key`. In `jsonpath`, a dot separates two fields. So write a backslash before a dot that belongs to the name:
+
+```bash
+kubectl get secret web-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject
+```
+
+```text
+subject=CN = web.example.com
+```
+
+## Write a Secret as a manifest
+
+The easiest way is `--dry-run=client -o yaml` behind one of the commands above. When you write it by hand, use `stringData` for plain text:
+
+```yaml title="api-cred.yaml"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-cred
+type: Opaque
+stringData:
+  username: api
+  password: demo-password
+```
+
+```bash
+kubectl apply -f api-cred.yaml
+kubectl get secret api-cred -o jsonpath='{.data}{"\n"}'
+```
+
+```text
+{"password":"ZGVtby1wYXNzd29yZA==","username":"YXBp"}
+```
+
+The API server moves the values into `data` and encodes them. In `data` you must write base64 yourself. Create it with `echo -n 'api' | base64`. The option `-n` leaves out the line break.
+
+Do not store such a manifest in Git. Everyone who can read the repository can read the password.
+
+## Who can read a Secret
+
+<Diagram name="secret-to-container" />
+
+Kubernetes sends a Secret only to nodes with a Pod that needs it. The node keeps the files in memory and does not write them to its disk. But these people can still read the values:
+
+- Everyone who may `get` or `list` Secrets in the namespace.
+- Everyone who may create Pods or Deployments in the namespace. Such a user mounts the Secret in a Pod and reads the file.
+- Everyone who can read the data of etcd, or a backup of it.
+
+The first two are a question of permissions. Give only a few people these rights, with [RBAC](/learn/kubernetes/security/rbac). For the third, there is encryption at rest.
+
+### Encryption at rest
+
+The API server stores every object in etcd, and it does not encrypt Secrets. You can see this. On your kind cluster, this command asks etcd directly for the Secret `db-cred` and searches for the password in the answer:
+
+```bash
+kubectl exec -n kube-system etcd-kind-control-plane -- etcdctl \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  get /registry/secrets/default/db-cred | grep -a -o demo-password
+```
+
+```text
+demo-password
+```
+
+The password is there as plain text. So a stolen disk or a stolen etcd backup gives away all passwords of the cluster. With **encryption at rest**, the API server encrypts Secrets before it writes them to etcd, and the key is not in the backup.
+
+An administrator turns this on with a file and one flag of `kube-apiserver`. The CKA curriculum does not name this, so you can leave the steps below for later.
+
+<More title="Turn on encryption at rest in a kubeadm cluster">
+
+Create the file `/etc/kubernetes/enc/enc.yaml` on every control plane node. Get a key with `head -c 32 /dev/urandom | base64`:
 
 ```yaml title="/etc/kubernetes/enc/enc.yaml"
 apiVersion: apiserver.config.k8s.io/v1
@@ -224,11 +261,9 @@ resources:
       - identity: {}
 ```
 
-- Create the key with `head -c 32 /dev/urandom | base64`.
-- The **first** provider in the list encrypts new writes. All providers in the list are tried for reading.
-- `identity` means no encryption. It is last in the list here, so the API server can still read Secrets that are not encrypted yet.
+The first provider in the list encrypts new data. `identity` means "not encrypted". It is there so that the API server can still read the old Secrets.
 
-The API server must find this file. On a kubeadm cluster, save a copy of `/etc/kubernetes/manifests/kube-apiserver.yaml` outside this directory. Then add three parts to the manifest: the flag, the mount, and a `hostPath` volume for the directory:
+Save a copy of `/etc/kubernetes/manifests/kube-apiserver.yaml` in another folder. Then add three parts to the manifest: the flag, a mount, and a volume with the folder of the file.
 
 ```yaml title="kube-apiserver.yaml (parts to add)"
 spec:
@@ -247,64 +282,60 @@ spec:
       type: DirectoryOrCreate
 ```
 
-The kubelet sees the change and restarts the API server. `kubectl` does not answer for up to a minute. Only new writes are encrypted, so write the existing Secrets again: `kubectl get secrets --all-namespaces -o json | kubectl replace -f -`.
+The kubelet restarts the API server, and `kubectl` gets no answer for up to a minute. After that, only new Secrets are encrypted. Write the old ones again with `kubectl get secrets -A -o json | kubectl replace -f -`. In etcd, an encrypted value starts with `k8s:enc:`.
 
-- An encrypted value in etcd starts with `k8s:enc:`.
-- The key is on the disk of the control plane node, so protect the file. All control plane nodes need the same file.
-- Without the key, nobody can read the encrypted Secrets again. Keep a copy in a safe place, but not next to the etcd backup.
-- The provider `kms` keeps the key in an external key management service.
+Without the key, nobody can read the Secrets any more. Keep a copy of it in a safe place, but not next to the etcd backup. All details are on the page [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
 
-The full steps are in [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
+</More>
+
+Delete the examples of this lesson:
+
+```bash
+kubectl delete pod db-client --now
+kubectl delete secret db-cred db-file api-cred web-tls
+rm password.txt tls.crt tls.key
+```
 
 <Callout type="exam">
-Tasks often ask you to read a Secret value and save it to a file: `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d > /path/file`. Create Secrets with `kubectl create secret generic|tls|docker-registry`, and add `--dry-run=client -o yaml` when you need a manifest. In a Pod, remember `secretKeyRef` for one variable, `secretRef` under `envFrom`, and `secretName` in the volume.
+Create Secrets with `kubectl create secret generic`, `tls`, or `docker-registry`, and not by hand. Learn three field names for the Pod: `secretKeyRef` for one variable, `secretRef` under `envFrom` for all keys, and `secretName` in a volume. Check the result with `kubectl exec POD -- printenv` or `cat`.
 </Callout>
 
 ## Practice
 
 <Lab title="Create a generic and a TLS Secret and use them in an existing Deployment">
 
-Create the start state:
+Create the starting state:
 
 ```bash
 kubectl create namespace demo
 kubectl -n demo create deployment reader --image=busybox:1.36 -- sleep 3600
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
 ```
 
-The tasks in the namespace `demo`:
+Requirements in the namespace `demo`:
 
 1. Create a Secret `api-cred` with the keys `username=api` and `password=demo-password`.
-2. Create a self-signed certificate with this command, and store the certificate and the key in a TLS Secret `web-tls`:
-
-   ```bash
-   openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 -subj "/CN=web.example.com"
-   ```
-
-3. Change the existing Deployment `reader`. The environment variable `API_USER` takes its value from the key `username` of `api-cred`. The Secret `web-tls` is mounted read-only at `/etc/tls`, and only the owner can read the files.
-4. Read the password from the Secret object and write the decoded value to `/tmp/password.txt`.
+2. Create a TLS Secret `web-tls` from the files `tls.crt` and `tls.key`.
+3. Change the existing Deployment `reader`. The environment variable `API_USER` gets its value from the key `username` of `api-cred`. The Secret `web-tls` is mounted read-only at `/etc/tls`, and only the owner can read the files.
+4. Read the password from the Secret object, and write the decoded value to `/tmp/password.txt`.
 
 <Solution>
 
-Create the generic Secret:
+Create the two Secrets:
 
 ```bash
 kubectl -n demo create secret generic api-cred --from-literal=username=api --from-literal=password='demo-password'
-```
-
-Run the `openssl` command of the task, then create the TLS Secret from the two files:
-
-```bash
 kubectl -n demo create secret tls web-tls --cert=tls.crt --key=tls.key
 kubectl -n demo get secrets
 ```
 
 ```text
 NAME       TYPE                DATA   AGE
-api-cred   Opaque              2      40s
-web-tls    kubernetes.io/tls   2      5s
+api-cred   Opaque              2      0s
+web-tls    kubernetes.io/tls   2      0s
 ```
 
-Add `env`, `volumeMounts`, and `volumes` with `kubectl -n demo edit deployment reader`, or save these lines in a file:
+Add `env`, `volumeMounts`, and `volumes` with `kubectl -n demo edit deployment reader`. Or save these lines in a file:
 
 ```yaml title="reader-secrets.yaml"
 spec:
@@ -329,7 +360,7 @@ spec:
           defaultMode: 0400
 ```
 
-With the file, use a patch. Then check the new Pod:
+With the file, run the patch. Then check the new Pod:
 
 ```bash
 kubectl -n demo patch deployment reader --patch-file reader-secrets.yaml
@@ -341,11 +372,11 @@ kubectl -n demo exec deployment/reader -- ls -lL /etc/tls
 ```text
 api
 total 8
--r--------    1 root     root          1123 Dec 25 09:00 tls.crt
--r--------    1 root     root          1704 Dec 25 09:00 tls.key
+-r--------    1 root     root          1131 Dec 26 08:25 tls.crt
+-r--------    1 root     root          1704 Dec 26 08:25 tls.key
 ```
 
-The size and the date are different on your cluster. `ls -L` follows the symbolic links that the kubelet uses in the volume, so you see the mode of the real files.
+If `printenv` shows nothing, `kubectl` has asked the old Pod, which is still shutting down. Wait 30 seconds and run it again.
 
 Write the decoded password to the file:
 
@@ -354,14 +385,11 @@ kubectl -n demo get secret api-cred -o jsonpath='{.data.password}' | base64 -d >
 cat /tmp/password.txt
 ```
 
-Clean up. The last three commands delete the examples of this lesson in the namespace `default` and their files:
+Clean up:
 
 ```bash
 kubectl delete namespace demo
 rm tls.key tls.crt /tmp/password.txt
-kubectl delete pod db-client --ignore-not-found
-kubectl delete secret db-cred db-files web-tls regcred --ignore-not-found
-rm -f username.txt password.txt
 ```
 
 </Solution>
@@ -370,8 +398,7 @@ rm -f username.txt password.txt
 
 ## Summary
 
-- A Secret holds sensitive data as base64 text. Base64 is an encoding, not encryption, and etcd stores Secrets unencrypted by default.
-- RBAC, encryption at rest with an `EncryptionConfiguration`, and limited rights to create Pods are what really protect a Secret.
-- Create Secrets with `kubectl create secret generic`, `tls`, or `docker-registry`, or with a manifest that uses `data` (base64) or `stringData` (plain text).
-- A Pod reads a Secret with `secretKeyRef`, `envFrom.secretRef`, or a `secret` volume. The kubelet keeps the volume in `tmpfs`, and `defaultMode` sets the file mode.
-- Decode a value with `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d`.
+- A Secret stores small sensitive data. `kubectl create secret generic`, `tls`, and `docker-registry` create it.
+- The values are base64 text. This is not encryption. Read one with `kubectl get secret NAME -o jsonpath='{.data.KEY}' | base64 -d`.
+- A Pod gets a value with `secretKeyRef`, `envFrom[].secretRef`, or a volume with `secretName`. `defaultMode: 0400` makes the files readable only for the owner.
+- Who may read Secrets, create Pods in the namespace, or read etcd can see the values. RBAC limits the first two, and encryption at rest protects etcd.
