@@ -1,56 +1,128 @@
 ---
 title: Log
-description: Đọc log của container, của container đã crash và của các component trong cluster bằng kubectl logs, crictl, journalctl, và tìm file log trên node.
+description: Tìm lý do container crash bằng kubectl logs, chọn đúng container và đúng những dòng cần đọc, và đọc log của các component trên node.
 ---
 
-Log trả lời câu hỏi "chương trình đã in ra gì trước khi lỗi?". Kubernetes không lưu log trong API. Mỗi node giữ log của các container chạy trên nó dưới dạng file, còn `kubectl logs` đọc những file đó giúp bạn. Bài này chỉ ra log nằm ở đâu và cách lấy log, kể cả khi Pod đã crash hoặc API server không chạy.
+Log trả lời một câu hỏi: chương trình đã nói gì trước khi hỏng? Trong bài này, bạn sửa một ứng dụng crash liên tục nhờ đọc log của nó. Sau đó bạn học cách chọn đúng container, đúng những dòng cần đọc, và biết phải tìm ở đâu khi `kubectl logs` không giúp được.
 
-## Từ container tới file trên node
+## Tìm lý do container crash
 
-Container ghi output ra hai stream: standard output (`stdout`) và standard error (`stderr`). Container runtime bắt cả hai stream rồi ghi vào một file trên node. Kubelet cho runtime biết phải ghi vào đâu và lo việc rotate file.
+Deployment dưới đây cố ý bị lỗi. Container của nó cần biến `DB_HOST`, nhưng chưa ai đặt biến này. Sau 20 giây, chương trình bỏ cuộc:
 
-<Figure
-  src="/images/kubernetes/official/logging-node-level.png"
-  alt="Một Pod có một application container ghi ra stdout và stderr. Container runtime ghi các stream này vào một file log trên node, và bước logrotate thực hiện rotate file đó."
-  caption="Logging ở mức node"
-  source="Kubernetes documentation: Logging Architecture"
-  sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
-/>
-
-Ứng dụng trong diagram không biết gì về file log. Nó chỉ in text ra. Vì vậy ứng dụng chạy trong container nên ghi log ra `stdout` và `stderr`, không ghi vào file bên trong container.
-
-Trên node Linux, các file nằm ở những chỗ sau:
-
-```text
-/var/log/pods/<namespace>_<pod-name>_<pod-uid>/<container-name>/<restart-count>.log
-/var/log/containers/<pod-name>_<namespace>_<container-name>-<container-id>.log
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - name: api
+        image: busybox:1.36
+        command: ["sh", "-c"]
+        args:
+        - |
+          echo "INFO api started"
+          sleep 20
+          if [ -z "$DB_HOST" ]; then
+            echo "FATAL the variable DB_HOST is not set"
+            exit 1
+          fi
+          echo "INFO connected to $DB_HOST"
+          sleep 3600
 ```
 
-- `/var/log/pods` là vị trí thật. Mỗi lần container restart sẽ có một file mới: `0.log`, rồi `1.log`, và cứ thế tiếp tục.
-- `/var/log/containers` chứa các symbolic link trỏ tới chính những file đó, tên file có kèm tên container. Các log agent thường đọc thư mục này.
+<Steps>
 
-Mỗi dòng trong file theo CRI logging format: timestamp, stream, tag và nội dung. Tag `F` nghĩa là một dòng đầy đủ, còn `P` nghĩa là một phần của một dòng dài.
+### Nhìn ra triệu chứng
 
-```text
-2026-12-25T08:15:02.417283911Z stdout F GET /healthz 200
-2026-12-25T08:15:03.020194455Z stderr F connection to db:5432 refused
+Tạo Deployment, chờ khoảng 30 giây rồi xem Pod:
+
+```bash
+kubectl apply -f api.yaml
 ```
 
-Ba quy tắc quyết định một dòng log tồn tại bao lâu:
+```bash
+kubectl get pods -l app=api
+```
 
-- **Rotation**: kubelet rotate file log khi file đạt `containerLogMaxSize` (mặc định `10Mi`) và giữ tối đa `containerLogMaxFiles` file cho mỗi container (mặc định `5`). Cả hai setting nằm trong file cấu hình của kubelet. `kubectl logs` chỉ trả về nội dung của file mới nhất.
-- **Restart**: khi một container restart, kubelet giữ lại một container đã kết thúc cùng log của nó. Bạn vẫn đọc được log của lần chạy ngay trước lần hiện tại.
-- **Xóa**: khi Pod bị xóa hoặc bị evict khỏi node, các file log của Pod cũng bị xóa theo.
+```text
+NAME                   READY   STATUS    RESTARTS      AGE
+api-6fb94bf5cf-ljpjg   1/1     Running   1 (10s ago)   32s
+```
 
-## Đọc log bằng kubectl logs
+`STATUS` trông vẫn ổn, nhưng `RESTARTS` khác 0. Container đã dừng một lần và kubelet đã start lại nó.
 
-`kubectl logs` hỏi API server, API server hỏi kubelet trên node đang chạy Pod, còn kubelet đọc file log.
+### Đọc log của lần chạy hiện tại
 
-<Diagram name="kubectl-logs-path" />
+```bash
+kubectl logs deployment/api
+```
 
-Đường đi này giải thích hai kiểu lỗi. Nếu API server không chạy, `kubectl logs` hoàn toàn không dùng được. Nếu không kết nối được tới kubelet của một node, `kubectl logs` chỉ lỗi với các Pod trên node đó.
+```text
+INFO api started
+```
 
-Hãy tạo vài object để thử các lệnh. Container `app` được viết để crash sau 30 giây:
+Lần chạy này mới bắt đầu được vài giây. Nó chưa hỏng nên log chưa cho biết gì.
+
+### Đọc log của lần chạy trước
+
+```bash
+kubectl logs deployment/api --previous
+```
+
+```text
+INFO api started
+FATAL the variable DB_HOST is not set
+```
+
+`--previous` in log của lần chạy ngay trước lần hiện tại. Dòng cuối cho biết lý do.
+
+### Sửa nguyên nhân rồi kiểm tra
+
+```bash
+kubectl set env deployment/api DB_HOST=db
+```
+
+Chờ thêm 30 giây. Pod mới phải có 0 lần restart, và log của nó phải đi tiếp qua chỗ mà lần trước bị dừng:
+
+```bash
+kubectl get pods -l app=api
+kubectl logs deployment/api
+```
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE
+api-5bd45dd596-nlj7p   1/1     Running   0          35s
+INFO api started
+INFO connected to db
+```
+
+</Steps>
+
+Thứ tự này dùng được cho mọi container bị restart: xem `RESTARTS`, đọc log với `--previous`, sửa, rồi kiểm tra log của lần chạy mới.
+
+Không phải lúc nào `--previous` cũng dùng được. Gặp một trong hai thông báo sau thì hãy đổi cách:
+
+| Thông báo của `kubectl logs --previous` | Ý nghĩa | Việc cần làm |
+| --- | --- | --- |
+| `previous terminated container "api" in pod ... not found` | Container chưa restart lần nào. | Đọc log, bỏ `--previous`. |
+| `unable to retrieve container logs` | Container vừa mới crash và lần chạy tiếp theo chưa bắt đầu. | Đọc log, bỏ `--previous`. |
+
+<Callout type="exam">
+"Tìm lý do Pod bị restart" là dạng task hay gặp. Khi chưa biết thông báo nằm ở lần chạy nào, hãy đọc log cả khi có và khi không có `--previous`. Khi task yêu cầu ghi các dòng log vào file, dùng `grep` và `>`, ví dụ `kubectl logs web | grep ERROR > /opt/web-errors.txt`, rồi kiểm tra file bằng `cat`.
+</Callout>
+
+## Chọn container và chọn dòng
+
+Một Pod có thể có nhiều container, và mỗi container có log riêng. Pod dưới đây có một init container và hai container thường:
 
 ```yaml title="web.yaml"
 apiVersion: v1
@@ -67,165 +139,183 @@ spec:
   containers:
   - name: app
     image: busybox:1.36
-    command: ["sh", "-c", "echo INFO app started; sleep 30; echo FATAL lost the database; exit 1"]
+    command: ["sh", "-c", "while true; do echo INFO request served; sleep 2; done"]
   - name: sidecar
     image: busybox:1.36
-    command: ["sh", "-c", "while true; do echo INFO shipping logs; sleep 5; done"]
+    command: ["sh", "-c", "while true; do echo INFO files copied; sleep 5; done"]
 ```
 
 ```bash
 kubectl apply -f web.yaml
-kubectl create deployment web --image=nginx:1.29
-kubectl create job backup --image=busybox:1.36 -- echo backup done
 kubectl wait --for=condition=Ready pod/web --timeout=60s
-```
-
-```bash
-# Một Pod. kubectl dùng container mặc định và in ra tên của nó
 kubectl logs web
-
-# Một container trong Pod có nhiều container
-kubectl logs web -c sidecar
-
-# Mọi container của Pod, mỗi dòng có ghi nguồn
-kubectl logs web --all-containers --prefix
-
-# Theo dõi các dòng mới, giống tail -f. Dừng bằng Ctrl+C
-kubectl logs web -c sidecar -f
-
-# Chỉ lấy các dòng gần đây
-kubectl logs web --tail=20
-kubectl logs web --since=10m
-
-# Thêm thời gian vào mỗi dòng
-kubectl logs web --timestamps
-
-# Mọi Pod có cùng một label
-kubectl logs -l app=web --all-containers --prefix
-
-# Một Pod được chọn từ Deployment hoặc Job
-kubectl logs deployment/web
-kubectl logs job/backup
 ```
 
-| Flag | Tác dụng |
-| --- | --- |
-| `-c`, `--container` | Chọn một container. Nếu không có flag này, kubectl dùng container mặc định của Pod. |
-| `--all-containers` | In log của mọi container trong Pod. |
-| `-f`, `--follow` | Stream các dòng mới cho tới khi bạn nhấn Ctrl+C. |
-| `-p`, `--previous` | In log của instance trước đó của container. |
-| `--since`, `--since-time` | Chỉ lấy các dòng trong một khoảng thời gian gần nhất (`5s`, `2m`, `3h`) hoặc sau một thời điểm theo RFC 3339. |
-| `--tail` | Chỉ lấy N dòng cuối. Mặc định là mọi dòng, hoặc 10 dòng cho mỗi container khi bạn dùng selector. Khi đó hãy thêm `--tail=-1` để lấy mọi dòng. |
-| `--timestamps` | Thêm timestamp vào mỗi dòng. |
-| `-l`, `--selector` | Chọn Pod theo label. |
-| `--prefix` | Thêm tên Pod và tên container vào đầu mỗi dòng. |
+```text
+Defaulted container "app" out of: app, sidecar, init-db (init)
+INFO request served
+```
 
-Với `deployment/web`, kubectl chọn một Pod của Deployment và cho bạn biết đó là Pod nào. Thêm `--all-pods` để đọc mọi Pod của Deployment. Khi bạn follow log bằng selector, kubectl báo lỗi và dừng nếu có hơn 5 container cần follow. Muốn tăng giới hạn này, hãy dùng `--max-log-requests`.
-
-### Init container và container đã crash
-
-Với `kubectl logs`, init container cũng là một container như mọi container khác. Chỉ định nó bằng `-c`:
+Khi bạn không ghi tên container, `kubectl` lấy container thường đầu tiên và liệt kê các container còn lại. Muốn đọc container khác thì thêm `-c`. Với init container cũng làm như vậy:
 
 ```bash
 kubectl logs web -c init-db
 ```
 
-Container bị crash sẽ được kubelet restart. Nếu không thêm flag, `kubectl logs` hiển thị instance mới, mà instance này thường chưa có dòng nào hữu ích. Nguyên nhân crash nằm ở instance ngay trước đó:
+Khi chưa biết thông báo nằm ở container nào, hãy in log của tất cả. `--prefix` ghi nguồn vào đầu mỗi dòng, còn `--tail=1` chỉ lấy dòng cuối:
 
 ```bash
-kubectl logs web -c app --previous
+kubectl logs web --all-containers --prefix --tail=1
 ```
 
-<Callout type="exam">
-Pod ở trạng thái `CrashLoopBackOff` là task hay gặp trong kỳ thi. Dùng `kubectl logs <pod> -c <container> --previous` để đọc output của lần chạy đã crash. Nếu task yêu cầu lưu các dòng log, hãy redirect output vào đúng file mà task nêu, ví dụ `kubectl logs web | grep ERROR > /opt/web-errors.txt`, rồi kiểm tra file bằng `cat`.
-</Callout>
+```text
+[pod/web/init-db] INFO database is ready
+[pod/web/app] INFO request served
+[pod/web/sidecar] INFO files copied
+```
+
+Những flag sau đủ cho hầu hết các task:
+
+| Flag | Tác dụng |
+| --- | --- |
+| `-c sidecar` | Một container của Pod |
+| `--all-containers` | Mọi container của Pod |
+| `--prefix` | Tên Pod và tên container ở đầu mỗi dòng |
+| `--previous`, `-p` | Lần chạy ngay trước lần hiện tại |
+| `--tail=20` | Chỉ 20 dòng cuối |
+| `--since=10m` | Chỉ các dòng của 10 phút gần nhất |
+| `--timestamps` | Thời gian ở đầu mỗi dòng |
+| `-f` | In tiếp các dòng mới cho tới khi bạn nhấn Ctrl+C |
+| `-l app=web` | Mọi Pod có label này |
+
+Có hai giá trị mặc định dễ làm bạn đọc sót dòng:
+
+- Với `-l`, `kubectl` chỉ in 10 dòng cuối của mỗi container. Thêm `--tail=-1` để lấy mọi dòng.
+- Với `deployment/api`, `kubectl` chỉ đọc một Pod của Deployment. Thêm `--all-pods` để đọc mọi Pod.
+
+## Log được lưu ở đâu
+
+Kubernetes không giữ log trong API. Log là các file nằm trên node.
+
+<Diagram name="kubectl-logs-path" />
+
+Container ghi ra standard output (`stdout`) và standard error (`stderr`). Container runtime nhận cả hai rồi ghi vào một file. `kubectl logs` hỏi API server, API server hỏi kubelet trên node đang chạy Pod, còn kubelet đọc file đó.
+
+Hãy xem file của container `app`. Trên cluster kind, mỗi node là một container của Docker, nên `docker exec` chạy được lệnh trên node:
+
+```bash
+NODE=$(kubectl get pod web -o jsonpath='{.spec.nodeName}')
+docker exec $NODE sh -c 'tail -n 1 /var/log/pods/default_web_*/app/0.log'
+```
+
+```text
+2026-12-26T08:27:54.687507702Z stdout F INFO request served
+```
+
+- Đường dẫn gồm namespace, tên Pod, ID riêng của Pod và tên container.
+- Số trong tên file đếm số lần restart. Sau lần restart đầu tiên, kubelet dùng file `1.log`.
+- Mỗi dòng có thời gian, tên stream và nội dung. `F` là một dòng đầy đủ, `P` là một phần của một dòng rất dài.
+
+Thư mục `/var/log/containers` chứa các link trỏ tới chính những file đó. Tên link có kèm tên container, nên tìm ở thư mục này dễ hơn.
+
+Hiểu các file này, bạn biết `kubectl logs` làm được gì và không làm được gì:
+
+| Chuyện xảy ra | Ảnh hưởng tới log |
+| --- | --- |
+| API server không chạy | `kubectl logs` lỗi với mọi Pod. |
+| Kubelet của một node không trả lời | `kubectl logs` lỗi với các Pod trên node đó. |
+| File đạt 10 MiB | Kubelet mở file mới và giữ tối đa 5 file. `kubectl logs` chỉ đọc file mới nhất. |
+| Container restart | Log của lần chạy ngay trước vẫn còn, các lần cũ hơn bị xóa. |
+| Pod bị xóa hoặc bị evict | Mọi file log của Pod bị xóa. |
+
+Hai giới hạn trên là setting `containerLogMaxSize` và `containerLogMaxFiles` trong cấu hình của kubelet.
 
 ## Log của các component trong cluster
 
-Nơi một component ghi log phụ thuộc vào cách component đó chạy.
+Muốn biết log của một component nằm ở đâu, hãy xem component đó chạy bằng cách nào:
 
-| Component | Cách chạy | Đọc log ở đâu |
+| Component | Chạy dưới dạng | Log |
 | --- | --- | --- |
-| `kube-apiserver`, `etcd`, `kube-scheduler`, `kube-controller-manager` | Static Pod (trên cluster dựng bằng kubeadm) | `kubectl logs -n kube-system <pod>`, hoặc các file trong `/var/log/pods` |
-| CoreDNS, `kube-proxy`, CNI plugin | Deployment hoặc DaemonSet trong `kube-system` | `kubectl logs -n kube-system <pod>` |
-| `kubelet` | systemd service | `journalctl -u kubelet` |
-| Container runtime (containerd) | systemd service | `journalctl -u containerd` |
+| `kube-apiserver`, `etcd`, `kube-scheduler`, `kube-controller-manager` | Static Pod | `kubectl logs -n kube-system` |
+| CoreDNS, `kube-proxy`, CNI plugin | Pod của Deployment hoặc DaemonSet | `kubectl logs -n` kèm namespace của nó |
+| `kubelet` | systemd service | `journalctl -u kubelet` trên node |
+| containerd | systemd service | `journalctl -u containerd` trên node |
 
-Tên các Pod của control plane kết thúc bằng tên node. Ví dụ này dùng node `cp1` của cluster kubeadm. Trên cluster kind, tên của Pod đầu tiên là `kube-apiserver-kind-control-plane`:
-
-```bash
-kubectl logs -n kube-system kube-apiserver-cp1 --tail=50
-kubectl logs -n kube-system -l component=kube-scheduler
-```
-
-Kubelet và container runtime không phải là container. Trên node dùng systemd, chúng ghi log vào journal. Chạy các lệnh sau bằng quyền root ngay trên node. Với cluster kind, `docker exec -it kind-control-plane bash` mở một root shell trên node:
+Tên của static Pod kết thúc bằng tên node. Trên cluster kind:
 
 ```bash
-# Các dòng cuối trong log của kubelet
-journalctl -u kubelet -n 50 --no-pager
-
-# Theo dõi log của kubelet
-journalctl -u kubelet -f
-
-# Log của container runtime trong 10 phút gần nhất
-journalctl -u containerd --since "10 minutes ago"
+kubectl logs -n kube-system kube-scheduler-kind-control-plane --tail=3
+kubectl logs -n kube-system -l component=kube-scheduler --tail=3
 ```
+
+Kubelet và containerd không phải là container, nên bạn đọc log của chúng ngay trên node. `-n` giới hạn số dòng, còn `--since` giới hạn thời gian:
+
+```bash
+docker exec kind-worker journalctl -u kubelet -n 5 --no-pager
+docker exec kind-worker journalctl -u containerd --since "10 minutes ago" --no-pager | tail -n 5
+```
+
+Với máy thật, hãy vào máy bằng `ssh` rồi chạy các lệnh `journalctl` này kèm `sudo`.
 
 ### Khi API server không chạy
 
-Không có API server thì không dùng được `kubectl logs`. Các container và file log của chúng vẫn còn trên node. Hãy SSH vào node, chuyển sang root bằng `sudo -i`, rồi hỏi container runtime bằng `crictl`:
+Không có API server thì không dùng được `kubectl logs`. Container và file log vẫn còn trên node, vì vậy hãy hỏi container runtime bằng `crictl`. `ps -a` liệt kê cả những container đã dừng. Lấy ID ở cột đầu tiên đưa vào lệnh thứ hai:
 
 ```bash
-# Mọi container, kể cả những container đã exit
-crictl ps -a
-
-# Log của một container theo ID
-crictl logs --tail=50 87d3992f84f74
+docker exec kind-control-plane crictl ps -a --name kube-scheduler
+docker exec kind-control-plane crictl logs --tail=5 <container-id>
 ```
 
-Bạn cũng có thể đọc các file trong `/var/log/pods` bằng `tail` hoặc `less`. Bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) dùng cách này để sửa một control plane bị hỏng.
+Bài [Troubleshoot component của cluster](/learn/kubernetes/troubleshooting/troubleshoot-cluster-components) dùng các lệnh này để sửa một control plane bị hỏng.
 
-## Event không phải là log
+## Khi không có log: event
 
-Log là output của một chương trình. **Event** là một bản ghi ngắn trong API về việc cluster đã làm gì với một object: scheduler gán Pod vào node, kubelet pull image, một probe thất bại, một container bị kill. Khi container chưa từng start thì nó không có log, và event là nguồn thông tin duy nhất.
+Container chưa từng start thì không có log. Hãy thử với một image tag không tồn tại, và chờ vài giây sau lệnh đầu tiên:
 
 ```bash
-# Event của namespace hiện tại
+kubectl run typo --image=nginx:1.29-typo
+```
+
+```bash
+kubectl logs typo
+kubectl events --for pod/typo --types=Warning
+```
+
+```text
+Error from server (BadRequest): container "typo" in pod "typo" is waiting to start: image can't be pulled
+LAST SEEN   TYPE      REASON   OBJECT     MESSAGE
+7s          Warning   Failed   Pod/typo   Failed to pull image "nginx:1.29-typo": ... docker.io/library/nginx:1.29-typo: not found
+7s          Warning   Failed   Pod/typo   Error: ErrImagePull
+7s          Warning   Failed   Pod/typo   Error: ImagePullBackOff
+```
+
+Lệnh đọc log không có gì để in. **Event** thì cho biết lý do. Log là điều chương trình nói ra. Event là điều cluster đã làm với một object: chọn node, pull image hoặc kill container.
+
+```bash
+# Mọi event của namespace
 kubectl events
 
-# Event của một object
-kubectl events --for pod/web
-
 # Chỉ lấy warning, ở mọi namespace
-kubectl events --types=Warning -A
+kubectl events -A --types=Warning
 
 # Lệnh cũ hơn, sắp xếp theo thời gian
 kubectl get events --sort-by=.metadata.creationTimestamp
 ```
 
-`kubectl describe pod web` in các event của Pod ở cuối output. Mặc định API server giữ event trong một giờ (flag `--event-ttl`), vì vậy hãy xem event càng sớm càng tốt sau khi sự cố xảy ra.
+`kubectl describe pod` cũng in các event này ở cuối output. API server xóa event sau một giờ, vì vậy hãy xem sớm.
 
-Xóa các object của phần ví dụ:
+Xóa các ví dụ:
 
 ```bash
-kubectl delete pod/web deployment/web job/backup
+kubectl delete deployment api
+kubectl delete pod web typo
 ```
 
-## Logging ở mức cluster
+## Giữ log sau khi Pod đã mất
 
-Log trên node biến mất khi Pod bị xóa hoặc khi node hỏng. Kubernetes không có sẵn nơi lưu trữ log. Với cluster production, bạn thêm một logging backend và gửi log về đó. Thiết kế phổ biến nhất là chạy một logging agent trên mỗi node:
+File log mất theo Pod hoặc theo node. Vì vậy hãy lưu log trước khi xóa một Pod đang lỗi. Cluster production gửi mọi log về một hệ thống riêng. Một **logging agent**, thường là [DaemonSet](/learn/kubernetes/workloads/daemonsets), đọc các file trên từng node rồi gửi về đó. Kubernetes không có sẵn hệ thống này.
 
-<Figure
-  src="/images/kubernetes/official/logging-with-node-agent.png"
-  alt="Các Pod trên một node ghi ra stdout và stderr. File log được lưu trên node. Một Pod logging agent trên cùng node đọc các file log và gửi chúng tới logging backend."
-  caption="Logging ở mức cluster với logging agent trên node"
-  source="Kubernetes documentation: Logging Architecture"
-  sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
-/>
-
-Agent chạy dưới dạng [DaemonSet](/learn/kubernetes/workloads/daemonsets), đọc file của mọi container trên node của nó rồi đẩy về backend. Ứng dụng không cần thay đổi gì.
-
-Một số ứng dụng không ghi được ra `stdout`. Chúng ghi vào file bên trong container. Streaming sidecar giải quyết trường hợp này:
+Cách này chỉ dùng được với nội dung mà container ghi ra `stdout` hoặc `stderr`. Một số ứng dụng lại ghi vào file bên trong container. Khi đó hãy dùng **streaming sidecar**:
 
 <Figure
   src="/images/kubernetes/official/logging-with-streaming-sidecar.png"
@@ -235,13 +325,7 @@ Một số ứng dụng không ghi được ra `stdout`. Chúng ghi vào file b�
   sourceUrl="https://kubernetes.io/docs/concepts/cluster-administration/logging/"
 />
 
-Sidecar đọc file log từ một volume dùng chung rồi in ra `stdout` của chính nó. Từ đó, log lại đi theo đường thông thường, và `kubectl logs <pod> -c <sidecar>` cũng dùng được. Muốn thêm một sidecar như vậy vào Deployment có sẵn, bạn thay đổi ba chỗ trong Pod template: một volume `emptyDir`, mount volume này vào container của ứng dụng, và sidecar trong `initContainers` với `restartPolicy: Always`. Đây là một task điển hình trong kỳ thi. Bài [Pod nhiều container](/learn/kubernetes/workloads/multi-container-pods) có manifest và lab cho việc này.
-
-Còn có hai thiết kế khác: sidecar chạy một logging agent đầy đủ, và ứng dụng tự đẩy log thẳng về backend. Trong cả hai trường hợp, `kubectl logs` không hiển thị các log đó vì kubelet không xử lý chúng.
-
-<Callout type="warning" title="Log mất cùng với Pod">
-Hãy lưu log trước khi bạn xóa một Pod đang lỗi hoặc rollout version mới. Khi Pod đã mất, `kubectl logs` không còn gì để đọc, trừ khi logging backend có giữ một bản sao.
-</Callout>
+Ứng dụng và sidecar dùng chung một volume. Sidecar đọc file từ volume này rồi in ra `stdout` của chính nó. Từ đó `kubectl logs <pod> -c <sidecar>` dùng được như bình thường. Thêm một sidecar như vậy vào Deployment là task điển hình trong kỳ thi. Bài [Pod nhiều container](/learn/kubernetes/workloads/multi-container-pods) có manifest và lab cho việc này.
 
 ## Thực hành
 
@@ -365,8 +449,8 @@ kubectl delete namespace demo
 
 ## Tóm tắt
 
-- Container ghi ra `stdout` và `stderr`. Container runtime lưu các stream này vào file trong `/var/log/pods` trên node, còn kubelet rotate các file đó.
-- `kubectl logs` đọc những file này thông qua API server và kubelet. Dùng `-c` để chọn container, `--previous` cho lần chạy đã crash, `-l` kèm `--prefix` cho nhiều Pod.
-- Các static Pod của control plane có log như mọi Pod khác. Kubelet và container runtime ghi log vào systemd journal: `journalctl -u kubelet`.
-- Khi API server không chạy, hãy dùng `crictl ps -a` và `crictl logs` ngay trên node.
-- Event cho biết cluster đã làm gì với một object. Mặc định event tồn tại một giờ. Đọc event bằng `kubectl events --for` hoặc `kubectl describe`.
+- Container bị restart: xem `RESTARTS`, đọc `kubectl logs --previous`, sửa nguyên nhân rồi kiểm tra log của lần chạy mới.
+- Chọn bằng `-c`, `--all-containers` hoặc `-l`. Rút gọn bằng `--tail` và `--since`. Thêm `--prefix` để biết mỗi dòng đến từ đâu.
+- Log là các file trong `/var/log/pods` trên node. Pod bị xóa thì file cũng bị xóa.
+- Kubelet và containerd ghi log vào systemd journal: `journalctl -u kubelet`. Khi API server không chạy, dùng `crictl ps -a` và `crictl logs`.
+- Container chưa từng start thì không có log. Hãy đọc event bằng `kubectl events --for` hoặc `kubectl describe`.
