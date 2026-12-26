@@ -1,55 +1,32 @@
 ---
 title: PersistentVolumes and PersistentVolumeClaims
-description: Keep data beyond the life of a Pod. Create PersistentVolumes, claim them with PersistentVolumeClaims, and learn binding rules, access modes, and reclaim policies.
+description: Keep data longer than the life of a Pod. Create a PersistentVolume, ask for storage with a PersistentVolumeClaim, and know what happens to the data after a delete.
 ---
 
-An `emptyDir` volume is deleted with its Pod. Data that must stay, such as database files, needs storage with its own life cycle. Kubernetes splits this job into two objects. A **PersistentVolume** (PV) describes a piece of real storage. A **PersistentVolumeClaim** (PVC) asks for storage.
+When you delete a Pod, its `emptyDir` volumes are gone too. The data of a database must stay, also when a new Pod replaces the old one. So Kubernetes separates storage from the Pod with two objects:
+
+- A **PersistentVolume** (PV) describes a piece of real storage: where it is and how large it is. A PV belongs to the whole cluster.
+- A **PersistentVolumeClaim** (PVC) is a request for storage: how much the application needs. A PVC is in one namespace.
+
+In this lesson you create a PV, a PVC, and a Pod. Then you delete them one by one and see whether the data stays or not.
 
 ## Two objects, two roles
 
-| | PersistentVolume | PersistentVolumeClaim |
-| --- | --- | --- |
-| Scope | Cluster | Namespace |
-| Created by | A cluster administrator or a provisioner | The user who runs the application |
-| Content | Where the storage is: an NFS server, a CSI volume ID, a path on a node | What the application needs: size, access mode, class |
-
-The Pod only names the claim. It does not know which storage is behind it, so the same Pod manifest works in every cluster.
+Think of a hotel. A PV is a real room, and a PVC is a booking form. The guest only writes down the size of the room, and the front desk picks a room that fits. In the cluster, a controller of the control plane does the work of the front desk: it joins each PVC with exactly one PV. This step is called **binding**.
 
 <Diagram name="pod-to-storage" />
 
-## Life cycle of a volume and a claim
-
-<Steps>
-
-### Provisioning
-
-With static provisioning, an administrator creates each PV by hand, as in this lesson. With dynamic provisioning, a StorageClass creates the PV when a claim arrives. See [StorageClasses and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning).
-
-### Binding
-
-A controller in the control plane finds a PV that satisfies the new claim and binds the two. The claim stays `Pending` until a matching PV exists.
-
-### Using
-
-A Pod in the namespace of the claim lists the claim under `volumes`. The kubelet mounts the storage into the containers.
-
-### Reclaiming
-
-When the user deletes the PVC, the reclaim policy of the PV decides what happens to the PV and its data.
-
-</Steps>
-
-A PV shows where it is in this cycle in its `STATUS` column:
-
-<Diagram name="pv-phases" />
-
-A `Released` PV has lost its claim, but the cluster has not reclaimed the storage, so no other claim can bind to it. A PVC is `Pending`, `Bound`, or `Lost`. `Lost` means that the PV behind the claim no longer exists.
+Usually the cluster administrator creates the PV, and the person who deploys the application creates the PVC. The Pod only names the claim. It does not need to know where the storage is.
 
 ## Create a PV, a PVC, and a Pod
 
-The PV below uses a directory of a node. That is enough to practice with one Pod.
+<Steps>
 
-```yaml title="pv.yaml"
+### Create the PV
+
+This PV is a 2Gi directory on the node `kind-worker`. On another cluster, replace `kind-worker` with the name of one of your worker nodes.
+
+```yaml title="pv.yaml" {15-22}
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -57,17 +34,43 @@ metadata:
 spec:
   capacity:
     storage: 2Gi
-  volumeMode: Filesystem
   accessModes:
     - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
   storageClassName: manual
+  persistentVolumeReclaimPolicy: Retain
   hostPath:
     path: /mnt/data
     type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-worker
 ```
 
-The claim asks for 1Gi of the class `manual`:
+| Field | Meaning |
+| --- | --- |
+| `accessModes` | `ReadWriteOnce` means that one node at a time can read and write. |
+| `storageClassName` | The name of a kind of storage. Here you choose the name yourself. The claim must use the same name. |
+| `persistentVolumeReclaimPolicy` | `Retain` means that the PV is kept after the claim is deleted. |
+| `hostPath` | The real storage: the directory `/mnt/data` on the node. |
+| `nodeAffinity` | Only the node `kind-worker` can use this PV. |
+
+Why does the PV need `nodeAffinity`? The directory is on one node only, and the scheduler does not know this by itself. With this field, the scheduler puts every Pod that uses the PV on `kind-worker`. Without it, a Pod can run on another node and see an empty directory.
+
+```bash
+kubectl apply -f pv.yaml
+kubectl get pv pv-data
+```
+
+The column `STATUS` says `Available`: no claim uses the PV yet. The column `VOLUMEATTRIBUTESCLASS` belongs to a rare feature, and you can ignore it.
+
+### Create the PVC
+
+The claim is in the namespace of the application. It asks for 1Gi of the kind `manual`:
 
 ```yaml title="pvc.yaml"
 apiVersion: v1
@@ -84,9 +87,25 @@ spec:
       storage: 1Gi
 ```
 
-The Pod uses the claim as a volume:
+```bash
+kubectl create namespace demo
+kubectl apply -f pvc.yaml
+kubectl wait -n demo --for=jsonpath='{.status.phase}'=Bound pvc/data --timeout=60s
+kubectl get pvc data -n demo
+```
 
-```yaml title="pod.yaml"
+```text
+NAME   STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data   Bound    pv-data   2Gi        RWO            manual         <unset>                 1s
+```
+
+The claim is `Bound` to `pv-data`. You asked for 1Gi, but the column `CAPACITY` says 2Gi, because a claim always gets the whole PV. No other claim can use the rest.
+
+### Use the claim in a Pod
+
+In the Pod, the claim is a volume of the type `persistentVolumeClaim`:
+
+```yaml title="pod.yaml" {13-16}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -105,233 +124,166 @@ spec:
         claimName: data
 ```
 
+Write a file to the volume, delete the Pod, and create the Pod again:
+
 ```bash
-kubectl create namespace demo
-kubectl apply -f pv.yaml -f pvc.yaml -f pod.yaml
+kubectl apply -f pod.yaml
 kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
-kubectl get pv,pvc -n demo
+kubectl exec -n demo app -- sh -c 'echo "order 1" > /usr/share/nginx/html/orders.txt'
+kubectl delete pod app -n demo
+kubectl apply -f pod.yaml
+kubectl wait -n demo --for=condition=Ready pod/app --timeout=120s
+kubectl exec -n demo app -- cat /usr/share/nginx/html/orders.txt
 ```
 
-```text
-NAME                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
-persistentvolume/pv-data   2Gi        RWO            Retain           Bound    demo/data   manual         <unset>                          20s
+The last command prints `order 1`. The Pod is new, but the data is the old data.
 
-NAME                         STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
-persistentvolumeclaim/data   Bound    pv-data   2Gi        RWO            manual         <unset>                 15s
-```
+</Steps>
 
-The claim asked for 1Gi and shows 2Gi. A claim always gets the whole PV, and no other claim can use the rest. The next lesson explains the column `VOLUMEATTRIBUTESCLASS`.
+## What happens when you delete the claim
 
-<Callout type="note">
-A `hostPath` PV is for tests on a single node. With several nodes, the scheduler does not know which node holds the directory, so a new Pod can start on another node and see an empty directory. Use a `local` PV, shown below, or network storage.
-</Callout>
-
-### Use a claim in a Deployment
-
-In a Deployment, the volume with the claim is in the Pod template:
-
-```yaml
-spec:
-  template:
-    spec:
-      containers:
-        - name: web
-          volumeMounts:
-            - name: data
-              mountPath: /usr/share/nginx/html
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: data
-```
-
-`kubectl describe pvc <name>` lists the Pods that use a claim under `Used By`.
-
-All replicas share this one claim. With the access mode `ReadWriteOnce`, the Pods must run on the same node. If each Pod needs its own claim, use a [StatefulSet](/learn/kubernetes/workloads/statefulsets).
-
-## Binding rules
-
-A claim binds to a PV only when all of these match:
-
-- **Class**: `storageClassName` is the same on both objects.
-- **Access modes**: the PV offers every mode that the claim asks for.
-- **Capacity**: the PV is at least as large as the request.
-- **Volume mode**: both use `Filesystem` or both use `Block`. `Filesystem` is the default and mounts the volume as a directory. `Block` gives the container the raw disk, and you rarely need it.
-- **Selector**: if the claim has a `selector`, the labels of the PV match it.
-- **State**: the PV is `Available`.
-
-A binding is exclusive and one to one. If several PVs match, the control plane takes the smallest one that is large enough. If no PV matches, the claim waits until one appears.
-
-### Empty class, no class, and a class name
-
-The value of `storageClassName` on a claim has three cases:
-
-| Claim | Result |
-| --- | --- |
-| `storageClassName: manual` | Binds only to a PV with the class `manual`. For static binding, the name only has to be the same on both objects. A StorageClass object named `manual` is not needed. |
-| `storageClassName: ""` | Binds only to a PV without a class. Dynamic provisioning is off for this claim. |
-| Field not set | The cluster sets the default StorageClass on the claim, if there is one. The claim then gets a new volume from dynamic provisioning. |
-
-In a cluster with a default StorageClass, a claim without the field does not bind to your hand-made PV. Set `storageClassName: ""` on both objects, or use the same class name on both.
-
-### Bind to one specific PV
-
-Set `volumeName` on the claim to ask for one PV by name. The control plane still checks class, access modes, and size. To stop other claims from taking the PV first, reserve it with `claimRef` on the PV:
-
-```yaml
-spec:
-  claimRef:
-    name: data
-    namespace: demo
-```
-
-## Access modes
-
-| Mode | Short | Meaning |
-| --- | --- | --- |
-| `ReadWriteOnce` | RWO | One node can mount the volume read-write. Several Pods on that node can use it. |
-| `ReadOnlyMany` | ROX | Many nodes can mount the volume read-only. |
-| `ReadWriteMany` | RWX | Many nodes can mount the volume read-write. |
-| `ReadWriteOncePod` | RWOP | One Pod in the whole cluster can use the volume. Only CSI volumes support this mode. |
-
-Which modes work depends on the storage. The documentation lists only RWO for `hostPath`, and RWO, ROX, and RWX for NFS. With CSI, it depends on the driver.
-
-The API server does not check if a mode fits the storage. If a task asks for a `hostPath` PV with `ReadWriteMany`, write exactly that. The PV is created and binds as usual.
-
-Access modes are a matching rule. They do not write-protect the storage after the mount. The exception is RWOP, which Kubernetes enforces.
-
-## Reclaim policies
-
-The field `persistentVolumeReclaimPolicy` says what happens after the claim is deleted.
-
-| Policy | Effect | Default for |
-| --- | --- | --- |
-| `Retain` | The PV becomes `Released`. The PV and the data stay until an administrator handles them. | PVs that you create by hand |
-| `Delete` | Kubernetes deletes the PV object and the storage behind it. | PVs from dynamic provisioning |
-| `Recycle` | Deprecated. Use dynamic provisioning. | |
-
-You can change the policy of an existing PV at any time, for example to keep a volume that would be deleted:
-
-```bash
-kubectl patch pv pv-data -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-```
-
-A `Released` PV still holds the data and the reference to the old claim. To use the storage again, you have two ways:
-
-- Delete the PV, clean the data on the storage, and create a new PV for it.
-- Keep the data and remove the old reference. The PV becomes `Available` again:
-
-```bash
-kubectl patch pv pv-data --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
-```
-
-<Callout type="warning" title="The next claim sees the old data">
-Kubernetes does not clean a `Released` volume. If you remove `claimRef` without a cleanup, the next claim that binds to this PV can read everything that the previous owner wrote.
-</Callout>
-
-## Protection of storage in use
-
-Kubernetes does not remove a PVC that a Pod uses, or a PV that is bound to a claim. The finalizers `kubernetes.io/pvc-protection` and `kubernetes.io/pv-protection` hold the objects back.
+Try to delete the claim while the Pod still uses it. With `--wait=false`, the command does not wait:
 
 ```bash
 kubectl delete pvc data -n demo --wait=false
 kubectl get pvc data -n demo
 ```
 
-The claim shows the status `Terminating` and the Pod keeps its data. The claim disappears when the last Pod that uses it is gone. Do not remove these finalizers by hand.
+The claim shows `Terminating`, but it does not disappear, and the Pod reads and writes as before. The finalizer `kubernetes.io/pvc-protection` keeps the claim until no Pod uses it. A bound PV is protected in the same way. Do not remove these finalizers by hand.
 
-Delete the Pod to see this: the claim is gone and the PV is `Released`. Then remove the other example objects, because later labs use the same names:
+When you delete the Pod, the claim disappears too:
 
 ```bash
 kubectl delete pod app -n demo
-kubectl get pv,pvc -n demo
+kubectl get pvc -n demo
+kubectl get pv pv-data
+```
+
+```text
+No resources found in demo namespace.
+NAME      CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-data   2Gi        RWO            Retain           Released   demo/data   manual         <unset>                          60s
+```
+
+The PV is still there, and the file `orders.txt` is still on the node. But the PV is now `Released`, not `Available`. The guest has left, but the room is not cleaned yet. The PV remembers the old claim in the field `claimRef`, so no other claim can bind to it.
+
+<Diagram name="pv-phases" />
+
+### Use a Released PV again
+
+To let a new claim bind to this PV, remove `claimRef`. The PV becomes `Available` again:
+
+```bash
+kubectl patch pv pv-data --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+kubectl get pv pv-data
+```
+
+<Callout type="warning" title="A new claim can read the old data">
+Kubernetes does not delete the data of a `Released` PV. The new claim can read everything that the previous owner wrote. If you do not want this, delete the data on the storage before you remove `claimRef`.
+</Callout>
+
+### Retain or Delete
+
+The reclaim policy of the PV decides whether the data stays after the claim is deleted:
+
+- `Retain`: the PV becomes `Released`, and **the data stays**. This is the default for PVs that you create by hand.
+- `Delete`: Kubernetes deletes the PV and the real storage, and **the data is gone**. This is the default for PVs that the cluster creates, as in the next lesson. A `hostPath` PV is an exception: Kubernetes cannot delete a directory like `/mnt/data`, so the PV becomes `Failed` and the files stay on the node.
+
+You can change the policy of a PV at any time. To keep the data before you delete a claim, run `kubectl patch pv <name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`.
+
+Delete the example objects:
+
+```bash
 kubectl delete pv pv-data
 kubectl delete namespace demo
 ```
 
-## Local volumes and node affinity
+## Which PV a claim binds to
 
-A `local` PV is a disk, a partition, or a directory on one node. It must have a `nodeAffinity`. The scheduler reads it and places every Pod that uses the PV on that node.
+The control plane compares the claim with every `Available` PV. Every row of this table must match:
 
-```yaml title="local-pv.yaml"
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: pv-local
-spec:
-  capacity:
-    storage: 10Gi
-  accessModes:
-    - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-storage
-  local:
-    path: /mnt/disks/ssd1
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - worker1
-```
-
-Other PV types accept the field `nodeAffinity` too, but do not need it. When you add it to a `hostPath` PV, every Pod that uses the PV also runs on the node that has the directory. The first lab needs this.
-
-The path of a local volume must already exist on the node. Local volumes have no dynamic provisioning, so you create each PV by hand. If the node fails, the Pod cannot run anywhere else.
-
-### NFS volumes
-
-For network storage such as NFS, use `nfs` in place of `local` and `nodeAffinity`. Every node can reach the server, so the PV needs no `nodeAffinity`:
-
-```yaml
-spec:
-  accessModes:
-    - ReadWriteMany
-  nfs:
-    server: 10.0.0.50
-    path: /exports/data
-```
-
-## Why a claim stays Pending
-
-Run `kubectl describe pvc <name>` and read the events.
-
-| Event message | Cause | Fix |
+| Field | Rule | Example that does not match |
 | --- | --- | --- |
-| `no persistent volumes available for this claim and no storage class is set` | No `Available` PV matches the class, size, access modes, or volume mode. | Compare the PVC with `kubectl get pv`. Create a matching PV, or create the claim again with the right values. |
-| `storageclass.storage.k8s.io "manual" not found` | No PV of this class matches, and no StorageClass with this name can create one. | Create a matching PV, or create the claim again with the right class name. |
-| `volume "pv-data" already bound to a different claim.` | `volumeName` points to a PV that has a `claimRef` to another claim. This includes a `Released` PV. | Remove the old `claimRef` or choose another PV. |
-| `waiting for first consumer to be created before binding` | The StorageClass delays binding. This is normal. | Create the Pod that uses the claim. |
+| `storageClassName` | Exactly the same on both sides | The PV has `manual`, the claim has `manuel` |
+| `accessModes` | The PV has every mode that the claim asks for | The PV has `ReadWriteOnce`, the claim asks for `ReadWriteMany` |
+| Size | The PV is as large as the request or larger | The PV has 1Gi, the claim asks for 2Gi |
+| `volumeMode` | The same on both sides, `Filesystem` by default | The PV is `Block`, a raw disk, and the claim is `Filesystem` |
 
-A Pod that uses a `Pending` claim is `Pending` too, with the event `pod has unbound immediate PersistentVolumeClaims`. The event `node(s) didn't match PersistentVolume's node affinity` means that the PV is tied to a node where the Pod cannot run.
+If several PVs match, the control plane takes the smallest one that is large enough. If no PV matches, the claim stays `Pending` until a matching PV appears.
+
+To choose exactly one PV, write its name into `volumeName` under `spec` of the claim. The rules of the table still apply. A claim can also choose PVs by label with the field `selector`.
+
+### Three ways to write storageClassName
+
+The field `storageClassName` of a claim has three cases:
+
+| In the claim | Result |
+| --- | --- |
+| `storageClassName: manual` | Binds only to a PV with the class `manual`. |
+| `storageClassName: ""` | Binds only to a PV without a class. |
+| The field is missing | The cluster fills in its own default class, the default StorageClass. |
+
+The last case often causes problems. The kind cluster has a default StorageClass, so a claim without `storageClassName` does not bind to a PV that you created by hand. It gets a new volume, as the next lesson explains.
+
+For a PV that you create by hand, the class name only has to be the same on both sides. The cluster does not need a StorageClass object named `manual`.
+
+## Access modes
+
+| Mode | Short | Who can use the volume |
+| --- | --- | --- |
+| `ReadWriteOnce` | RWO | One node, read and write |
+| `ReadOnlyMany` | ROX | Many nodes, read only |
+| `ReadWriteMany` | RWX | Many nodes, read and write |
+| `ReadWriteOncePod` | RWOP | One single Pod in the whole cluster |
+
+The first three modes count **nodes**, not Pods. All replicas of a Deployment share one claim, so with `ReadWriteOnce` they must run on the same node. If each Pod needs its own claim, use a [StatefulSet](/learn/kubernetes/workloads/statefulsets).
+
+The real storage must support the mode: `hostPath` has only RWO, and NFS has RWO, ROX, and RWX. But the API server does not check this. When a task asks for a `hostPath` PV with `ReadWriteMany`, write it like that, and the PV binds as usual.
+
+## The storage behind a PV
+
+`hostPath` is handy for practice. In a real cluster, another type replaces the block `hostPath` in `pv.yaml`, for example:
+
+- `local` with the field `path`: a disk or a directory on a node. The path must already exist, and the PV must have `nodeAffinity`.
+- `nfs` with the fields `server` and `path`: a directory on an NFS server. The PV needs no `nodeAffinity`, because every node can reach the server.
+
+## When a claim stays Pending
+
+A Pod that uses a `Pending` claim is `Pending` too, with the event `pod has unbound immediate PersistentVolumeClaims`. Read the events of the claim with `kubectl describe pvc <name>`:
+
+| Event of the claim | Cause |
+| --- | --- |
+| `no persistent volumes available for this claim and no storage class is set` | The claim has no class, and no PV matches. |
+| `storageclass.storage.k8s.io "manual" not found` | No PV of the class `manual` matches. Compare class, access modes, and size. |
+| `volume "pv-data" already bound to a different claim.` | `volumeName` points to a PV that still has the `claimRef` of another claim, for example a `Released` PV. |
+
+The second event is misleading. You do not have to create a StorageClass `manual`. You have to make the claim and the PV match.
+
+Sometimes the claim is `Bound`, but the Pod is still `Pending`, with the event `node(s) didn't match PersistentVolume's node affinity`. Then the Pod may run only on another node than the PV, for example because of a `nodeSelector`.
 
 ### Correct a Pending claim
 
-You cannot edit the class, the access modes, or the size of a `Pending` claim. The API server rejects the change with `spec is immutable after creation`. Create the claim again:
+When you change the class, the access modes, or the size of a `Pending` claim, the API server answers `spec is immutable after creation`. Create the claim again:
 
-1. Save the claim with `kubectl get pvc <name> -o yaml > claim.yaml`.
-2. Correct the value in the file.
-3. Run `kubectl replace --force -f claim.yaml`. It deletes the claim and creates it from the file. A `Pending` Pod that waits for the claim starts by itself when the new claim is bound.
+1. Save the claim to a file: `kubectl get pvc <name> -o yaml > claim.yaml`.
+2. Correct the wrong value in the file.
+3. Run `kubectl replace --force -f claim.yaml`. This command deletes the old claim and creates the new one.
 
-Do this only with a `Pending` claim. When you delete a `Bound` claim, the reclaim policy of the PV decides what happens to the data.
+A Pod that waits for the claim does not block the deletion, because it is not on a node yet. When the new claim is `Bound`, the Pod starts by itself. Do not do this with a `Bound` claim, because it has data. [StorageClasses and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) shows how to expand a claim.
 
-## Expand a claim
-
-A claim can grow but never shrink. This works only for a claim from dynamic provisioning whose StorageClass has `allowVolumeExpansion: true`. [StorageClasses and dynamic provisioning](/learn/kubernetes/storage/storage-classes-and-dynamic-provisioning) shows the steps, and also how to copy the data to a larger claim.
+<Callout type="exam">
+`kubectl create` cannot create a PV or a PVC. Copy the manifests from the page "Configure a Pod to Use a PersistentVolume for Storage" in the Kubernetes documentation and change the values. After each step, run `kubectl get pv,pvc`.
+</Callout>
 
 ## Practice
 
-<Lab title="Create, keep, and reuse a PersistentVolume">
+<Lab title="Keep the data when a claim is deleted">
 
-Replace `worker1` with the name of a node in your cluster that can run Pods, for example `kind-worker` on kind. `kubectl get nodes` shows the names.
-
-1. Create a PV `pv-log`: 1Gi, `ReadWriteOnce`, class `manual`, reclaim policy `Delete`, `hostPath` `/mnt/pv-log`, tied to the node `worker1`.
-2. In the namespace `demo`, create a PVC `log-claim` that requests 500Mi from this PV.
-3. Create a Pod `logger` (`busybox:1.36`) that mounts the claim at `/log` and writes one line to `/log/app.log`.
-4. The data must survive the claim. Change the PV so that it is not deleted with the claim, then delete the Pod and the claim.
-5. Make the same PV usable again without deleting it. Bind a new PVC `log-claim-2` to it and start a Pod `reader` that prints `/log/app.log`.
+1. Create a PV `pv-log`: 1Gi, `ReadWriteOnce`, class `manual`, reclaim policy `Delete`, `hostPath` `/mnt/pv-log`. The PV can be used only on the node `kind-worker`.
+2. In the namespace `demo`, create a PVC `log-claim` that asks for 500Mi of this PV.
+3. Create a Pod `logger` (`busybox:1.36`) that mounts the claim at `/log`. At each start, the Pod adds one line to `/log/app.log`.
+4. Change the PV so that the data stays when the claim is deleted. Then delete the Pod and the claim.
+5. Make the same PV usable again without deleting it. Create a PVC `log-claim-2` that binds to exactly this PV, and create the Pod `logger` again with the new claim. The file `/log/app.log` must have two lines.
 
 <Solution>
 
@@ -359,7 +311,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - worker1
+                - kind-worker
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -385,7 +337,7 @@ spec:
   containers:
     - name: logger
       image: busybox:1.36
-      command: ["sh", "-c", "echo first run >> /log/app.log; sleep 3600"]
+      command: ["sh", "-c", "echo start >> /log/app.log; sleep 3600"]
       volumeMounts:
         - name: log
           mountPath: /log
@@ -398,12 +350,11 @@ spec:
 ```bash
 kubectl create namespace demo
 kubectl apply -f pv-log.yaml -f logger.yaml
-kubectl wait -n demo --for=condition=Ready pod/logger
-kubectl get pv pv-log
+kubectl wait -n demo --for=condition=Ready pod/logger --timeout=120s
 kubectl exec -n demo logger -- cat /log/app.log
 ```
 
-The PV is `Bound` to `demo/log-claim`. Now protect the data, then delete the Pod and the claim:
+The last command prints one line `start`. Change the policy **first**, then delete the Pod and the claim:
 
 ```bash
 kubectl patch pv pv-log -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
@@ -412,16 +363,16 @@ kubectl delete pvc log-claim -n demo
 kubectl get pv pv-log
 ```
 
-The status is `Released`. Remove the reference to the old claim to make the PV `Available`:
+The PV is `Released`. Remove the reference to the old claim, so that the PV becomes `Available`:
 
 ```bash
 kubectl patch pv pv-log --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
 kubectl get pv pv-log
 ```
 
-Bind the new claim to this PV by name and read the file:
+The new claim chooses this PV with `volumeName`:
 
-```yaml title="reader.yaml"
+```yaml title="log-claim-2.yaml" {10}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -435,36 +386,22 @@ spec:
   resources:
     requests:
       storage: 500Mi
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: reader
-  namespace: demo
-spec:
-  containers:
-    - name: reader
-      image: busybox:1.36
-      command: ["sh", "-c", "cat /log/app.log; sleep 3600"]
-      volumeMounts:
-        - name: log
-          mountPath: /log
-  volumes:
-    - name: log
-      persistentVolumeClaim:
-        claimName: log-claim-2
 ```
+
+In `logger.yaml`, only the name of the claim must change. Here `sed` changes it:
 
 ```bash
-kubectl apply -f reader.yaml
-kubectl wait -n demo --for=condition=Ready pod/reader
+kubectl apply -f log-claim-2.yaml
+sed -i 's/claimName: log-claim$/claimName: log-claim-2/' logger.yaml
+kubectl apply -f logger.yaml
+kubectl wait -n demo --for=condition=Ready pod/logger --timeout=60s
 kubectl get pvc log-claim-2 -n demo
-kubectl logs -n demo reader
+kubectl exec -n demo logger -- cat /log/app.log
 ```
 
-The claim is `Bound` to `pv-log` and the log prints `first run`.
+The claim is `Bound` to `pv-log`, and the file has two lines `start`. The first one comes from the old Pod.
 
-Clean up. The reclaim policy is `Retain`, so the directory `/mnt/pv-log` stays on the node until you delete it there:
+Clean up. The directory `/mnt/pv-log` stays on the node, because the policy is `Retain`:
 
 ```bash
 kubectl delete namespace demo
@@ -475,7 +412,7 @@ kubectl delete pv pv-log
 
 </Lab>
 
-<Lab title="Repair a claim and use it in a Deployment">
+<Lab title="Repair a claim that stays Pending">
 
 Create the start state:
 
@@ -507,66 +444,57 @@ spec:
   resources:
     requests:
       storage: 500Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.29
+      volumeMounts:
+        - name: site
+          mountPath: /usr/share/nginx/html
+  volumes:
+    - name: site
+      persistentVolumeClaim:
+        claimName: site
 ```
 
 ```bash
 kubectl create namespace demo
 kubectl apply -f site.yaml
-kubectl create deployment web -n demo --image=nginx:1.29
 ```
 
-1. The claim `site` is `Pending`. Find the reason and repair the claim, so that it binds to `pv-site`. Do not change the PV.
-2. The existing Deployment `web` mounts the claim at `/usr/share/nginx/html`, and its Pod is `Running`.
+The Pod `web` is `Pending`. Find the reason and make the Pod run. Do not change the PV or the Pod.
 
 <Solution>
 
-Read the event of the claim and compare the class with the PV:
+The Pod waits for the claim `site`. Read the events of the claim and compare the class with the PV:
 
 ```bash
+kubectl get pod,pvc -n demo
 kubectl describe pvc site -n demo
 kubectl get pv pv-site
 ```
-
-The event names the wrong class:
 
 ```text
 Warning  ProvisioningFailed  persistentvolume-controller  storageclass.storage.k8s.io "manuel" not found
 ```
 
-The PV has the class `manual`, so the claim has a typing error. Save the claim, correct the class, and create the claim again. You can also change the file in an editor:
+The PV has the class `manual`, but the claim says `manuel`. Save the claim, correct the class, and create the claim again:
 
 ```bash
 kubectl get pvc site -n demo -o yaml > claim.yaml
 sed -i 's/storageClassName: manuel/storageClassName: manual/' claim.yaml
 kubectl replace --force -f claim.yaml
-kubectl wait -n demo --for=jsonpath='{.status.phase}'=Bound pvc/site --timeout=60s
-kubectl get pvc site -n demo
+kubectl wait -n demo --for=condition=Ready pod/web --timeout=120s
+kubectl get pod,pvc -n demo
 ```
 
-The claim is `Bound` to `pv-site`. Now add the claim to the Pod template. `kubectl edit deployment web -n demo` with the same lines works too:
-
-```yaml title="web-claim.yaml"
-spec:
-  template:
-    spec:
-      containers:
-        - name: nginx
-          volumeMounts:
-            - name: site
-              mountPath: /usr/share/nginx/html
-      volumes:
-        - name: site
-          persistentVolumeClaim:
-            claimName: site
-```
-
-```bash
-kubectl patch deployment web -n demo --patch-file web-claim.yaml
-kubectl rollout status deployment web -n demo
-kubectl describe pvc site -n demo | grep 'Used By'
-```
-
-`Used By` shows the new Pod of the Deployment.
+The claim is `Bound` to `pv-site`, and the Pod started by itself.
 
 Clean up:
 
@@ -579,14 +507,11 @@ kubectl delete pv pv-site
 
 </Lab>
 
-<Callout type="exam">
-`kubectl create` has no generator for PVs and PVCs. Copy the manifests from the page "Configure a Pod to Use a PersistentVolume for Storage" in the Kubernetes documentation and change the values. After each step, run `kubectl get pv,pvc`. If the claim is `Pending`, compare `storageClassName`, `accessModes`, and the size on both objects.
-</Callout>
-
 ## Summary
 
-- A PV is cluster-wide storage. A PVC is a request for storage in a namespace. A Pod uses the PVC by name.
-- A claim binds to one PV when class, access modes, size, and volume mode match. The claim gets the whole PV. To correct a `Pending` claim, create it again with `kubectl replace --force`.
-- `storageClassName: ""` means no class and no dynamic provisioning. A missing field means the default StorageClass.
-- With `Retain`, the PV becomes `Released` and keeps the data. With `Delete`, the PV and the storage are removed.
-- A PVC in use and a bound PV are protected by finalizers and stay in `Terminating` until they are free.
+- A PV is real storage, a PVC is a request for storage, and a Pod only names the claim.
+- A claim binds to one PV when class, access modes, size, and volume mode match, and it gets the whole PV.
+- `storageClassName: ""` means no class. When the field is missing, the claim gets the default StorageClass.
+- After the claim is deleted, `Retain` keeps the PV as `Released` together with the data, and `Delete` removes both. Remove `claimRef` to use a `Released` PV again.
+- A PV on one node needs `nodeAffinity`, so that the scheduler puts the Pod on this node.
+- To correct a `Pending` claim, create it again with `kubectl replace --force`.
