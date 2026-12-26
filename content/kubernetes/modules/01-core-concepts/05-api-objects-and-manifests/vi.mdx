@@ -1,26 +1,23 @@
 ---
 title: API Object và Manifest
-description: Đọc và viết manifest của Kubernetes, tìm mọi resource trong API và tổ chức object bằng namespace, label, selector và annotation.
+description: Đọc và viết manifest theo từng dòng, tra field bất kỳ bằng kubectl explain, và sắp xếp object bằng namespace, label và selector.
 ---
 
-Mọi thứ trong cluster đều là một **object** trong Kubernetes API: Pod, Service, node, namespace. **Manifest** là file YAML mô tả một object. Bài này trình bày các phần của một object và những công cụ dùng để đặt tên, gom nhóm và tìm object.
+Mọi thứ trong cluster đều là một **object** trong Kubernetes API: Pod, Deployment, node, Lease. **Manifest** là một file YAML mô tả một object.
 
-## Object, spec và status
+Ở bài đầu tiên, bạn đã chép một file như vậy. Giờ bạn học ý nghĩa của từng dòng, cách tra một field chưa biết, và cách gom nhóm, tìm kiếm object. Biết những điều này là bạn đọc và viết được manifest của mọi loại object.
 
-Bạn gửi object tới `kube-apiserver`, component này kiểm tra rồi lưu object vào `etcd`. Hầu hết object có hai phần chính:
+## Đọc manifest theo từng dòng
 
-- `spec`: state bạn mong muốn. Bạn là người viết phần này.
-- `status`: state hiện tại. Control plane và kubelet ghi phần này.
+Deployment trong bài này nằm trong một **namespace** riêng, tức một nhóm object có tên. Hãy tạo namespace trước:
 
-Các controller làm việc cho tới khi status khớp với spec.
+```bash
+kubectl create namespace demo
+```
 
-<Diagram name="manifest-to-object" />
+Các dòng được tô sáng là phần mới so với bài đầu tiên:
 
-## Các phần của một manifest
-
-Manifest sau mô tả một Deployment chạy hai Pod nginx:
-
-```yaml title="web.yaml"
+```yaml title="web.yaml" {5-7,21-22}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,135 +42,178 @@ spec:
             - containerPort: 80
 ```
 
-Một manifest thường có bốn field ở cấp cao nhất:
+```bash
+kubectl apply -f web.yaml
+kubectl get deployment web -n demo
+```
 
-| Field | Nội dung |
+```text
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    2/2     2            2           5s
+```
+
+Gần như manifest nào cũng có bốn field sau ở cấp cao nhất:
+
+| Field | Cho biết điều gì |
 | --- | --- |
-| `apiVersion` | API group và version định nghĩa kind này, ở đây là `apps/v1`. |
-| `kind` | Loại object, ở đây là `Deployment`. |
-| `metadata` | Dữ liệu định danh object: `name`, `namespace`, `labels`, `annotations`. |
-| `spec` | State bạn mong muốn. Mỗi kind có format `spec` riêng. |
+| `apiVersion` | Kind này nằm ở phần nào của API, và ở version nào. |
+| `kind` | Loại object. |
+| `metadata` | Object là ai: tên, namespace và label của nó. |
+| `spec` | Bạn muốn gì. Mỗi kind có những field riêng ở đây. |
 
-`spec` của một Deployment có các field sau:
+### Hai lần metadata, hai lần spec
 
-| Field | Ý nghĩa |
+Hai tên `metadata` và `spec` xuất hiện hai lần. Lúc đầu nhiều người bị rối ở chỗ này, vì vậy hãy chỉ nhìn cấu trúc:
+
+```yaml
+kind: Deployment
+metadata:        # của Deployment
+spec:            # của Deployment
+  replicas: 2
+  selector:      # những Pod nào thuộc về nó
+  template:
+    metadata:    # của từng Pod
+    spec:        # của từng Pod
+```
+
+`template` là khuôn của các Pod, giống như khuôn cắt bánh. Deployment dùng khuôn này để tạo mọi Pod mới. Vì vậy phần nằm trong `template` gần như là một manifest Pod hoàn chỉnh.
+
+- **`replicas`**: cần bao nhiêu Pod.
+- **`selector`**: Deployment nhận ra Pod của nó bằng cách nào. Nó tìm theo label này. Label đó cũng phải có trong `template.metadata.labels`, nếu không API server từ chối manifest.
+- **`containers`**: danh sách container trong mỗi Pod. Mỗi container cần `name` và `image`.
+- **`containerPort`**: port mà ứng dụng listen. Đây chỉ là ghi chú cho người đọc và cho tool. Field này không mở port nào.
+
+Khi muốn sửa gì đó trong container, ví dụ image, bạn luôn sửa bên trong `spec.template`.
+
+### Cluster thêm vào những gì
+
+Hãy in object mà cluster đã lưu:
+
+```bash
+kubectl get deployment web -n demo -o yaml
+```
+
+Nó dài hơn file của bạn. Cluster đã thêm các giá trị mặc định, một `uid` duy nhất và cả phần `status`. Bạn không bao giờ tự viết `status`.
+
+<Diagram name="manifest-to-object" />
+
+### Khi gõ sai tên field
+
+Lệnh sau đổi `replicas` thành `replica` rồi thử tạo object từ kết quả đó. `-f -` đọc manifest từ pipe:
+
+```bash
+sed 's/replicas/replica/' web.yaml | kubectl create -f -
+```
+
+```text
+Error from server (BadRequest): error when creating "STDIN": Deployment in version "v1" cannot be handled as a Deployment: strict decoding error: unknown field "spec.replica"
+```
+
+API server từ chối field mà nó không biết, và không lưu gì cả. Thông báo lỗi ghi rõ đường dẫn của field.
+
+## Tra field bằng kubectl explain
+
+Bạn không phải nhớ hết các field. `kubectl explain` in tài liệu của một kind hoặc của một field. Đường dẫn viết bằng dấu chấm:
+
+```bash
+kubectl explain deployment
+kubectl explain deployment.spec.template.spec.containers
+kubectl explain pod.spec.containers --recursive
+```
+
+Những dòng đầu ghi group và version của kind, nên bạn cũng tìm được `apiVersion` đúng ở đây. Khi thêm `--recursive`, bạn chỉ nhận về tên của mọi field nằm bên dưới, dạng cây.
+
+<Callout type="exam">
+Trong kỳ thi, khi cần biết chính xác tên hoặc vị trí của một field, dùng `kubectl explain` nhanh hơn tìm trong tài liệu.
+</Callout>
+
+## apiVersion: group và version
+
+API rất lớn nên được chia thành nhiều group. `apps/v1` nghĩa là: group `apps`, version `v1`. Những kind lâu đời nhất nằm trong group **core**. Group này không có tên, nên bạn chỉ viết `v1`.
+
+| `apiVersion` | Các kind |
 | --- | --- |
-| `spec.replicas` | Số Pod mà Deployment giữ cho luôn chạy. |
-| `spec.selector.matchLabels` | Label mà Deployment dùng để nhận ra các Pod của nó. |
-| `spec.template` | **Pod template**, tức khuôn để tạo mỗi Pod mới. Nó có `metadata` và `spec` của riêng nó. |
-| `spec.template.metadata.labels` | Label gắn cho mỗi Pod mới. Chúng phải khớp với selector. |
-| `spec.template.spec.containers` | Danh sách container trong mỗi Pod. Mỗi container cần `name` và `image`. |
-| `ports.containerPort` | Port mà ứng dụng lắng nghe. Đây chỉ là thông tin. Field này không mở port nào. |
+| `v1` | Pod, Service, Namespace, Node, ConfigMap, Secret |
+| `apps/v1` | Deployment, ReplicaSet, DaemonSet, StatefulSet |
+| `batch/v1` | Job, CronJob |
+| `networking.k8s.io/v1` | Ingress, NetworkPolicy |
+| `rbac.authorization.k8s.io/v1` | Role, ClusterRole |
 
-Vì vậy manifest có hai `metadata` và hai `spec`. Cặp bên ngoài thuộc về Deployment, còn cặp bên trong `template` thuộc về từng Pod. Muốn thay đổi container của một Deployment, bạn luôn sửa bên trong `spec.template`.
-
-Đừng viết `status` trong manifest. Hệ thống tự điền field này, cùng với các field metadata như `uid` và `creationTimestamp`. Khi Deployment đã tồn tại, `kubectl get deployment web -n demo -o yaml` hiển thị object đầy đủ.
-
-Một số kind không có `spec`. ConfigMap lưu các thiết lập của ứng dụng trong `data`, còn Role liệt kê những hành động được phép trong `rules`.
-
-Mặc định kubectl yêu cầu API server validate chặt chẽ (`--validate=strict`). Một field gõ sai như `replica: 2` bị từ chối với lỗi `unknown field`, và không có gì được lưu.
-
-## API group, version và resource
-
-Field `apiVersion` có dạng `group/version`:
-
-- Group **core** không có tên. Object của group này dùng `apiVersion: v1`: Pod, Service, ConfigMap, Secret, Namespace, Node. REST path là `/api/v1`.
-- Mọi group khác đều có tên: `apps/v1` (Deployment, StatefulSet, DaemonSet), `batch/v1` (Job, CronJob), `networking.k8s.io/v1` (Ingress, NetworkPolicy), `rbac.authorization.k8s.io/v1` (Role, ClusterRole). REST path là `/apis/GROUP/VERSION`.
-
-Bạn chưa cần biết hết các kind này. Những module sau sẽ giải thích chúng. Version cho biết API ổn định tới mức nào: `v1` là stable, `v1beta1` là beta, `v1alpha1` là alpha. Bài [API Version và Deprecation](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) giải thích các quy tắc này.
-
-Có hai từ dễ nhầm với nhau:
-
-- **Kind** là tên loại object trong manifest: `Deployment`.
-- **Resource** là tên trong API path và trong lệnh kubectl: `deployments`. Nhiều resource còn có short name, ví dụ `deploy`.
-
-`kubectl api-resources` liệt kê mọi resource mà cluster phục vụ:
+Bạn sẽ gặp các kind này ở những bài sau. Bạn không cần học thuộc bảng, vì cluster tự liệt kê được chúng:
 
 ```bash
 kubectl api-resources
 ```
 
+Đây là vài dòng trong output:
+
 ```text
 NAME          SHORTNAMES   APIVERSION   NAMESPACED   KIND
-configmaps    cm           v1           true         ConfigMap
-namespaces    ns           v1           false        Namespace
 nodes         no           v1           false        Node
 pods          po           v1           true         Pod
 services      svc          v1           true         Service
 deployments   deploy       apps/v1      true         Deployment
 ```
 
-Cột `NAMESPACED` cho biết scope. Resource **namespaced** nằm trong một namespace: Pod, Deployment, Service, ConfigMap. Resource **cluster-scoped** không thuộc namespace nào: Node, Namespace, PersistentVolume và StorageClass (storage), ClusterRole (quyền truy cập trên toàn cluster).
+- `KIND` là tên dùng trong manifest: `Deployment`.
+- `NAME` là tên dùng trong lệnh: `kubectl get deployments`. Tên này gọi là **resource**. Dùng tên ngắn ở cột `SHORTNAMES` cũng được: `kubectl get deploy`, hoặc `kubectl get no` cho node.
+- `NAMESPACED` cho biết object có nằm trong namespace hay không. Pod thì có. Node thì không, vì nó thuộc về cả cluster. Những object như vậy gọi là **cluster-scoped**.
+
+Bạn lọc được danh sách này, ví dụ theo group hoặc theo phạm vi:
 
 ```bash
-kubectl api-resources --namespaced=false
 kubectl api-resources --api-group=apps
-kubectl api-versions
+kubectl api-resources --namespaced=false
 ```
 
-## Name và UID
+Version như `v1beta1` nghĩa là API còn có thể thay đổi. Bài [API Version và Deprecation](/learn/kubernetes/extending-kubernetes/api-versions-and-deprecations) giải thích các quy tắc.
 
-Trong một namespace, tên phải là duy nhất đối với từng loại resource. Một namespace có thể chứa Deployment `web` và Service `web`, nhưng không thể chứa hai Deployment cùng tên `web`.
+## Tên và namespace
 
-Hầu hết tên phải là DNS subdomain name hợp lệ: tối đa 253 ký tự, chỉ gồm chữ thường, chữ số, `-` và `.`, bắt đầu và kết thúc bằng chữ hoặc chữ số. Một số kind có quy tắc chặt hơn: tên namespace có tối đa 63 ký tự và không chứa dấu chấm.
+Hai team dùng chung một cluster, và cả hai đều muốn một Deployment tên `web`. Điều này làm được khi mỗi team có namespace riêng. Tên chỉ cần duy nhất đối với một kind trong một namespace.
 
-Hệ thống còn cấp cho mỗi object một `uid`, giá trị này không bao giờ được dùng lại trong cùng cluster. Nếu bạn xóa `web` rồi tạo lại, tên vẫn như cũ nhưng UID thì mới. Đó là một object khác.
+Tên gồm chữ thường, chữ số và dấu gạch nối. Khi bạn xóa `web` rồi tạo lại, tên vẫn như cũ nhưng `uid` thì mới. Với cluster, đó là một object khác.
 
-## Namespace
+Cluster mới nào cũng có bốn namespace sau. Cluster tạo bằng tool kind còn có thêm `local-path-storage`, dành cho component tạo storage:
 
-Namespace gom nhóm các object trong một cluster. Tên chỉ cần duy nhất trong phạm vi một namespace, nên hai team đều có thể chạy một Deployment `web`. Quyền truy cập và quota, tức mức trần cho CPU, memory hoặc số lượng object, cũng có thể áp dụng cho từng namespace: xem bài [RBAC](/learn/kubernetes/security/rbac) và bài [LimitRange và ResourceQuota](/learn/kubernetes/configuration/limitranges-and-resourcequotas).
-
-Cluster mới có bốn namespace:
-
-| Namespace | Mục đích |
+| Namespace | Chứa gì |
 | --- | --- |
-| `default` | Được dùng khi bạn không chỉ định namespace. |
-| `kube-system` | Chứa object do hệ thống Kubernetes tạo, ví dụ CoreDNS và kube-proxy. |
-| `kube-public` | Mọi client đều đọc được, kể cả khi không qua authentication. |
-| `kube-node-lease` | Mỗi node có một object Lease. Kubelet gia hạn Lease này để làm heartbeat. |
+| `default` | Object của bạn, khi bạn không chỉ định namespace. |
+| `kube-system` | Các Pod của chính Kubernetes. |
+| `kube-node-lease` | Lease của các node. |
+| `kube-public` | Dữ liệu ai cũng đọc được, kể cả khi chưa đăng nhập. |
 
-Prefix `kube-` dành riêng cho hệ thống, vì vậy đừng dùng nó cho namespace của bạn. Bạn tạo namespace bằng lệnh hoặc bằng manifest:
+Đừng đặt tên namespace của bạn bắt đầu bằng `kube-`. Prefix này dành riêng cho hệ thống.
 
-```bash
-kubectl create namespace demo
-```
-
-```yaml title="namespace.yaml"
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: demo
-```
-
-Giờ hãy tạo Deployment ở đầu bài. Manifest của nó ghi namespace `demo`, và namespace này phải tồn tại trước:
+Trong lệnh, `-n` chọn một namespace, còn `-A` chọn tất cả:
 
 ```bash
-kubectl apply -f web.yaml
-```
-
-Chọn namespace cho một lệnh bằng `-n` (`--namespace`), hoặc lấy mọi namespace bằng `-A`:
-
-```bash
-kubectl get pods -n kube-system
+kubectl get pods -n demo
 kubectl get pods -A
 ```
 
-Trong manifest, hãy đặt `metadata.namespace`. Nếu thiếu field này, kubectl dùng namespace của **context** hiện tại. Context là bộ ba thiết lập của kubectl: cluster, user và namespace. Ban đầu namespace là `default`. Hãy đổi nó để không phải gõ `-n` trong mọi lệnh (xem bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts)):
+Gõ `-n demo` mỗi lần thì khá phiền. Hãy đặt `demo` làm namespace của **context** hiện tại. Context là thiết lập của `kubectl`, cho biết nó dùng cluster nào, user nào và namespace nào. Lệnh thứ hai kiểm tra lại kết quả, và `--minify` chỉ in phần thiết lập của context hiện tại:
 
 ```bash
 kubectl config set-context --current --namespace=demo
 kubectl config view --minify | grep namespace:
 ```
 
-Lệnh thứ hai cho biết namespace mà kubectl đang dùng. Các ví dụ tiếp theo chạy trong `demo`. Cuối bài bạn đặt namespace về lại `default`.
+```text
+    namespace: demo
+```
+
+Từ giờ mọi lệnh đều chạy trong `demo`. Cuối bài bạn đổi nó về `default`. Bài [kubeconfig và Context](/learn/kubernetes/cluster-setup/kubeconfig-and-contexts) nói kỹ hơn về context.
+
+Manifest có thể ghi sẵn namespace trong `metadata.namespace`, như `web.yaml` đã làm. Nếu không có dòng này, object được tạo trong namespace của context.
 
 <Callout type="warning" title="Xóa namespace là xóa toàn bộ nội dung bên trong">
-`kubectl delete namespace demo` xóa mọi object trong `demo`: Deployment, Pod, Service, ConfigMap, Secret và cả PersistentVolumeClaim, tức các yêu cầu về storage. Bạn không thể hoàn tác thao tác này.
+`kubectl delete namespace demo` xóa mọi object trong `demo`: Deployment, Pod, Service, Secret và cả các yêu cầu về storage. Bạn không hoàn tác được.
 </Callout>
 
 ## Label và selector
 
-**Label** là một cặp key-value trong `metadata.labels`. Label cho biết object là gì: `app: web`, `tier: frontend`, `env: prod`. **Selector** là một truy vấn trên label. Các object tìm thấy nhau nhờ cơ chế này: Service tìm Pod của nó, còn Deployment tìm các Pod mà nó quản lý.
+**Label** là một cặp key và value gắn trên object, ví dụ `app: web` hoặc `env: prod`. Bạn tự chọn cả hai. **Selector** là một phép tìm theo label. Kubernetes nối các object với nhau bằng cách này:
 
 <Figure
   src="/images/kubernetes/official/basics-labels.svg"
@@ -183,11 +223,11 @@ Lệnh thứ hai cho biết namespace mà kubectl đang dùng. Các ví dụ ti�
   sourceUrl="https://kubernetes.io/docs/tutorials/kubernetes-basics/expose/expose-intro/"
 />
 
-Service trong diagram có selector `app=A`. Nó gửi traffic tới mọi Pod mang label `app: A`, kể cả Pod nằm ngoài Deployment. Pod có `app: B` không khớp nên không nhận traffic. Label là liên kết duy nhất giữa Service và các Pod của nó.
+Service trong hình có selector `app=A`. Nó gửi traffic tới mọi Pod có label này, kể cả Pod đứng một mình. Pod có `app: B` không nhận được gì. Label là mối liên kết duy nhất giữa Service và các Pod của nó.
 
-Tên label và giá trị label đều dài tối đa 63 ký tự, gồm chữ, chữ số, `-`, `_` và `.`. Key có thể có prefix, ví dụ `app.kubernetes.io/name`. Hai prefix `kubernetes.io/` và `k8s.io/` dành riêng cho Kubernetes.
+### Thay đổi label
 
-Thêm, đổi và xóa label trên object đang có trong cluster. Lệnh đầu tiên tạo một Pod đơn lẻ tên `web-1` mà không cần manifest. `--overwrite` thay một giá trị đã có, còn dấu trừ ở cuối xóa label:
+Tạo một Pod đơn lẻ có hai label. Sau đó thêm một label, đổi nó rồi xóa nó:
 
 ```bash
 kubectl run web-1 --image=nginx:1.29 --labels=app=web,env=dev
@@ -197,108 +237,109 @@ kubectl label pod web-1 tier-
 kubectl get pods --show-labels
 ```
 
-Có hai loại selector:
+```text
+NAME                  READY   STATUS    RESTARTS   AGE   LABELS
+web-1                 1/1     Running   0          4s    app=web,env=dev
+web-c5748c689-qp2lq   1/1     Running   0          70s   app=web,pod-template-hash=c5748c689
+web-c5748c689-swq7d   1/1     Running   0          70s   app=web,pod-template-hash=c5748c689
+```
 
-| Loại | Operator | Ví dụ |
-| --- | --- | --- |
-| Equality-based | `=`, `==`, `!=` | `app=web`, `tier!=frontend` |
-| Set-based | `in`, `notin`, key tồn tại, key không tồn tại | `env in (dev,qa)`, `tier notin (frontend)`, `tier`, `!tier` |
+Muốn đổi một value đã có, bạn cần `--overwrite`. Dấu trừ đứng sau key thì xóa label. Label `pod-template-hash` là do Deployment gắn. ReplicaSet của nó tìm Pod theo cả `app` lẫn label này. Vì vậy `web-1` không thuộc về Deployment, dù cũng có `app=web`.
 
-Dấu phẩy giữa các điều kiện nghĩa là AND. Không có OR giữa các điều kiện, vì vậy hãy dùng `in` để chấp nhận nhiều giá trị của một key. `tier!=frontend` cũng khớp với những object không có label `tier`.
+### Tìm object theo label
+
+`-l` nhận một selector:
+
+| Selector | Tìm những object |
+| --- | --- |
+| `app=web` | có đúng value này |
+| `tier!=frontend` | có value khác, và cả object không có label `tier` |
+| `env in (dev,qa)` | có một trong các value này |
+| `env notin (dev,qa)` | không có value nào trong số này |
+| `tier` | có label `tier`, value nào cũng được |
+| `!tier` | không có label `tier` |
+
+Nhiều điều kiện được ngăn cách bằng dấu phẩy, và tất cả đều phải khớp:
 
 ```bash
 kubectl get pods -l app=web
-kubectl get pods -l 'app=web,tier!=frontend'
-kubectl get pods -l 'env in (dev,qa)'
-kubectl get pods -l '!tier'
+kubectl get pods -l 'app=web,env in (dev,qa)'
+kubectl get pods -l '!env'
 ```
 
-Trong manifest, selector có hai dạng. Service dùng một map đơn giản (`selector: {app: web}`), dạng này chỉ hỗ trợ phép so sánh bằng. Deployment, ReplicaSet, DaemonSet và Job dùng `matchLabels` và `matchExpressions` với các operator `In`, `NotIn`, `Exists` và `DoesNotExist`. Mọi điều kiện đều phải khớp. Trong `web.yaml` ở trên, `spec.selector.matchLabels` phải khớp với `spec.template.metadata.labels`, nếu không API server sẽ từ chối Deployment.
+Cần có dấu nháy vì trong đó có các ký tự `!`, `(` và khoảng trắng.
 
-### Các label được khuyến nghị
+Trong manifest, bạn viết cùng phép tìm này bằng YAML. Service chỉ có dạng ngắn `selector: {app: web}`. Deployment có hai dạng: `matchLabels` dành cho `key=value`, còn `matchExpressions` dành cho các phép so sánh khác. Selector sau giống với `-l 'app=web,env in (dev,qa)'`:
 
-Kubernetes định nghĩa một bộ label có prefix `app.kubernetes.io/` để mọi tool mô tả ứng dụng theo cùng một cách.
+```yaml
+selector:
+  matchLabels:
+    app: web
+  matchExpressions:
+    - key: env
+      operator: In
+      values: [dev, qa]
+```
 
-| Label | Ý nghĩa | Ví dụ |
-| --- | --- | --- |
-| `app.kubernetes.io/name` | Tên của ứng dụng | `mysql` |
-| `app.kubernetes.io/instance` | Tên duy nhất của instance này | `mysql-abcxyz` |
-| `app.kubernetes.io/version` | Phiên bản của ứng dụng | `5.7.21` |
-| `app.kubernetes.io/component` | Component trong architecture | `database` |
-| `app.kubernetes.io/part-of` | Ứng dụng lớn hơn chứa ứng dụng này | `wordpress` |
-| `app.kubernetes.io/managed-by` | Tool quản lý ứng dụng | `Helm` |
+Các operator khác là `NotIn`, `Exists` và `DoesNotExist`. Với `Exists` và `DoesNotExist`, bạn không ghi `values`.
+
+### Tìm object theo field
+
+Label là thứ bạn tự gắn lên object. Đôi khi bạn cần tìm theo thứ mà Kubernetes biết, ví dụ node của một Pod. Khi đó hãy dùng **field selector**:
+
+```bash
+kubectl get pods -A --field-selector spec.nodeName=kind-worker
+kubectl get pods --field-selector status.phase=Running
+```
+
+`status.phase` cho biết Pod đang `Pending`, `Running` hay đã kết thúc. Mỗi kind chỉ hỗ trợ vài field, và chỉ dùng được `=` và `!=`.
 
 ## Annotation
 
-**Annotation** cũng là một cặp key-value trong `metadata`, nhưng bạn không thể chọn object theo annotation. Annotation chứa thông tin cho tool và cho con người: build ID, đầu mối liên hệ, thiết lập của một tool. Giá trị có thể dài và chứa ký tự bất kỳ.
+**Annotation** cũng là một cặp key và value, nhưng bạn không tìm object theo nó được. Nó chứa thông tin cho người đọc và cho tool, và value có thể rất dài:
 
 ```bash
-kubectl annotate deployment web -n demo description='public web site'
-kubectl annotate deployment web -n demo description-
+kubectl annotate deployment web description='public web site'
+kubectl annotate deployment web description-
 ```
 
-Chính kubectl cũng dùng annotation: `kubectl apply` lưu manifest được apply gần nhất vào `kubectl.kubernetes.io/last-applied-configuration`.
+Chính `kubectl apply` cũng dùng annotation. Nó lưu manifest gần nhất của bạn vào annotation `kubectl.kubernetes.io/last-applied-configuration`.
 
-## Field selector
+## Owner: xóa một object thì mất theo những gì
 
-**Field selector** lọc object theo giá trị của một field chứ không theo label. Mọi resource đều hỗ trợ `metadata.name` và `metadata.namespace`. Mỗi kind hỗ trợ thêm một vài field. Với Pod, `status.phase` là trạng thái của Pod, ví dụ `Pending` hoặc `Running`, còn `spec.nodeName` là node của nó. Chỉ dùng được các operator `=`, `==` và `!=`. Nếu node của bạn có tên khác, hãy thay `kind-worker` (xem bằng `kubectl get nodes`).
+Deployment tạo ReplicaSet, và ReplicaSet tạo các Pod. Mỗi object ghi lại owner của nó trong `metadata.ownerReferences`. `-o custom-columns` in một bảng có các cột do bạn chọn, mỗi cột gồm một tiêu đề và một field:
 
 ```bash
-kubectl get pods --field-selector status.phase=Running
-kubectl get pods -A --field-selector spec.nodeName=kind-worker
-kubectl get pods --field-selector=status.phase!=Running,spec.restartPolicy=Always
+kubectl get pods -o custom-columns='NAME:.metadata.name,OWNER_KIND:.metadata.ownerReferences[0].kind,OWNER:.metadata.ownerReferences[0].name'
 ```
 
-## Owner, garbage collection và finalizer
+```text
+NAME                  OWNER_KIND   OWNER
+web-1                 <none>       <none>
+web-c5748c689-qp2lq   ReplicaSet   web-c5748c689
+web-c5748c689-swq7d   ReplicaSet   web-c5748c689
+```
 
-Deployment sở hữu các ReplicaSet của nó, còn ReplicaSet sở hữu các Pod của nó. Liên kết này nằm trong field `metadata.ownerReferences` của object phụ thuộc, field này chứa kind, name và UID của owner. Các controller tự đặt field này. `-o custom-columns` in nó thành một bảng: với mỗi cột, bạn ghi một tiêu đề và một field.
+Khi bạn xóa Deployment, Kubernetes xóa tiếp ReplicaSet và các Pod. Pod `web-1` thì ở lại, vì nó không có owner.
+
+Nếu thêm `--cascade=orphan`, bạn chỉ xóa Deployment. ReplicaSet và các Pod vẫn chạy mà không cần nó:
 
 ```bash
-kubectl get pods -n demo -l app=web -o custom-columns='NAME:.metadata.name,OWNER_KIND:.metadata.ownerReferences[0].kind,OWNER:.metadata.ownerReferences[0].name'
+kubectl delete deployment web --cascade=orphan
+kubectl get replicasets,pods
 ```
 
-Pod `web-1` hiện `<none>` vì không có controller nào sở hữu nó.
+<More title="Thứ tự xóa, finalizer, server-side apply và các label được khuyến nghị">
 
-Khi bạn xóa một owner, **garbage collector** xóa các object phụ thuộc vào nó. Cơ chế này gọi là cascading deletion:
+**Thứ tự xóa.** Bình thường owner bị xóa trước, rồi tới các object của nó. Với `--cascade=foreground` thì ngược lại: Deployment ở lại cho tới khi ReplicaSet và các Pod của nó biến mất.
 
-- `--cascade=background` (mặc định): owner bị xóa ngay, các object phụ thuộc bị xóa sau đó.
-- `--cascade=foreground`: owner còn tồn tại cho tới khi các object phụ thuộc bị xóa hết.
-- `--cascade=orphan`: chỉ owner bị xóa. Các object phụ thuộc vẫn còn và không có owner.
+**Finalizer.** Có những object không được biến mất ngay, ví dụ storage còn đang được dùng. Object như vậy có một **finalizer**, tức một mục trong `metadata.finalizers`. Khi bạn xóa nó, nó nằm ở trạng thái `Terminating` cho tới khi một controller dọn dẹp xong và gỡ mục đó. Gặp object kẹt ở `Terminating`, hãy tìm xem finalizer đang chờ gì. Nếu bạn tự tay gỡ mục này, bước dọn dẹp sẽ bị bỏ qua.
 
-```bash
-kubectl delete deployment web -n demo --cascade=orphan
-```
+**Server-side apply.** Bình thường `kubectl` tính phần thay đổi ngay trên máy của bạn. Với `kubectl apply --server-side`, API server làm việc này. Nó ghi lại chương trình nào đã đặt từng field. Khi hai chương trình muốn hai giá trị khác nhau cho cùng một field, lệnh dừng với lỗi conflict. `--force-conflicts` giành lấy field đó.
 
-**Finalizer** là một key trong `metadata.finalizers` báo cho API server biết phải chờ. Khi bạn xóa một object có finalizer, API server chỉ đặt `metadata.deletionTimestamp`. Object ở trạng thái `Terminating` cho tới khi một controller dọn dẹp xong và gỡ finalizer. Ví dụ, `kubernetes.io/pv-protection` giữ lại một PersistentVolume còn đang được dùng.
+**Các label được khuyến nghị.** Kubernetes gợi ý một số label để mọi tool mô tả ứng dụng theo cùng một cách: `app.kubernetes.io/name`, `app.kubernetes.io/instance`, `app.kubernetes.io/version`, `app.kubernetes.io/component`, `app.kubernetes.io/part-of` và `app.kubernetes.io/managed-by`. Bạn sẽ thấy chúng thường xuyên trong những object do Helm tạo.
 
-Nếu một object kẹt ở `Terminating`, hãy tìm xem finalizer đang chờ điều gì. Gỡ finalizer bằng tay sẽ bỏ qua bước dọn dẹp.
-
-## Tra cứu field bằng kubectl explain
-
-`kubectl explain` in tài liệu của bất kỳ field nào, lấy từ API server của chính cluster bạn đang dùng.
-
-```bash
-kubectl explain deployment
-kubectl explain deployment.spec.strategy
-kubectl explain pod.spec.containers --recursive
-```
-
-Output bắt đầu bằng group, kind và version, nên nó cũng cho bạn biết `apiVersion` đúng. `--recursive` in toàn bộ cây tên field nằm dưới một field.
-
-<Callout type="exam">
-Khi cần biết chính xác tên hoặc vị trí của một field, dùng `kubectl explain` nhanh hơn tìm trong docs. Hãy kiểm tra cả namespace của từng task. Thêm `-n` vào mỗi lệnh, hoặc đặt namespace cho context trước. Object nằm sai namespace thì không được điểm.
-</Callout>
-
-## Server-side apply
-
-Mặc định, `kubectl apply` tính phần thay đổi ở phía client dựa vào annotation nói trên. Với **server-side apply**, stable từ v1.22, API server thực hiện việc merge và ghi vào `metadata.managedFields` chương trình nào, gọi là **manager**, sở hữu từng field.
-
-```bash
-kubectl apply --server-side -f web.yaml
-kubectl get deployment web -n demo -o yaml --show-managed-fields
-```
-
-Nếu manifest của bạn thay đổi một field do manager khác sở hữu, request thất bại vì conflict. Hãy bỏ field đó khỏi manifest, hoặc giành quyền sở hữu bằng `--force-conflicts`. Bài [kubectl cơ bản](/learn/kubernetes/core-concepts/kubectl-basics) so sánh các cách tạo và cập nhật object.
+</More>
 
 ## Thực hành
 
@@ -309,21 +350,19 @@ Hãy dùng cluster luyện tập của bạn.
 1. Tạo namespace `lab-objects`.
 2. Viết manifest `api.yaml` cho một Deployment tên `api` trong `lab-objects`: 2 replica, image `nginx:1.29`, Pod có label `app=api` và `tier=backend`. Tạo Deployment từ file này.
 3. Trong cùng namespace, tạo một Pod tên `cache` dùng image `nginx:1.29`, có label `app=cache` và `tier=backend`.
-4. Thêm label `env=dev` cho mọi Pod có `tier=backend`.
-5. Liệt kê các Pod có `tier=backend` và label `app` khác `cache`. Sau đó liệt kê các Pod có label `app` là `api` hoặc `cache`, kèm theo label của chúng.
+4. Chỉ dùng một lệnh, thêm label `env=dev` cho mọi Pod có `tier=backend`.
+5. Liệt kê các Pod có `tier=backend` mà label `app` khác `cache`. Sau đó liệt kê các Pod có label `app` là `api` hoặc `cache`, kèm theo label của chúng.
 6. Thêm annotation `owner=team-a` cho Deployment.
-7. Cho biết object nào sở hữu các Pod `api`.
+7. Xóa một Pod `api`. Pod mới có label `env=dev` không? Giải thích.
 8. Xóa namespace.
 
 <Solution>
 
-Tạo namespace:
+Bước 1 và 2. Tạo namespace và viết manifest:
 
 ```bash
 kubectl create namespace lab-objects
 ```
-
-Viết manifest:
 
 ```yaml title="api.yaml"
 apiVersion: apps/v1
@@ -349,9 +388,9 @@ spec:
           image: nginx:1.29
 ```
 
-Selector chỉ có `app: api`. Selector không cần chứa mọi label của template, nhưng mỗi label trong selector phải có trong template.
+Selector chỉ cần `app: api`. Nhưng label nào có trong selector thì cũng phải có trong template.
 
-Tạo các object, sau đó gắn label, chọn object và thêm annotation:
+Bước 2 tới 6. `-l` dùng được cả với `kubectl label`:
 
 ```bash
 kubectl apply -f api.yaml
@@ -362,17 +401,16 @@ kubectl get pods -n lab-objects -l 'app in (api,cache)' --show-labels
 kubectl annotate deployment api owner=team-a -n lab-objects
 ```
 
-Xem owner của các Pod `api`:
+Bước 7. Xóa một Pod rồi liệt kê lại các label:
 
 ```bash
-kubectl get pods -n lab-objects -l app=api -o custom-columns='NAME:.metadata.name,OWNER_KIND:.metadata.ownerReferences[0].kind,OWNER:.metadata.ownerReferences[0].name'
+kubectl delete pod <pod-name> -n lab-objects
+kubectl get pods -n lab-objects --show-labels
 ```
 
-Owner là một ReplicaSet có tên `api-` kèm một chuỗi hash. Deployment `api` sở hữu ReplicaSet này.
+Pod mới không có label `env`. ReplicaSet tạo nó từ template, còn label của bạn chỉ nằm trên Pod cũ. Muốn mọi Pod đều có label này, hãy thêm nó vào `spec.template.metadata.labels` trong `api.yaml` rồi apply lại file.
 
-Label `env=dev` chỉ có trên những Pod đang tồn tại. Nếu bạn xóa một Pod của `api`, ReplicaSet tạo Pod mới từ template, và Pod mới không có label `env`. Để giữ label, hãy thêm nó vào `spec.template.metadata.labels` trong `api.yaml` rồi apply lại file.
-
-Xóa namespace:
+Bước 8. Xóa namespace:
 
 ```bash
 kubectl delete namespace lab-objects
@@ -391,8 +429,9 @@ kubectl delete namespace demo
 
 ## Tóm tắt
 
-- Manifest có `apiVersion`, `kind`, `metadata` và `spec`. Hệ thống ghi `status`. Trong một Deployment, `spec.template` mô tả các Pod.
-- `apiVersion` có dạng `group/version`, riêng group core chỉ ghi `v1`. `kubectl api-resources` cho biết API version, scope và kind của mọi resource.
-- Namespace gom nhóm các object namespaced. Node, PersistentVolume và Namespace là cluster-scoped.
-- Label định danh object, còn selector tìm object bằng `-l`. Annotation chứa dữ liệu cho tool. Field selector lọc theo một vài field như `status.phase`.
-- Cascading deletion diễn ra theo owner reference. Finalizer hoãn việc xóa cho tới khi dọn dẹp xong.
+- Manifest có `apiVersion`, `kind`, `metadata` và `spec`. Cluster ghi `status`.
+- Trong một Deployment, `spec.template` là khuôn của các Pod. Muốn đổi container hay label của Pod thì sửa ở đó.
+- `kubectl explain` cho biết các field của một kind, còn `kubectl api-resources` liệt kê mọi kind cùng `apiVersion`, tên ngắn và phạm vi của nó.
+- Namespace gom nhóm object. `-n` chọn một namespace, `-A` chọn tất cả, còn `kubectl config set-context --current --namespace` đổi namespace mặc định.
+- Label nối các object với nhau, và bạn tìm object theo label bằng `-l`. Annotation chỉ lưu thông tin.
+- Khi bạn xóa một owner, Kubernetes xóa luôn các object của nó, trừ khi bạn dùng `--cascade=orphan`.
